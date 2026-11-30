@@ -258,7 +258,7 @@
     },
     "670210520": {
       "category": "engines",
-      "count": 311
+      "count": 314
     },
     "676472314": {
       "category": "android",
@@ -318,7 +318,7 @@
     },
     "676475041": {
       "category": "engines",
-      "count": 12
+      "count": 13
     },
     "676475192": {
       "category": "engines",
@@ -366,7 +366,7 @@
     },
     "676476670": {
       "category": "engines",
-      "count": 13
+      "count": 14
     },
     "676476771": {
       "category": "engines",
@@ -546,7 +546,7 @@
     },
     "689482724": {
       "category": "android",
-      "count": 50
+      "count": 51
     },
     "747860791": {
       "category": "android",
@@ -894,7 +894,7 @@
     },
     "779547126": {
       "category": "android",
-      "count": 40
+      "count": 42
     },
     "779547147": {
       "category": "android",
@@ -926,7 +926,7 @@
     },
     "779632692": {
       "category": "android",
-      "count": 21
+      "count": 23
     },
     "779632694": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 91
+      "count": 92
     },
     "780188213": {
       "category": "android",
@@ -962,15 +962,15 @@
     },
     "781033804": {
       "category": "android",
-      "count": 131
+      "count": 133
     },
     "784001060": {
       "category": "android",
-      "count": 25
+      "count": 26
     },
     "784001062": {
       "category": "android",
-      "count": 132
+      "count": 137
     },
     "784159022": {
       "category": "android",
@@ -1258,10 +1258,19 @@
       "stars": 21,
       "uncertain": true,
       "windows": 0
+    },
+    "2026-11-30": {
+      "android": 14,
+      "engines": 5,
+      "partial": false,
+      "star_delta": 0,
+      "stars": 21,
+      "uncertain": true,
+      "windows": 0
     }
   },
   "last_daily_date": "2026-11-28",
-  "observed_at": "2026-11-29T21:46:38.050683+03:00",
+  "observed_at": "2026-11-30T03:55:12.301356+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
