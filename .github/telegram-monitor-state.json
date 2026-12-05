@@ -546,7 +546,7 @@
     },
     "689482724": {
       "category": "android",
-      "count": 64
+      "count": 65
     },
     "747860791": {
       "category": "android",
@@ -894,7 +894,7 @@
     },
     "779547126": {
       "category": "android",
-      "count": 47
+      "count": 49
     },
     "779547147": {
       "category": "android",
@@ -926,7 +926,7 @@
     },
     "779632692": {
       "category": "android",
-      "count": 31
+      "count": 32
     },
     "779632694": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 122
+      "count": 124
     },
     "780188213": {
       "category": "android",
@@ -962,7 +962,7 @@
     },
     "781033804": {
       "category": "android",
-      "count": 157
+      "count": 159
     },
     "784001060": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 189
+      "count": 193
     },
     "784159022": {
       "category": "android",
@@ -986,7 +986,7 @@
     },
     "784160643": {
       "category": "android",
-      "count": 49
+      "count": 51
     },
     "784160821": {
       "category": "android",
@@ -998,15 +998,6 @@
     }
   },
   "days": {
-    "2026-11-01": {
-      "android": 4,
-      "engines": 4,
-      "partial": true,
-      "star_delta": 0,
-      "stars": 13,
-      "uncertain": true,
-      "windows": 1
-    },
     "2026-11-02": {
       "android": 6,
       "engines": 16,
@@ -1312,10 +1303,19 @@
       "stars": 22,
       "uncertain": true,
       "windows": 1
+    },
+    "2026-12-06": {
+      "android": 14,
+      "engines": 0,
+      "partial": false,
+      "star_delta": 0,
+      "stars": 22,
+      "uncertain": true,
+      "windows": 0
     }
   },
   "last_daily_date": "2026-12-04",
-  "observed_at": "2026-12-05T16:50:41.390465+03:00",
+  "observed_at": "2026-12-06T00:40:47.367395+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
