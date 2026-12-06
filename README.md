@@ -10,11 +10,11 @@ VPN и прокси для Android с гибкой маршрутизацией 
 
 | Платформа | Версия |
 | --- | --- |
-| Android 10+ | [2.0 — стабильный выпуск](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.0.0) · [универсальный APK](https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.0.0/mcrf-android-universal-release.apk) |
+| Android 10+ | [2.1.0](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.1.0) · [ARM64](https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.0/arm64-v8a-release.apk) · [ARMv7](https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.0/armeabi-v7a-release.apk) · [x86_64](https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.0/androidApp-x86_64-release.apk) · [SHA-256](https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.0/SHA256SUMS.txt) |
 | iOS | В разработке |
 
 
-Универсальный APK поддерживает ARM64, ARMv7 и x86_64. При первом запуске приложение предложит скачать sing-box или Steer. Дополнительные движки загружаются по мере необходимости под архитектуру устройства. [Опубликованный каталог движков](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-engines-v2.0.0).
+Выберите APK под архитектуру устройства. В MCRF 2.1.0 доступны три основных движка — sing-box, Steer и Xray. [Что нового в 2.1.0](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.1.0). Дополнительные движки загружаются по мере необходимости под архитектуру устройства. [Опубликованный каталог движков](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-engines-v2.0.0).
 
 
 ### Движки и протоколы
@@ -43,7 +43,7 @@ VPN и прокси для Android с гибкой маршрутизацией 
 - **Гибкая маршрутизация:** домены, IP, GeoIP/GeoSite и приложения — через VPN, напрямую или в блокировку. Отдельный DNS, готовый список российских приложений и предупреждение об их работе через VPN с настройкой в один клик. Отдельные серверы и движки для маршрутов — в планах.
 - **Конфигурации и резервирование:** Happ, Incy, Clash/Mihomo, резервные цепочки и исключения автовыбора.
 - **Android и Windows:** Telegram WS и WARP на Android; Zapret и ByeTube с автоподбором и мастером настройки на Windows.
-- **Android TV:** тот же универсальный APK, управление пультом и передача подключений с телефона по коду.
+- **Android TV:** APK под архитектуру устройства, управление пультом и передача подключений с телефона по коду.
 - **Контроль и диагностика:** статистика серверов, монитор нагрузки, энергосбережение, лимиты трафика, захват IP, диагностика соединения и история изменений.
 
 ## Android в действии
