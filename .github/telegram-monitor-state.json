@@ -14,7 +14,7 @@
     },
     "644272764": {
       "category": "engines",
-      "count": 52
+      "count": 55
     },
     "644272766": {
       "category": "engines",
@@ -26,7 +26,7 @@
     },
     "644273459": {
       "category": "engines",
-      "count": 44
+      "count": 47
     },
     "644273525": {
       "category": "engines",
@@ -178,7 +178,7 @@
     },
     "667135657": {
       "category": "engines",
-      "count": 121
+      "count": 122
     },
     "667135659": {
       "category": "engines",
@@ -334,7 +334,7 @@
     },
     "676475600": {
       "category": "engines",
-      "count": 15
+      "count": 17
     },
     "676475703": {
       "category": "engines",
@@ -894,7 +894,7 @@
     },
     "779547126": {
       "category": "android",
-      "count": 49
+      "count": 51
     },
     "779547147": {
       "category": "android",
@@ -958,11 +958,11 @@
     },
     "781033799": {
       "category": "android",
-      "count": 3
+      "count": 4
     },
     "781033804": {
       "category": "android",
-      "count": 159
+      "count": 167
     },
     "784001060": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 193
+      "count": 195
     },
     "784159022": {
       "category": "android",
@@ -993,6 +993,74 @@
       "count": 3
     },
     "784161086": {
+      "category": "android",
+      "count": 3
+    },
+    "839726848": {
+      "category": "android",
+      "count": 3
+    },
+    "839726985": {
+      "category": "android",
+      "count": 1
+    },
+    "839727135": {
+      "category": "android",
+      "count": 1
+    },
+    "839727266": {
+      "category": "android",
+      "count": 3
+    },
+    "839727546": {
+      "category": "android",
+      "count": 1
+    },
+    "839727741": {
+      "category": "android",
+      "count": 1
+    },
+    "839727957": {
+      "category": "android",
+      "count": 1
+    },
+    "839728076": {
+      "category": "android",
+      "count": 1
+    },
+    "839728222": {
+      "category": "android",
+      "count": 1
+    },
+    "839728393": {
+      "category": "android",
+      "count": 6
+    },
+    "839728541": {
+      "category": "android",
+      "count": 1
+    },
+    "839733061": {
+      "category": "android",
+      "count": 15
+    },
+    "839733217": {
+      "category": "android",
+      "count": 1
+    },
+    "839733392": {
+      "category": "android",
+      "count": 1
+    },
+    "839789430": {
+      "category": "android",
+      "count": 16
+    },
+    "839789434": {
+      "category": "android",
+      "count": 5
+    },
+    "839789436": {
       "category": "android",
       "count": 3
     }
@@ -1305,8 +1373,8 @@
       "windows": 1
     },
     "2026-12-06": {
-      "android": 14,
-      "engines": 0,
+      "android": 88,
+      "engines": 9,
       "partial": false,
       "star_delta": 0,
       "stars": 22,
@@ -1314,8 +1382,8 @@
       "windows": 0
     }
   },
-  "last_daily_date": "2026-12-04",
-  "observed_at": "2026-12-06T05:47:56.199919+03:00",
+  "last_daily_date": "2026-12-05",
+  "observed_at": "2026-12-06T13:59:56.660505+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
