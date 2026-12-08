@@ -10,6 +10,11 @@ import java.util.*;
  */
 public final class SteerMcrfSnapshotAdapter {
     private SteerMcrfSnapshotAdapter() {}
+    public static List<Issue> checkHappRules(SteerGeoProjection.Plan plan,boolean supportsAsIs)throws JSONException {
+        Check check=new Check();
+        check.happRows(plan.rules(),plan,true,supportsAsIs);
+        return Collections.unmodifiableList(check.issues);
+    }
     public static final class Issue {
         public final String code, field;
         private Issue(String code,String field){this.code=code;this.field=field;}
@@ -119,7 +124,7 @@ public final class SteerMcrfSnapshotAdapter {
                     if(key.equals("source_ip_cidr")&&text.length()>128)fail("NATIVE_MATCH_LIMIT",field);
                     if(key.equals("rule_set")){
                         String ref=(String)item;
-                        if(!ref.matches("mcrf-geo-(?:0|[1-9][0-9]?)")||!geoNeeded.contains(Integer.parseInt(ref.substring(9))))fail("GEO_BINDING",field);
+                        if(!geoNeeded.contains(SteerGeoProjection.selectorIndex(ref)))fail("GEO_BINDING",field);
                     }
                 }
             }
@@ -129,14 +134,14 @@ public final class SteerMcrfSnapshotAdapter {
             JSONArray manifest=snapshot.optJSONArray("geoManifest");
             geoNeeded=plan==null?Collections.emptySet():plan.neededSelectors;
             if(manifest==null){if(!geoNeeded.isEmpty())fail("GEO_MANIFEST_REQUIRED","snapshot.geoManifest");return new JSONArray();}
-            if(manifest.length()>64){fail("GEO_MANIFEST_LIMIT","snapshot.geoManifest");return new JSONArray();}
+            if(manifest.length()>SteerGeoProjection.MAX_SELECTORS){fail("GEO_MANIFEST_LIMIT","snapshot.geoManifest");return new JSONArray();}
             Set<Integer> seen=new HashSet<>();long total=0;
             for(int at=0;at<manifest.length();at++){
                 String path="snapshot.geoManifest["+at+"]";JSONObject row=manifest.optJSONObject(at);
                 if(row==null){fail("TYPE",path);continue;}
                 complete(row,path,"selector:i file:s sha256:s bytes:i kind:s code:s");
                 Object id=row.opt("selector"),size=row.opt("bytes");
-                if(!(id instanceof Integer||id instanceof Long)||((Number)id).longValue()<0||((Number)id).longValue()>63){fail("GEO_SELECTOR",path);continue;}
+                if(!(id instanceof Integer||id instanceof Long)||((Number)id).longValue()<0||((Number)id).longValue()>=SteerGeoProjection.MAX_SELECTORS){fail("GEO_SELECTOR",path);continue;}
                 int index=((Number)id).intValue();
                 if(!seen.add(index)||!geoNeeded.contains(index)){fail("GEO_BINDING",path);continue;}
                 JSONObject selector=plan.selector(index);
@@ -148,6 +153,49 @@ public final class SteerMcrfSnapshotAdapter {
             if(!seen.equals(geoNeeded))fail("GEO_BINDING","snapshot.geoManifest");
             if(total>8L*1024*1024)fail("GEO_BYTES","snapshot.geoManifest");
             return new JSONArray(manifest.toString());
+        }
+        String happMatchKind(JSONObject match,SteerGeoProjection.Plan plan)throws JSONException {
+            if(match==null||match.length()!=1)return null;
+            String key=match.keys().next();
+            if(key.equals("ip_cidr"))return "geoip";
+            if(Arrays.asList("domain","domain_suffix","domain_keyword","domain_regex").contains(key))return "geosite";
+            if(!key.equals("rule_set")||plan==null)return null;
+            Object input=match.opt(key);
+            JSONArray tags=input instanceof String?new JSONArray().put(input):match.optJSONArray(key);
+            if(tags==null||tags.length()<1||tags.length()>64)return null;
+            String kind=null;
+            for(int i=0;i<tags.length();i++){
+                Object tag=tags.opt(i);
+                if(!(tag instanceof String))return null;
+                int index=SteerGeoProjection.selectorIndex((String)tag);
+                if(!plan.neededSelectors.contains(index))return null;
+                String current=plan.selector(index).getString("kind");
+                if(kind!=null&&!kind.equals(current))return null;
+                kind=current;
+            }
+            return kind;
+        }
+        void happRows(JSONArray rules,SteerGeoProjection.Plan plan,boolean newModel,boolean supportsAsIs)throws JSONException {
+            if(rules==null||rules.length()>1024)return;
+            for(int i=0;i<rules.length();i++){
+                JSONObject rule=rules.optJSONObject(i);
+                if(rule==null)continue;
+                String field="routing.rules["+i+"].happDomainStrategy";
+                if(rule.has("literalIpOnly"))fail("HAPP_MATCH",field);
+                Object scope=rule.remove("happRoutingScope");
+                if(scope!=null&&!Arrays.asList("local","provider").contains(scope))fail("HAPP_SCOPE",field);
+                if(!rule.has("happDomainStrategy"))continue;
+                Object strategy=rule.remove("happDomainStrategy");
+                if(!Arrays.asList("AsIs","IPIfNonMatch","IPOnDemand").contains(strategy)){fail("HAPP_STRATEGY",field);continue;}
+                if(Boolean.FALSE.equals(rule.opt("enabled")))continue;
+                String kind=happMatchKind(rule.optJSONObject("nativeMatch"),plan);
+                if(kind==null){fail("HAPP_MATCH",field);continue;}
+                if(kind.equals("geosite"))continue;
+                if(strategy.equals("IPIfNonMatch"))fail("HAPP_IP_IF_NON_MATCH",field);
+                else if(strategy.equals("IPOnDemand"))fail("HAPP_IP_ON_DEMAND",field);
+                else if(!newModel||!supportsAsIs)fail("HAPP_ASIS_UPGRADE",field);
+                else rule.put("literalIpOnly",true);
+            }
         }
         void routing(JSONObject r,boolean newModel) throws JSONException {
             shape(r,"routing","version:i defaultTarget:s globalDns:o excludedApps:a vpnApps:a rules:a appMode:s advancedDns:o geoData:o remoteRouting:o","version defaultTarget globalDns excludedApps vpnApps rules");
@@ -166,7 +214,7 @@ public final class SteerMcrfSnapshotAdapter {
             if(rules!=null){if(rules.length()>1024)fail("RULE_LIMIT","routing.rules");
                 for(int i=0;i<rules.length();i++){String path="routing.rules["+i+"]";JSONObject rule=rules.optJSONObject(i);
                     if(rule==null){fail("TYPE",path);continue;}
-                    shape(rule,path,"id:s name:s text:s mode:s target:s enabled:b invert:b builtinPreset:s dns:n presetIds:a nativeMatch:o","id name text mode target enabled");
+                    shape(rule,path,"id:s name:s text:s mode:s target:s enabled:b invert:b builtinPreset:s dns:n presetIds:a nativeMatch:o literalIpOnly:b","id name text mode target enabled");
                     String id=rule.optString("id");if(!id.matches("[a-zA-Z0-9_-]{1,64}")||!ids.add(id))fail("RULE_ID",path+".id");
                     if(rule.optString("name").trim().isEmpty()||rule.optString("name").length()>256)fail("RULE_NAME",path+".name");
                     if(Boolean.FALSE.equals(rule.opt("enabled"))){notes.add(path+": disabled; original row retained verbatim");continue;}
@@ -263,7 +311,7 @@ public final class SteerMcrfSnapshotAdapter {
             boolean dualStackModel=Integer.valueOf(2).equals(schemaValue)||Long.valueOf(2).equals(schemaValue);
             boolean legacyModel=Integer.valueOf(1).equals(schemaValue)||Long.valueOf(1).equals(schemaValue);
             String common="schema:i mode:s routing:o tun:o coreTuning:o additionalRequiredFeatures:a ";
-            if(dualStackModel)c.shape(s,"snapshot",common+"acceptSteerDnsModel:b localProxyAuth:o hostPackage:s geoManifest:a ipv4Compatibility:b","schema mode routing tun coreTuning additionalRequiredFeatures acceptSteerDnsModel");
+            if(dualStackModel)c.shape(s,"snapshot",common+"acceptSteerDnsModel:b localProxyAuth:o hostPackage:s geoManifest:a ipv4Compatibility:b happAsIs:b","schema mode routing tun coreTuning additionalRequiredFeatures acceptSteerDnsModel");
             else c.complete(s,"snapshot",common+"acceptSteerIpv4DnsModel:b");
             if(!legacyModel&&!dualStackModel)c.fail("SNAPSHOT_VERSION","snapshot.schema");
             c.expect(s,"mode","vpn","snapshot","PROXY_NOT_SUPPORTED");
@@ -280,6 +328,7 @@ public final class SteerMcrfSnapshotAdapter {
                 }catch(IllegalArgumentException bad){c.fail("GEO_CONFIG","routing.geoData");}
             }
             JSONArray geoManifest=dualStackModel?c.geoManifest(s,geoPlan):new JSONArray();
+            c.happRows(r.optJSONArray("rules"),geoPlan,dualStackModel,Boolean.TRUE.equals(s.opt("happAsIs")));
             c.routing(r,dualStackModel);c.tun(c.object(s,"tun"),dualStackModel);c.tuning(c.object(s,"coreTuning"));
             boolean include=dualStackModel&&"include".equals(r.opt("appMode"));
             if(include){

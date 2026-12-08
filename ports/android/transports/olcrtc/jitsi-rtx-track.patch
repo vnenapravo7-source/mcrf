@@ -1,0 +1,18 @@
+diff --git a/internal/engine/jitsi/negotiate.go b/internal/engine/jitsi/negotiate.go
+--- a/internal/engine/jitsi/negotiate.go
++++ b/internal/engine/jitsi/negotiate.go
+@@ -9,2 +9,3 @@ import (
+ 	"strconv"
++	"strings"
+ 	"time"
+@@ -439,5 +440,10 @@ func (s *Session) handleRemoteTrack(track *webrtc.TrackRemote, recv *webrtc.RTPReceiver) {
+ 	if track.Kind() != webrtc.RTPCodecTypeVideo || cb == nil {
+ 		go drainTrack(track)
+ 		return
+ 	}
++	// RTX is auxiliary and must not reserve the primary video's SSRC.
++	if strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeRTX) {
++		go drainTrack(track)
++		return
++	}
+ 	ssrc := uint32(track.SSRC())

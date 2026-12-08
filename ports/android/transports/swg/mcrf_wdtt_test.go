@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,6 +14,41 @@ import (
 	"testing"
 	"time"
 )
+
+func TestMcrfWdttAccountReplyOwnedByCallAndNonce(t *testing.T) {
+	mcrfWdttAccountMode.Store(true)
+	defer mcrfWdttAccountMode.Store(false)
+	request := &mcrfWdttTurnRequest{
+		link: "fixture-call", nonce: "0123456789abcdef0123456789abcdef", reply: make(chan fetchedTurnCredentials, 1),
+	}
+	mcrfWdttTurnState.pending = request
+	defer func() { mcrfWdttTurnState.pending = nil }()
+	payload := base64.StdEncoding.EncodeToString([]byte(`{"u":"fixture","p":"secret","urls":["turn:192.0.2.1:3478"]}`))
+	mcrfWdttAccountTurnReply("TURN_CREDS|different-call|" + request.nonce + "|" + payload)
+	mcrfWdttAccountTurnReply("TURN_CREDS|" + request.link + "|different-nonce|" + payload)
+	if len(request.reply) != 0 {
+		t.Fatal("received a result for another request")
+	}
+	mcrfWdttAccountTurnReply("TURN_CREDS|" + request.link + "|" + request.nonce + "|" + payload)
+	select {
+	case result := <-request.reply:
+		if result.Username != "fixture" || result.Provider != "vk-account" ||
+			len(result.ServerAddrs) != 1 || result.ServerAddrs[0] != "turn:192.0.2.1:3478" {
+			t.Fatal("matching reply did not produce credentials")
+		}
+	default:
+		t.Fatal("matching reply was discarded")
+	}
+	mcrfWdttAccountTurnReply("TURN_CREDS|" + request.link + "|" + request.nonce + "|cancel")
+	select {
+	case result := <-request.reply:
+		if result.Username != "" {
+			t.Fatal("cancellation returned credentials")
+		}
+	default:
+		t.Fatal("matching cancellation was discarded")
+	}
+}
 
 func TestMcrfMasqueTransportCannotEnrollAndExplicitEnrollmentNeedsConsent(t *testing.T) {
     root:=t.TempDir()
@@ -44,6 +80,18 @@ func TestMcrfWdttProviderOptionsRejectUnsafeNamesAndClientLists(t *testing.T) {
 	}
 	for _,ids:=range []string{"123,token","123,","https://example.test"} {
 		if mcrfWdttProviderOptionsValid(&mcrfProfile{ClientIDs:ids}) {t.Fatal("unsafe client IDs accepted")}
+	}
+}
+
+func TestMcrfWdttGuestDenialStopsTheRejectedCall(t *testing.T) {
+	for _, failure := range []map[string]interface{}{
+		{"error_code": "980"},
+		{"error_msg": "Call requires auth"},
+	} {
+		err := classifyTerminalVKJoinError(failure)
+		if !isTerminalGroupCredentialError(err) || !isHashFallbackCredentialError(err) {
+			t.Fatal("guest denial must stop the current call and admit a different configured call")
+		}
 	}
 }
 
@@ -215,5 +263,20 @@ func TestMcrfPrivateWdtt(t *testing.T) {
 		if _, e := mcrfRead(path); e == nil {
 			t.Fatal("unsafe listener accepted")
 		}
+	}
+}
+
+func TestWdttForegroundAccountProbeRequiresExactHostOptIn(t *testing.T) {
+	for _, value := range []string{"", "0", "true", "1", "11"} {
+		t.Run("value-"+value,func(t *testing.T) {
+			t.Setenv(mcrfForegroundProbeEnv,value)
+			c:=mcrfProfile{Peer:"127.0.0.1:56000",Password:"fixture secret",Hashes:[]string{"fixture-call-1-0123456789abcdef"},Workers:18,Device:"fixture-device",Listen:"127.0.0.1:22001",SOCKS:"127.0.0.1:22002",User:"user",Pass:"pass",Captcha:"auto",Fingerprint:"android",VKAuth:"account",ProbeOnly:true}
+			path:=filepath.Join(t.TempDir(),"config.json")
+			b,err:=json.Marshal(c);if err!=nil {t.Fatal(err)}
+			if err=os.WriteFile(path,b,0600);err!=nil {t.Fatal(err)}
+			_,err=mcrfRead(path)
+			if (err==nil)!=(value=="1") {t.Fatal("account probe admitted without foreground permission or rejected with it")}
+			if mcrfForegroundProbeCredentials(false) {t.Fatal("foreground permission leaked into another launch mode")}
+		})
 	}
 }

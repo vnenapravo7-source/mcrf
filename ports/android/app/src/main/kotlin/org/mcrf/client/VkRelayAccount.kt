@@ -9,17 +9,106 @@ import java.net.URLEncoder
 class VkRelayAccount(private val store: VkRelayPersistence,
                      private val callRequest: ((String) -> JSONObject)?=null,
                      private val pause: (Long) -> Unit = { Thread.sleep(it) }) {
+    internal enum class Status { SIGNED_OUT, LINKED, SIGN_IN_REQUIRED }
     fun linked() = store.get("vk").optString("token").isNotBlank()
-    /** Runtime-only access to the existing encrypted login. Never persist in a server profile. */
-    internal fun runtimeToken(): String {
-        val session=store.get("vk")
-        val token=session.optString("token")
-        check(token.isNotBlank() && token.length<=8192 && token.none(Char::isISOControl) &&
-            Regex("[1-9][0-9]{0,31}").matches(session.optString("user")) &&
-            session.optLong("expires")>System.currentTimeMillis()+60_000) {
-            "Откройте VK Turn и подтвердите вход VK."
+    internal fun status(): Status {
+        val session = store.get("vk")
+        return when {
+            session.optString("token").isBlank() -> Status.SIGNED_OUT
+            session.optBoolean("browserLoginRequired") || browserExpired(session) -> Status.SIGN_IN_REQUIRED
+            usableToken(session) != null || browserBound(session) -> Status.LINKED
+            else -> Status.SIGN_IN_REQUIRED
         }
-        return token
+    }
+    /** Runtime-only access to the existing encrypted login. Never persist in a server profile. */
+    internal fun runtimeToken(): String = checkNotNull(usableToken(store.get("vk"))) {
+        "Откройте VK Turn и подтвердите вход VK."
+    }
+    internal fun callSessionOwner(): String? {
+        val session = store.get("vk")
+        return session.optString("user").takeIf {
+            Regex("[1-9][0-9]{0,31}").matches(it) && (usableToken(session)!=null || browserBound(session))
+        }
+    }
+    private fun browserBound(session:JSONObject)=session.optString("token").isNotBlank() &&
+        Regex("[1-9][0-9]{0,31}").matches(session.optString("user")) &&
+        Regex("[0-9a-f]{64}").matches(session.optString("browserSessionProof")) && !browserExpired(session)
+    private fun browserExpired(session:JSONObject)=session.has("browserSessionProof")&&session.optLong("browserExpires")>0&&session.optLong("browserExpires")<=System.currentTimeMillis()
+    internal fun browserSessionAllowed()=callSessionOwner()!=null&&store.get("vk").let {!it.optBoolean("browserLoginRequired")&&!browserExpired(it)}
+    internal fun browserSessionProof()=store.get("vk").optString("browserSessionProof").takeIf {it.isNotEmpty()}
+    internal fun browserSessionExpires()=store.get("vk").optLong("browserExpires")
+    internal fun confirmBrowserSession(owner:String,proof:String) {
+        store.update("vk") {session->
+            check(session.optString("user")==owner&&session.optString("browserSessionProof")==proof&&!browserExpired(session)) {"Подтвердите аккаунт VK"}
+            session.remove("browserLoginRequired")
+        }
+    }
+    internal fun requireBrowserLogin(owner:String) {
+        store.update("vk") {session->if(session.optString("user")==owner)session.put("browserLoginRequired",true)}
+    }
+
+    internal fun callEntryMode()=VkCallEntryPolicy.read(store.get("vkSettings"))
+    internal fun setCallEntryMode(mode:String) {
+        require(mode in VkCallEntryPolicy.choices)
+        store.update("vkSettings") {it.put(VkCallEntryPolicy.KEY,mode)}
+    }
+    internal fun effectiveProfile(source:JSONObject)=VkCallEntryPolicy.effective(source,callEntryMode())
+
+    internal fun defaultExistingCallAccount():Boolean =
+        store.get("vkSettings").opt("existingCallAccount") as? Boolean ?: linked()
+
+    internal fun setDefaultExistingCallAccount(enabled:Boolean) =
+        store.update("vkSettings") { it.put("existingCallAccount",enabled) }
+
+    internal fun joinsExistingCall(profile:JSONObject)=existingCallMode(profile)==true
+
+    internal fun existingCallMode(profile:JSONObject):Boolean? {
+        when(callEntryMode()) {
+            VkCallEntryPolicy.TEAMS->return false
+            VkCallEntryPolicy.ACCOUNT->return true.takeIf {callConsentKey(profile)!=null}
+        }
+        return serverExistingCallMode(profile)
+    }
+
+    internal fun serverExistingCallMode(profile:JSONObject):Boolean? {
+        if(VkTeamsProfile.uses(profile))return false
+        if(profile.opt(VkRelayRuntime.EXPLICIT_GUEST)==true)return false
+        val key=callConsentKey(profile) ?: return null
+        val choice=store.get(AndroidDeployBackupSettings.VK_CALL_CONSENT).opt(key) as? Boolean
+        if(choice!=null)return choice
+        return store.get("vkSettings").opt("existingCallAccount") as? Boolean ?: true.takeIf {linked()}
+    }
+
+    internal fun setExistingCallConsent(profile: JSONObject, enabled: Boolean) {
+        val key = requireNotNull(callConsentKey(profile)) { "Добавьте ссылку на существующий звонок VK." }
+        store.update(AndroidDeployBackupSettings.VK_CALL_CONSENT) { settings ->
+            settings.put(key,enabled)
+        }
+    }
+
+    internal fun grantExistingCalls(profiles:List<JSONObject>) {
+        val keys=profiles.map {requireNotNull(callConsentKey(it)) {"Подключение больше не поддерживает вход VK."}}
+        store.update(AndroidDeployBackupSettings.VK_CALL_CONSENT) {settings->keys.forEach {settings.put(it,true)}}
+    }
+
+    private fun callConsentKey(profile: JSONObject): String? {
+        val kind = profile.optString("type")
+        if (VkCallTurnWire.capability(kind) == null) return null
+        if (profile.optString("vk_hash_mode") == "auto_js" || profile.optString("vk_anon_path") == "auto_js") return null
+        val hashes = VkHashPool.unique(SwgProfile.callFields(profile)).map(VkHashPool::key)
+        if (hashes.isEmpty()) return null
+        val identity = org.json.JSONArray(listOf(kind, profile.optString("name"), profile.optString("server"), profile.optInt("server_port"),
+            profile.optString("mode", "wg"), profile.optInt("raw_port", 56003),
+            profile.optString("password"), hashes.sorted())).toString()
+        return java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+    }
+    private fun usableToken(session: JSONObject): String? {
+        val token=session.optString("token")
+        return token.takeIf { it.isNotBlank() && it.length<=8192 && it.none(Char::isISOControl) &&
+            Regex("[1-9][0-9]{0,31}").matches(session.optString("user")) &&
+            session.optLong("expires")>System.currentTimeMillis()+60_000
+        }
     }
     fun defaultSource() = runCatching { VkRelayProtocol.HashSource.valueOf(store.get("vkSettings").optString("source","MANUAL")) }.getOrDefault(VkRelayProtocol.HashSource.MANUAL)
     fun setDefaultSource(source: VkRelayProtocol.HashSource) = store.update("vkSettings") { it.put("source",source.name) }
@@ -28,6 +117,14 @@ class VkRelayAccount(private val store: VkRelayPersistence,
     fun manualDefaults(): List<String> = store.get("vkSettings").optJSONArray("manual")?.let { a -> (0 until a.length()).map(a::getString) } ?: emptyList()
     fun supplementAll()=store.get("vkSettings").optBoolean("manualSupplementAll",false)
     fun setSupplementAll(enabled:Boolean)=store.update("vkSettings"){it.put("manualSupplementAll",enabled)}
+    internal fun turnSubnets()=VkTurnSubnets.read(store.get("vkSettings"))
+    internal fun setTurnSubnets(selection:VkTurnSubnets.Selection)=store.update("vkSettings") {settings->
+        val next=VkTurnSubnets.write(settings,selection)
+        for(key in listOf(VkTurnSubnets.SELECTED,VkTurnSubnets.IP_LIMIT,VkTurnSubnets.CUSTOM_IPS)) {
+            if(next.has(key))settings.put(key,next.get(key))else settings.remove(key)
+        }
+    }
+    internal fun withTurnSubnets(profile:JSONObject)=VkTurnSubnets.apply(profile,store.get("vkSettings"))
     data class ManualGeneration(val group:String,val calls:List<String>,val requested:Int,val problem:String?=null)
     /** Persist each successful provider reply in the existing owner-bound store.
      * A partial result is recoverable after closing the editor or API failure. */
@@ -75,12 +172,22 @@ class VkRelayAccount(private val store: VkRelayPersistence,
         val values = if(calls.isEmpty()) emptyList() else VkRelayProtocol.calls(calls,"qwdtt")
         store.update("vkSettings") { it.put("manual",JSONArray(values)) }
     }
-    fun link(auth: VkRelayProtocol.Authorization) {
+    fun link(auth: VkRelayProtocol.Authorization, enableExistingCallDefault:Boolean=true,browserProof:String?=null,browserExpires:Long=0) {
+        require(browserProof==null||Regex("[0-9a-f]{64}").matches(browserProof))
+        require(browserExpires>=0&&(browserProof!=null||browserExpires==0L))
+        val priorDefault=defaultExistingCallAccount()
         require(auth.token.isNotBlank() && auth.token.length<=8192 && auth.token.none { it.isISOControl() })
         require(Regex("[1-9][0-9]{0,31}").matches(auth.user)) { "VK не подтвердил идентификатор аккаунта" }
+        // Save the consent boundary before a new token can make the legacy implicit default true.
+        store.update("vkSettings") { if(!it.has("existingCallAccount"))it.put("existingCallAccount",enableExistingCallDefault||priorDefault) }
         store.update("vk") { s ->
-            if(s.optString("user") != auth.user) s.remove("hashes")
+            if(s.optString("user") != auth.user) {
+                s.remove("hashes")
+                s.remove("retryAfter")
+            }
             s.put("token",auth.token).put("user",auth.user).put("expires",if(auth.expiresIn == 0L) Long.MAX_VALUE else System.currentTimeMillis()+auth.expiresIn.coerceAtMost(31_536_000)*1000)
+            s.remove("browserSessionProof");s.remove("browserLoginRequired");s.remove("browserExpires")
+            if(browserProof!=null)s.put("browserSessionProof",browserProof).put("browserExpires",browserExpires)
         }
     }
     fun unlink() { store.remove("vk");setDefaultSource(VkRelayProtocol.HashSource.MANUAL) }
@@ -129,7 +236,15 @@ class VkRelayAccount(private val store: VkRelayPersistence,
         if(group!=null) check(group.optString("owner")==session.optString("user") && group.optString("kind")==kind) { "Группа звонков относится к другому аккаунту или протоколу; создайте новый деплой" }
         if(group!=null) check(group.optInt("count",6)==count) { "Количество звонков изменилось; создайте новую группу" }
         val cached=group?.optJSONArray("hashes") ?: JSONArray()
-        if(cached.length()==count) return@synchronized VkRelayProtocol.calls((0 until count).map(cached::getString),kind)
+        if(cached.length()==count) {
+            val calls=VkRelayProtocol.calls((0 until count).map(cached::getString),kind)
+            check(!cancelled() && !Thread.currentThread().isInterrupted) { "Подготовка звонков остановлена" }
+            val latest=store.get("vk")
+            check(latest.optString("token")==token && latest.optString("user")==session.optString("user")) {
+                "Аккаунт VK изменился во время подготовки звонков. Подключитесь снова."
+            }
+            return@synchronized calls
+        }
         check(session.optLong("expires") > System.currentTimeMillis()+60_000) { "Откройте VK и подтвердите вход" }
         check(session.optLong("retryAfter") <= System.currentTimeMillis()) { "VK ограничил запросы; используйте ручные ссылки или повторите позже" }
         check(!cancelled() && !Thread.currentThread().isInterrupted) { "Создание звонков остановлено" }

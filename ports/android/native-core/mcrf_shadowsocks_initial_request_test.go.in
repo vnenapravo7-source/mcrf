@@ -1,0 +1,69 @@
+package shadowsocks
+
+import (
+	"context"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	ss "github.com/sagernet/sing-shadowsocks2"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type initialRequestDialer struct{ net.Conn }
+
+func (d initialRequestDialer) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
+	return d.Conn, nil
+}
+func (d initialRequestDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	panic("unexpected UDP call")
+}
+
+type initialRequestClose struct {
+	net.Conn
+	closed bool
+}
+
+func (c *initialRequestClose) Close() error { c.closed = true; return c.Conn.Close() }
+
+func initialRequestOutbound(t *testing.T, conn net.Conn) *shadowsocksDialer {
+	t.Helper()
+	method, err := ss.CreateMethod(context.Background(), "chacha20-ietf-poly1305", ss.MethodOptions{Password: "owned-regression-password"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &shadowsocksDialer{method: method, dialer: initialRequestDialer{conn}}
+}
+
+func TestMcrfShadowsocksInitialHeaderBeforeApplicationData(t *testing.T) {
+	client, peer := net.Pipe()
+	defer peer.Close()
+	peer.SetDeadline(time.Now().Add(time.Second))
+	read := make(chan error, 1)
+	go func() {
+		// 32-byte salt, 18-byte encrypted length, 7-byte IPv4 address + 16-byte tag.
+		_, err := io.ReadFull(peer, make([]byte, 73))
+		read <- err
+	}()
+	conn, err := initialRequestOutbound(t, client).DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("192.0.2.1:443"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err = <-read; err != nil {
+		t.Fatal("protocol header must reach the peer before any application payload", err)
+	}
+}
+
+func TestMcrfShadowsocksInitialHeaderFailureClosesSocket(t *testing.T) {
+	client, peer := net.Pipe()
+	peer.Close()
+	tracked := &initialRequestClose{Conn: client}
+	defer tracked.Close()
+	conn, err := initialRequestOutbound(t, tracked).DialContext(context.Background(), N.NetworkTCP, M.ParseSocksaddr("192.0.2.1:443"))
+	if conn != nil || err == nil || !tracked.closed {
+		t.Fatal("failed protocol header must return an error and close its socket")
+	}
+}

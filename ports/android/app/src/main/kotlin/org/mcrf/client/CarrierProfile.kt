@@ -56,12 +56,16 @@ object CarrierProfile {
         val host = when (type) {
             "olcrtc" -> {
                 val provider = data.getString("provider"); val transport = data.getString("transport"); val room = data.getString("room")
-                require(provider in setOf("jitsi", "telemost", "wbstream") && transport in setOf("datachannel", "vp8channel", "seichannel", "videochannel")) { "Проверь провайдер и транспорт OLC." }
+                require(provider in setOf("jitsi", "telemost", "wbstream", "dion") && transport in setOf("datachannel", "vp8channel", "seichannel", "videochannel")) { "Проверь провайдер и транспорт OLC." }
+                require(provider != "dion" || transport == "vp8channel") { "DION в olcRTC требует транспорт VP8." }
                 require(room.isNotBlank() && room.length <= 8192 && room.none(Char::isISOControl)) { "Укажи комнату OLC без управляющих знаков, до 8192 символов." }
                 require(!(provider == "telemost" && transport in setOf("datachannel", "seichannel")))
                 require(!(provider == "wbstream" && transport == "datachannel" && data.optString("token").isEmpty()))
                 val address = if (provider == "jitsi") URI(if (room.startsWith("https://")) room else "https://$room") else null
                 if (address != null) require(address.scheme == "https" && address.host != null && address.userInfo == null && address.path.length >= 2 && address.port != 0 && address.port <= 65535) { "Jitsi: HTTPS-ссылка с доменом и путём комнаты." }
+                if (provider == "dion") {
+                    data.put("room",DionRoom.normalize(room))
+                }
                 if (!data.has("dns")) data.put("dns", "8.8.8.8:53")
                 numericResolver(data.getString("dns"))
                 data.optJSONObject("options")?.let(::validateOptions)

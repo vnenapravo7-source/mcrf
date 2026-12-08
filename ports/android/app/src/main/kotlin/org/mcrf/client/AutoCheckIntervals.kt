@@ -16,6 +16,7 @@ internal object AutoCheckIntervals {
         require(seconds in BsDetectionInterval.seconds)
         return kind.key to seconds
     }
-    fun label(seconds:Int)=if(seconds>=60&&seconds%60==0)"${seconds/60} мин"else"$seconds с"
+    fun label(seconds:Int, compact:Boolean=false)=
+        if(seconds>=60&&seconds%60==0)"${seconds/60} ${if(compact) "м" else "мин"}"else"$seconds с"
     const val HELP="Два независимых интервала\n\n«Автоопределение БС» задаёт частоту проверки ограничений сети для перехода VPN ↔ БС. Его включение не меняет интервал автовыбора сервера.\n\n«Автовыбор» задаёт частоту проверки серверов внутри текущего раздела. Его интервал не включает автоопределение БС и не меняет частоту проверки ограничений."
 }

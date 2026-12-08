@@ -1,24 +1,60 @@
 diff --git a/go_client/main.go b/go_client/main.go
 --- a/go_client/main.go
 +++ b/go_client/main.go
-@@ -266,4 +266,5 @@
+@@ -265,6 +265,7 @@
+ 
  	ctx, cancel := context.WithCancel(context.Background())
  	defer cancel()
 +	mcrfWdttCancel = cancel
  
  	// Сигналы
-@@ -284,6 +284,7 @@ func main() {
+ 	sig := make(chan os.Signal, 1)
+@@ -283,6 +284,7 @@
+ 	// Секреты запуска не передаются через argv/environment, где их может
  	// прочитать системная диагностика Android.
  	go func() {
 +		defer cancel()
  		scanner := bufio.NewScanner(os.Stdin)
-@@ -387,4 +389,5 @@
+ 		scanner.Buffer(make([]byte, 4096), 48*1024)
+ 		for scanner.Scan() {
+@@ -381,16 +383,23 @@
+ 					printDeploySafeResult(command.requestID, dispatcher.executeDeploySafe(requestCtx, command))
+ 				}()
+ 			case line == "STOP":
++				mcrfWdttStage("stop-requested")
+ 				log.Printf("[STDIN] Команда STOP")
+ 				cancel()
+ 				return
  			case strings.HasPrefix(line, "CAPTCHA_RESULT|"):
  				result := parseCaptchaResultPayload(strings.TrimPrefix(line, "CAPTCHA_RESULT|"))
 +				if !mcrfWdttAcceptReply(result) { log.Printf("[КАПЧА] Неточный ответ без ID проигнорирован"); continue }
  				enqueueCaptchaResult(result)
  				log.Printf("[КАПЧА] Результат от Kotlin принят (request=%q)", result.RequestID)
-@@ -482,3 +483,4 @@ func main() {
++			case strings.HasPrefix(line, "TURN_CREDS|"):
++				mcrfWdttAccountTurnReply(line)
+ 			default:
+ 				log.Printf("[STDIN] Неизвестная команда проигнорирована")
+ 			}
++		}
++		if scanner.Err() != nil {
++			mcrfWdttStage("stdin-read-failed")
++		} else {
++			mcrfWdttStage("stdin-closed")
+ 		}
+ 	}()
+ 
+@@ -399,6 +408,7 @@
+ 		for {
+ 			time.Sleep(2 * time.Second)
+ 			if os.Getppid() != ppid {
++				mcrfWdttStage("parent-exited")
+ 				os.Exit(0)
+ 			}
+ 		}
+@@ -479,9 +489,23 @@
+ 	httpAuth := flag.Bool("http-auth", false, "требовать логин и пароль HTTP-прокси из stdin")
+ 	proxyAllowedCIDR := flag.String("proxy-allow-cidr", "", "разрешённая подсеть клиента для LAN-прокси")
+ 
 +	mcrfPath := flag.String("mcrf-config", "", "private MCRF configuration")
 +	mcrfEnrollPath := flag.String("mcrf-enroll-masque", "", "private explicit MASQUE enrollment")
  	flag.Parse()
@@ -32,18 +68,69 @@ diff --git a/go_client/main.go b/go_client/main.go
 +		var err error
 +		startupSecrets, err = mcrfApply(*mcrfPath)
 +		if err != nil { log.Fatal("MCRF: invalid private configuration") }
++		mcrfWdttStage("config-accepted")
 +		*vkHash = startupSecrets.VKHashes
 +		*connPassword = startupSecrets.ConnectionPassword
 +	}
  	if *startupConfigStdin {
-@@ -796,3 +805,4 @@ func main() {
+ 		select {
+ 		case result := <-startupConfigCh:
+@@ -552,7 +576,7 @@
+ 	customClientSecret := os.Getenv("WDTT_CUSTOM_VK_CLIENT_SECRET")
+ 	_ = os.Unsetenv("WDTT_CUSTOM_VK_CLIENT_ID")
+ 	_ = os.Unsetenv("WDTT_CUSTOM_VK_CLIENT_SECRET")
+-	if *startupConfigStdin {
++	if *startupConfigStdin || *mcrfPath != "" {
+ 		customClientID = startupSecrets.CustomVKClientID
+ 		customClientSecret = startupSecrets.CustomVKClientSecret
+ 	}
+@@ -764,8 +788,10 @@
+ 				finalConf = strings.Join(newLines, "\n")
+ 			}
+ 			if normalizedClientMode == "auto" || normalizedClientMode == "socks5" || normalizedClientMode == "http" {
++				mcrfWdttStage("wireguard-config-received")
+ 				wgDevice, tunnelNetwork, err := startSocksWireGuard(finalConf)
+ 				if err != nil {
++					mcrfWdttStage("wireguard-init-failed")
+ 					log.Printf("PROXY_ERROR|Не удалось запустить userspace WireGuard: %v", err)
+ 					cancel()
+ 					return
+@@ -795,6 +821,7 @@
+ 					*socksUDP || normalizedClientMode == "auto",
+ 					*proxyAllowedCIDR,
  					func(addresses []string) {
 +						fmt.Println("MCRF_READY")
  						log.Printf(
  							"PROXY_READY|%s|%s|udp=%t|auth=%t",
+ 							normalizedClientMode,
+@@ -884,6 +911,7 @@
+ 	}
+ 
+ 	wg.Wait()
++	mcrfWdttStage("workers-ended")
+ 	close(configCh)
+ 	<-configDone
+ 	log.Println("[КЛИЕНТ] Все воркеры завершены")
 diff --git a/go_client/creds.go b/go_client/creds.go
 --- a/go_client/creds.go
 +++ b/go_client/creds.go
+@@ -364,5 +364,5 @@
+ 		return fmt.Errorf("INVALID_JOIN_LINK")
+-	case strings.Contains(msg, "anonym"):
++	case code == "980" || strings.Contains(msg, "anonym") || strings.Contains(msg, "call requires auth"):
+ 		return fmt.Errorf("ANON_BLOCKED")
+ 	case strings.Contains(msg, "full"):
+ 		return fmt.Errorf("CALL_FULL")
+@@ -435,6 +435,9 @@
+ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (fetchedTurnCredentials, error) {
+ 	vkRequestMu.Lock()
+ 	defer vkRequestMu.Unlock()
++	if mcrfWdttAccountMode.Load() {
++		return mcrfWdttRequestAccountTurn(ctx, link)
++	}
+ 
+ 	// Throttle: 3-6 seconds between requests
+ 	minInterval := 3*time.Second + time.Duration(rand.Intn(3000))*time.Millisecond
 @@ -962,3 +962,5 @@
  func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCaptchaError, mode string, timeout time.Duration) (string, error) {
 +	if mcrfWdttCaptchaProbe() { return "", fmt.Errorf("captcha requires interactive connection") }
@@ -84,3 +171,14 @@ diff --git a/go_client/creds.go b/go_client/creds.go
 +		token, err := mcrfWdttCaptchaReply(response.Value)
 +		return token, true, err
  	}
+diff --git a/go_client/group.go b/go_client/group.go
+--- a/go_client/group.go
++++ b/go_client/group.go
+@@ -515,6 +515,7 @@
+ 		close(signalPrimaryCredentials)
+ 	}
+ 	if err != nil && getConfig {
++		mcrfWdttStage("turn-bootstrap-failed")
+ 		log.Printf("[ГРУППА #%d] Стартовые креды не получены: %v; завершаем запуск для чистого повтора", groupID, err)
+ 		cancel()
+ 		return

@@ -7,6 +7,7 @@ param(
     [string]$DnsttFixtureStage='',
     [string]$WarpScannerStage='',
     [string]$WgBackendStage='',
+    [string]$WgFlowStage='',
     [string]$PrimaryCoreStage='',
     [string]$DispatcherNativeStage='',
     [string]$OpenFluxPromotionStage='',
@@ -210,6 +211,38 @@ $taskOpenFluxProviderRelative=$null
 $taskOpenFluxProviderV2Relative=$null
 $taskOpenFluxProviderV3Relative=$null
 $taskExternalInputs=@{}
+$taskWgFlowRelative=$null
+if($WgFlowStage){
+    if(!$P2WgCandidate -or !$WgBackendStage -or $ExportWgBackend -or ':wg-module:assembleDebug' -notin $Task -or
+       $taskWgReceipt.packetRelayContract -cne 'owned_socks5_udp_relay_v1') {throw 'WG flow requires the owned debug batch and exact relay-capable WG stage'}
+    $taskFlowRoot=Get-Item -LiteralPath ([IO.Path]::GetFullPath($WgFlowStage))
+    if(!$taskFlowRoot.PSIsContainer -or $taskFlowRoot.LinkType -or $taskFlowRoot.Parent.FullName -ine 'D:\MCRF\Builds\Android' -or
+       $taskFlowRoot.Name -cnotmatch '^wg-flow-[a-f0-9]{32}$') {throw 'WG flow stage outside the dedicated build directory'}
+    $taskFlowReceiptPath=Join-Path $taskFlowRoot.FullName 'receipt.json'
+    $taskFlowReceiptFile=Get-Item -LiteralPath $taskFlowReceiptPath
+    if($taskFlowReceiptFile.LinkType -or $taskFlowReceiptFile.Length -gt 65536) {throw 'Invalid WG flow stage receipt'}
+    $taskFlowProof=Get-Content -LiteralPath $taskFlowReceiptPath -Raw | ConvertFrom-Json
+    if($taskFlowProof.state -cne 'COMPILED_NOT_EXECUTED' -or $taskFlowProof.capability -cne 'owned_wg_flow_adapter_v1') {throw 'WG flow stage is incomplete'}
+    $taskWgFlowRelative="ports/android/.native-stages/$($taskFlowRoot.Name)"
+    $taskFlowInputs=@('receipt.json')
+    $taskFlowSource=@('go.mod','go.sum','adapter.go','socks.go','udp.go','cmd/wgflow/main.go')
+    $taskFlowInputs+=@($taskFlowSource | ForEach-Object {"source/$_"})
+    $taskFlowInputs+=@('arm64-v8a','armeabi-v7a','x86_64' | ForEach-Object {"jni/$_/libwgflow.so"})
+    foreach($taskNotice in $taskFlowProof.notices){
+        if($taskNotice.name -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,139}$'){throw 'Invalid WG flow notice name'}
+        $taskFlowInputs+="assets/licenses/wg-flow/$($taskNotice.name)"
+    }
+    foreach($taskFlowInput in $taskFlowInputs){
+        $taskFile=Get-Item -LiteralPath (Join-Path $taskFlowRoot.FullName $taskFlowInput)
+        if($taskFile.PSIsContainer){throw 'WG flow snapshot input must be a file'}
+        $taskNode=$taskFile
+        while($taskNode.FullName -ine $taskFlowRoot.FullName){
+            if($taskNode.LinkType){throw 'Linked WG flow snapshot input'}
+            $taskNode=if($taskNode.PSIsContainer){$taskNode.Parent}else{$taskNode.Directory}
+        }
+        $taskExternalInputs["$taskWgFlowRelative/$taskFlowInput"]=$taskFile.FullName
+    }
+}
 $taskOpenFluxFreshRelative=$null
 if($OpenFluxFreshStage){
     $taskFreshRoot=[IO.Path]::GetFullPath($OpenFluxFreshStage)
@@ -690,6 +723,7 @@ if($S3BypassStage){
     if(@($taskS3Notices.missingModules).Count){throw 'S3 dependency notices need review; keep existing compiled binaries, do not rebuild them'}
     if($taskS3Receipt.controlFile -cne 'producer-control.ps1' -or (Get-FileHash -LiteralPath (Join-Path $taskS3Root 'producer-control.ps1') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $taskS3Receipt.controlSha256){throw 'Native producer snapshot differs from its receipt'}
     $taskS3Files=@('receipt.json','source-manifest.json','notice-manifest.json','producer-control.ps1')
+    if($taskS3Receipt.s3UnderlayContract -eq 1){$taskS3Files+='s3-underlay-host-tests.log'}
     foreach($taskNotice in $taskS3Notices.files){
         $taskRelative='licenses/'+$taskNotice.file
         $taskNoticeFile=[IO.Path]::GetFullPath((Join-Path $taskS3Root $taskRelative))
@@ -727,7 +761,7 @@ function Resolve-TaskSource([string]$Relative){if($taskExternalInputs.ContainsKe
 $taskInputs=@(
     'ports/android/settings.gradle.kts','ports/android/build.gradle.kts','ports/android/gradle.properties',
     'ports/android/gradle/wrapper/gradle-wrapper.jar','ports/android/gradle/wrapper/gradle-wrapper.properties',
-    'ports/android/app/build.gradle.kts','ports/android/app/proguard-rules.pro',
+    'ports/android/app/build.gradle.kts','ports/android/app/proguard-rules.pro','ports/android/anubis-module/build.gradle.kts',
     'ports/android/engines/build.gradle.kts','ports/android/engines/EngineUpdateOptionalManifest.xml','ports/android/engines/EngineUpdatePrimaryManifest.xml','ports/android/engines/EngineUpdateTelegramManifest.xml','ports/android/engines/EngineUpdateTelegramStage.json','ports/android/transports/transport-lock.json',
     'ports/android/android-core-lock.json'
     'ports/android/primary-spi/build.gradle.kts','ports/android/primary-spi/contract-lock.json',
@@ -741,6 +775,7 @@ $taskInputs=@(
     'work/steer-android-port/android-vpn/integration-helper/src/main/java/org/mcrf/steerprep/json/SteerNativeFlowShape.java'
 )
 $taskInputs+=@($taskExternalInputs.Keys)
+if($taskWgFlowRelative){$taskInputs+=@($taskFlowSource | ForEach-Object {"ports/android/transports/wg-flow-adapter/$_"})}
 if($OpenFluxFreshStage){
     foreach($taskName in $taskFreshProof.sources.psobject.Properties.Name){$taskInputs+="ports/android/transports/openflux/$taskName"}
 }
@@ -818,7 +853,7 @@ if($taskDnsttFixtureRelative){
 function Get-TaskInputList {
     Push-Location $taskWorkspace
     try {
-        $files=@($taskInputs)+@(& rg --files --hidden ports/android/app/src ports/android/app/libs ports/android/engines/src ports/android/primary-spi/src ports/android/wg-module ports/android/transports/wg-backend/android/src ports/android/optional-cores/licenses ports/android/primary-cores/singbox/src ports/catalogue ports/fixtures |
+        $files=@($taskInputs)+@(& rg --files --hidden -g '!ports/android/wg-module/build/**' ports/android/app/src ports/android/app/libs ports/android/anubis-module/src ports/android/engines/src ports/android/primary-spi/src ports/android/wg-module ports/android/transports/wg-backend/android/src ports/android/optional-cores/licenses ports/android/primary-cores/singbox/src ports/catalogue ports/fixtures |
             Where-Object {$_ -notmatch '^ports[/\\]android[/\\]engines[/\\]src[/\\].*[/\\]jniLibs[/\\]'})
         if($LASTEXITCODE -ne 0){throw 'Unable to inventory integration inputs'}
         if($P1OwnerFixture){$files+=@(& rg --files --hidden ports/android/p1-owner-probe/src ports/android/p1-owner-peer/src ports/android/WireGuardFixtures/cmd/WireGuardPeer);if($LASTEXITCODE -ne 0){throw 'Unable to inventory P1 helper pair/independent packet peer sources'}}
@@ -880,7 +915,7 @@ if($BuildScratchRoot){
     $taskScratch=Join-Path $taskScratchRoot ([IO.Path]::GetFileName($taskSnapshot))
     if(Test-Path -LiteralPath $taskScratch){throw 'Build scratch already exists'}
     New-Item -ItemType Directory -Path $taskScratch|Out-Null
-    foreach($taskModule in @('app','engines','primary-spi','primary-adapter','wg-module')){
+    foreach($taskModule in @('app','anubis-module','engines','primary-spi','primary-adapter','wg-module')){
         $taskOutput=Join-Path $taskScratch $taskModule
         New-Item -ItemType Directory -Path $taskOutput|Out-Null
         $taskLink=Join-Path $taskAndroid "$taskModule/build"
@@ -946,6 +981,7 @@ if($taskSwgRelative.Count){$taskExtra+='-PswgNativeCandidateGate=true'}
 if($taskSwgP3 -or $taskCsqttLegacyP3){$taskExtra+='-Pp3TurnPerformanceGate=true'}
 if($taskWarpRelative){$taskExtra+="-PwarpScannerStage=$(Join-Path $taskSnapshot $taskWarpRelative)";$taskExtra+='-PwarpScannerCandidateGate=true'}
 if($taskWgRelative){$taskExtra+="-PwgBackendStage=$(Join-Path $taskSnapshot $taskWgRelative)";$taskExtra+='-PwgBackendCandidateGate=true'}
+if($taskWgFlowRelative){$taskExtra+="-PwgFlowStage=$(Join-Path $taskSnapshot $taskWgFlowRelative)"}
 if($TestRelease){$taskExtra+='-PtestRelease=true'}
 if($P1OwnerFixture){
     $taskP1FrozenReady=Join-Path $taskSnapshot $taskP1BatchRelative

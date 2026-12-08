@@ -23,4 +23,6 @@ internal class ClientPrimaryProbeResults(ids: List<String>, private val progress
         values.keys.toList().forEach { if (it !in completed) record(it, -1) }
         return values.toMap()
     }
+
+    @Synchronized fun completedValues(): Map<String, Long> = values.filterKeys { it in completed }
 }

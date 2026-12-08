@@ -1,0 +1,18 @@
+package filesystem
+
+import (
+    "embed"
+    "io"
+)
+
+// Only these build-pinned datasets are supplied by the primary APK. Arbitrary
+// subscription file references remain rejected by the full-profile parser.
+//go:embed mcrf-primary-geodata/geosite.dat mcrf-primary-geodata/geoip.dat
+var mcrfPrimaryGeoData embed.FS
+
+func mcrfPrimaryOpenGeoData(name string) (io.ReadCloser, bool) {
+    if name != "geosite.dat" && name != "geoip.dat" { return nil, false }
+    file, err := mcrfPrimaryGeoData.Open("mcrf-primary-geodata/" + name)
+    if err != nil { panic("primary geodata missing from verified build") }
+    return file, true
+}

@@ -9,7 +9,7 @@ import java.util.Locale
 internal object LogRetention {
     const val KEY="logsRetentionMinutes"
     const val DEFAULT=60
-    const val MAX_BYTES=1024*1024
+    const val MAX_BYTES=2*1024*1024
     val minutes=listOf(5,15,30,60,180,1440)
     fun normalize(value:Int)=value.takeIf {it in minutes}?:DEFAULT
     fun label(value:Int)=when(normalize(value)){180->"3ч";1440->"1д";else->"${normalize(value)}м"}

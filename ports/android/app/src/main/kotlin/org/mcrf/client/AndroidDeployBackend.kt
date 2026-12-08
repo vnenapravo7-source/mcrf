@@ -50,15 +50,28 @@ class AndroidDeployBackend(private val store: AndroidDeployStore,private val vk:
         AndroidDeployScripts.addTransport(AndroidDeployRecipe.all.single {it.id==recipeId},target,record)
         return begin(recipeId,target,trust,record)
     }
-    private fun begin(recipeId:String,input:AndroidDeployTarget,trust:((String,String)->Boolean)?,saved:JSONObject?):Boolean {
-        val target=input.snapshot();AndroidDeployPlan.validate(recipeId,target)
+    fun removeDeployment(recipeId:String,input:AndroidDeployTarget,saved:JSONObject):Boolean {
+        val template=saved.getJSONObject("transport_template")
+        val key=AndroidDeployHistory.resultKey(input,recipeId)
+        require(saved.optBoolean("managed_removal") &&
+            saved.optString("recipe_id")==recipeId && saved.optString("operation_id")==input.operationId &&
+            template.getString("host")==input.host && template.getString("sshPort")==input.sshPort.toString() &&
+            template.getString("user")==input.user &&
+            store.get("deployResults").optJSONObject(key)?.optBoolean("managed_removal")==true) {
+            "Установка MCRF или исходный SSH-сервер не подтверждены."
+        }
+        AndroidDeployRemoval.marker(recipeId,input.operationId)
+        return begin(recipeId,input,{ _,_->false },null,removing=true)
+    }
+    private fun begin(recipeId:String,input:AndroidDeployTarget,trust:((String,String)->Boolean)?,saved:JSONObject?,removing:Boolean=false):Boolean {
+        val target=input.snapshot();if(!removing)AndroidDeployPlan.validate(recipeId,target)
         if(!RemoteServerOperationGate.acquire(target.operationId))return false
         if(!busy.compareAndSet(false,true)){RemoteServerOperationGate.release(target.operationId);return false}
         operationLease=target.operationId
-        cancelled.set(false);publish(AndroidDeployState(true,"Проверка установщика",recipeId=recipeId,deploymentId=target.deploymentId))
+        cancelled.set(false);publish(AndroidDeployState(true,if(removing)"Подтверждение установки MCRF" else "Проверка установщика",recipeId=recipeId,deploymentId=target.deploymentId))
         try {future=worker.submit {
             operationThread=Thread.currentThread()
-            try { install(AndroidDeployRecipe.all.first { it.id==recipeId },target,trust,saved) }
+            try { install(AndroidDeployRecipe.all.first { it.id==recipeId },target,trust,saved,removing) }
             catch(e: Exception) { publish(state.copy(error=if(cancelled.get()) "Операция остановлена. Выполненные изменения VPS могут сохраниться" else safe(e.message ?: "Ошибка SSH/установки",target),phase="Остановлено")) }
             finally { ssh?.disconnect();ssh=null;hostTrust=null;operationThread=null;publish(state.copy(running=false,trustRequestId="",trustEndpoint="",trustFingerprint=""));operationLease=null;RemoteServerOperationGate.release(target.operationId);busy.set(false) }
         }}catch(error:Exception){
@@ -71,21 +84,39 @@ class AndroidDeployBackend(private val store: AndroidDeployStore,private val vk:
     private fun safe(text: String,t: AndroidDeployTarget): String {
         var s=text.replace(Regex("\u001b\\[[0-?]*[ -/]*[@-~]"),"")
         val swgSecrets=t.options.optJSONArray("swg_profiles")?.let { a ->(0 until a.length()).flatMap {i -> val calls=a.getJSONObject(i).optJSONArray("vk_calls") ?: JSONArray();(0 until calls.length()).map(calls::getString)}} ?: emptyList()
-        val secrets=swgSecrets+listOf(t.sshPassword,t.privateKey,t.keyPassword,t.panelPassword,t.options.optString("carrier_url"),t.options.optString("s3_access_key"),t.options.optString("s3_secret_key")) +
+        // Script envelopes are JSON, while installer output can print individual
+        // URLs/settings. Redacting only the serialized envelope leaks those values.
+        val scriptSecrets=if(t.options.optString("transport")=="script")runCatching {
+            val script=JSONObject(t.options.optString("carrier_url"))
+            listOf(script.optString("url"))+script.optJSONObject("settings")?.let { settings ->
+                settings.keys().asSequence().map { settings.optString(it) }.toList()
+            }.orEmpty()
+        }.getOrDefault(emptyList())else emptyList()
+        val secrets=swgSecrets+scriptSecrets+t.privateKey.lineSequence().filter {it.length>=16}.toList()+listOf(t.sshPassword,t.privateKey,t.keyPassword,t.panelPassword,t.options.optString("carrier_url"),t.options.optString("s3_access_key"),t.options.optString("s3_secret_key"),t.options.optString("dion_key"),t.options.optString("dion_room"),runCatching { AndroidDeployOlcDion.serviceProfile(t) }.getOrDefault("")) +
             (t.options.optJSONArray("vk_calls")?.let { a -> (0 until a.length()).map(a::getString) } ?: emptyList())
-        for(secret in secrets.filter { it.isNotEmpty() }) s=s.replace(secret,"[скрыто]")
+        for(secret in secrets.filter { it.isNotEmpty() }.distinct().sortedByDescending {it.length}) s=s.replace(secret,"[скрыто]")
         if(Regex("(?i)password|passwd|secret|token|private.?key|call/join|://.*[?&](pass|hash)").containsMatchIn(s)) return "Учётные данные обработаны; доступны в результате установки"
         return s.take(1000)
     }
     private fun log(line: String,t: AndroidDeployTarget) { publish(state.copy(logs=(state.logs+safe(line,t)+"\n").takeLast(100_000))) }
-    private fun install(recipe: AndroidDeployRecipe,initial: AndroidDeployTarget,trust: ((String,String) -> Boolean)?,saved:JSONObject?) {
+    private fun install(recoveryRecipe: AndroidDeployRecipe,initial: AndroidDeployTarget,trust: ((String,String) -> Boolean)?,saved:JSONObject?,removing:Boolean) {
         checkActive()
         AndroidDeploySshPreflight.verify()
         AndroidDeploySshPreflight.verifyPrivateKey(initial.privateKey,initial.keyPassword)
         var target=initial
-        val installer=if(saved==null&&recipe.id!=S3BypassProfile.KIND)AndroidDeployScripts.pin(recipe,download(recipe))else null
+        // Only NEW installs follow official main. Saved-panel provisioning never resolves or runs an installer.
+        val resolved=if(!removing&&saved==null&&recoveryRecipe.id=="swg") {
+            phase("Проверка актуального SWG Panel")
+            SwgPanelReleaseResolver(checkActive=::checkActive).resolve()
+        } else null
+        val recipe=resolved?.recipe ?: recoveryRecipe
+        val installer=if(!removing&&saved==null&&recipe.id !in setOf(S3BypassProfile.KIND,AndroidDeployOlcDion.RECIPE))AndroidDeployScripts.pin(recipe,download(recipe,resolved?.bootstrap))else null
+        if(resolved!=null) {
+            phase("SWG Panel ${recipe.version} · ${recipe.commit.take(12)}")
+            log("SWG Panel ${recipe.version} · ${recipe.url} · SHA-256 ${recipe.sha256}",target)
+        }
         checkActive()
-        if(recipe.id=="swg" && target.options.optBoolean("create",true)) {
+        if(!removing&&recipe.id=="swg" && target.options.optBoolean("create",true)) {
             phase("Подготовка звонков VK")
             if(target.options.has("swg_profiles")) {
                 val prepared=AndroidDeploySwg.profiles(target.options).map { p ->
@@ -145,12 +176,32 @@ class AndroidDeployBackend(private val store: AndroidDeployStore,private val vk:
         val probe=exec(session,"id -u; . /etc/os-release; printf '\\nMCRF_OS=%s\\n' \"\$ID\"",t,30_000)
         require(probe.first==0 && Regex("MCRF_OS=(debian|ubuntu)\\b").containsMatchIn(probe.second)) { "Поддерживаются Debian и Ubuntu" }
         val prefix=if(probe.second.startsWith("0\n")) "" else { require(exec(session,"sudo -n true",t,30_000).first==0) { "Нужен root или sudo без пароля" };"sudo -n " }
-        val exists=when(recipe.id) { S3BypassProfile.KIND -> "test -e "+AndroidDeployPlan.quote("/opt/"+AndroidDeployS3.service(t.operationId));"3xui" -> "test -e /usr/local/x-ui/x-ui";"openflux" -> "test -d /etc/openflux-deploy";else -> "test -d /etc/swg-panel" }
+        if(removing) {
+            phase("Удаление установки MCRF с VPS")
+            val removal=exec(session,prefix+"bash -c "+AndroidDeployPlan.quote(AndroidDeployRemoval.remove(recipe.id,t.operationId)),t,120_000L)
+            require(removal.first==0) { "Не удалось удалить установку MCRF. Подробности в журнале операции." }
+            store.update("deployResults") { results ->
+                val key=AndroidDeployHistory.resultKey(t,recipe.id)
+                val root=results.optJSONObject(key)
+                if(root!=null) {
+                    AndroidDeployHistory.entries(results).filter { entry ->
+                        entry.key==key || (t.deploymentId.isNotBlank()&&entry.recipe==recipe.id&&
+                            entry.result.optString("deployment_id")==t.deploymentId&&
+                            root.optString("panel_url").isNotBlank()&&
+                            entry.result.optString("panel_url")==root.optString("panel_url")&&
+                            entry.result.optString("certificate_sha256")==root.optString("certificate_sha256"))
+                    }.forEach {results.remove(it.key)}
+                }
+            }
+            phase("Установка MCRF удалена с VPS")
+            return
+        }
+        val exists=when(recipe.id) { AndroidDeployOlcDion.RECIPE -> "test -e "+AndroidDeployPlan.quote("/opt/"+AndroidDeployOlcDion.service(t.operationId))+" || test -e "+AndroidDeployPlan.quote("/etc/systemd/system/"+AndroidDeployOlcDion.service(t.operationId)+".service");S3BypassProfile.KIND -> "test -e "+AndroidDeployPlan.quote("/opt/"+AndroidDeployS3.service(t.operationId));"3xui" -> "test -e /usr/local/x-ui/x-ui";"openflux" -> "test -d /etc/openflux-deploy";else -> "test -d /etc/swg-panel" }
         val existing=exec(session,prefix+"sh -c "+AndroidDeployPlan.quote(exists),t,30_000)
         require(existing.first in 0..1) { "Не удалось проверить существующую панель" }
         if(saved!=null)require(existing.first==0){"Существующая панель не найдена. Повторная установка не запускалась"}
-        else require(existing.first!=0 || t.allowExisting) { "Панель уже установлена; остановлено без перезаписи" }
-        val ports=mutableListOf<Int>().apply {if(saved==null&&recipe.id!=S3BypassProfile.KIND)add(t.panelPort)}
+        else require(existing.first!=0 || (t.allowExisting && recipe.id!=AndroidDeployOlcDion.RECIPE)) { "Панель уже установлена; остановлено без перезаписи" }
+        val ports=mutableListOf<Int>().apply {if(saved==null&&recipe.id!=S3BypassProfile.KIND&&recipe.id!=AndroidDeployOlcDion.RECIPE)add(t.panelPort)}
         if(t.options.optBoolean("create",true)) {
             val o=AndroidDeployPlan.normalizedOptions(t)
             when(recipe.id) { "3xui" -> { if(o.optBoolean("tcp")) ports.add(o.getInt("tcp_port"));if(o.optBoolean("grpc")) ports.add(o.getInt("grpc_port")) };"openflux" -> if(o.getString("transport")=="direct") ports.add(o.getInt("direct_port"));"swg" -> { if(o.has("swg_profiles"))ports.addAll(AndroidDeploySwg.ports(o)) else {ports.add(o.getInt("relay_port"));if(!AndroidDeploySwg.isCsqtt(o.getString("relay_kind"))) ports.add(o.getInt("wg_port"))} } }
@@ -159,6 +210,12 @@ class AndroidDeployBackend(private val store: AndroidDeployStore,private val vk:
             val occupied=exec(session,"ss -ltnuH "+AndroidDeployPlan.quote("sport = :$port"),t,30_000)
             require(occupied.first==0 && occupied.second.isBlank()) { "Порт $port занят или не удалось проверить его" }
         }
+        if (saved == null && t.options.optBoolean(AndroidDeploySwap.KEY, true)) {
+            checkActive()
+            phase("Проверка и настройка swap")
+            val swap = exec(session, prefix + "bash -c " + AndroidDeployPlan.quote(AndroidDeploySwap.command(recipe.id)), t, 120_000L)
+            require(swap.first == 0) { "Не удалось безопасно завершить настройку swap" }
+        }
         checkActive();val dir="/tmp/mcrf-deploy-"+UUID.randomUUID().toString().replace("-","")
         require(exec(session,"umask 077; mkdir -m 700 "+AndroidDeployPlan.quote(dir),t,30_000).first==0) { "Не удалось создать каталог установки" }
         var succeeded=false
@@ -166,17 +223,30 @@ class AndroidDeployBackend(private val store: AndroidDeployStore,private val vk:
             phase(if(saved==null)"Передача проверенного установщика" else "Подготовка транспорта без переустановки панели")
             val sftp=session.openChannel("sftp") as ChannelSftp;sftp.connect(30_000)
             try {
-                val files=if(saved==null)listOfNotNull(installer?.let {"installer.sh" to it},"run.sh" to AndroidDeployScripts.build(recipe,t,dir))
+                val files=if(saved==null)listOfNotNull(installer?.let {"installer.sh" to it},"run.sh" to if(recipe.id==AndroidDeployOlcDion.RECIPE)AndroidDeployOlcDion.build(t,dir)else AndroidDeployScripts.build(recipe,t,dir))
                     else listOf("run.sh" to ("echo $$ > "+AndroidDeployPlan.quote("$dir/pid")+"\n"+AndroidDeployScripts.addTransport(recipe,t,saved)))
                 for((name,content) in files) {
                     checkActive();sftp.put(content.byteInputStream(),"$dir/$name");sftp.chmod(448,"$dir/$name")
                 }
             } finally { sftp.disconnect() }
             phase(if(saved==null)"Установка и проверка подключений" else "Проверка сертификата и создание транспорта")
-            val execution=exec(session,prefix+"setsid bash "+AndroidDeployPlan.quote("$dir/run.sh"),t,30*60_000L,true)
+            val run="setsid bash "+AndroidDeployPlan.quote("$dir/run.sh")
+            val installCommand=if(saved==null&&!t.allowExisting)
+                "bash -c "+AndroidDeployPlan.quote(AndroidDeployRemoval.wrap(recipe.id,t.operationId,run)) else run
+            val execution=exec(session,prefix+installCommand,t,30*60_000L,true)
             require(execution.first==0) { "Установщик завершился с кодом ${execution.first}; изменения VPS могут сохраниться" }
             val decoded=AndroidDeployOutput();require(decoded.accept(execution.second.trimEnd('\n'))) { "Нет подтверждения результата установки" }
             val result=AndroidDeployHistory.record(decoded.result(),t,recipe.id)
+            if(saved==null&&!t.allowExisting&&AndroidDeployRemoval.paths(recipe.id,t.operationId).isNotEmpty()) {
+                val receipt=AndroidDeployRemoval.marker(recipe.id,t.operationId)
+                if(exec(session,prefix+"test -f "+AndroidDeployPlan.quote(receipt),t,30_000).first==0)
+                    result.put("managed_removal",true)
+            }
+            // core_commit is already allowed by encrypted history/backup validation. Do not invent a pin for old records.
+            if(recipe.id=="swg") {
+                if(resolved!=null)result.put("core_commit",recipe.commit)
+                else if(saved?.has("core_commit")==true)result.put("core_commit",saved.get("core_commit"))
+            }
             AndroidDeployPlan.validateResult(result,t)
             store.update("deployResults") { it.put(AndroidDeployHistory.resultKey(t,recipe.id),result) }
             if(!result.optBoolean("provision_requested")||result.optBoolean("provision_complete")){
@@ -191,19 +261,29 @@ class AndroidDeployBackend(private val store: AndroidDeployStore,private val vk:
             // Only this operation's exact private temporary directory is touched. Cancellation never claims rollback.
             if(session.isConnected && !cancelled.get()) {
                 if(!succeeded) runCatching { exec(session,prefix+"sh -c "+AndroidDeployPlan.quote("p=\$(cat "+AndroidDeployPlan.quote("$dir/pid")+" 2>/dev/null || true); case \"\$p\" in ''|*[!0-9]*) exit 0;; esac; kill -TERM -- -\"\$p\" 2>/dev/null || true"),t,10_000) }
-                runCatching { exec(session,prefix+"sh -c "+AndroidDeployPlan.quote("rm -f -- "+listOf("run.sh","installer.sh","pid").joinToString(" ") { AndroidDeployPlan.quote("$dir/$it") }+"; rmdir -- "+AndroidDeployPlan.quote(dir)),t,10_000) }.onFailure { log("Временные файлы могут остаться в $dir",t) }
+                runCatching {
+                    check(dir.matches(Regex("/tmp/mcrf-deploy-[a-f0-9]{32}")))
+                    val cleanup = "test ! -L " + AndroidDeployPlan.quote(dir) +
+                        " && rm -rf --one-file-system -- " + AndroidDeployPlan.quote(dir)
+                    check(exec(session,prefix+"sh -c "+AndroidDeployPlan.quote(cleanup),t,30_000).first==0)
+                }.onFailure { log("Временные файлы могут остаться в $dir",t) }
             }
         }
     }
-    private fun download(recipe: AndroidDeployRecipe): String {
+    private fun download(recipe: AndroidDeployRecipe,resolvedBytes: ByteArray?=null): String {
+        // Fresh SWG bytes go through the same digest gate as the historical pinned installers.
+        if(resolvedBytes!=null)return verifiedInstaller(recipe,resolvedBytes)
         val http=URL(recipe.url).openConnection() as HttpURLConnection
         http.connectTimeout=15_000;http.readTimeout=30_000;http.instanceFollowRedirects=false
         try {
             require(http.responseCode==200) { "Установщик: HTTP ${http.responseCode}" }
             val bytes=http.inputStream.use { readBounded(it,2_000_000) }
-            val hash=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
-            require(hash==recipe.sha256) { "SHA-256 установщика не совпал; SSH не изменён" };return String(bytes,Charsets.UTF_8)
+            return verifiedInstaller(recipe,bytes)
         } finally { http.disconnect() }
+    }
+    private fun verifiedInstaller(recipe: AndroidDeployRecipe,bytes: ByteArray): String {
+        val hash=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+        require(hash==recipe.sha256) { "SHA-256 установщика не совпал; SSH не изменён" };return String(bytes,Charsets.UTF_8)
     }
     private fun readBounded(input: java.io.InputStream,max: Int): ByteArray {
         val output=ByteArrayOutputStream();val b=ByteArray(8192)

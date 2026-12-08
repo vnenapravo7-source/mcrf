@@ -33,9 +33,10 @@ internal class AndroidDeployQuickAddUi(private val activity:MainActivity,private
             return
         }
         val base=19000+SecureRandom().nextInt(19000)
-        val body=EditorLayout.body(activity).apply {tag="androidDeploy.quickAdd"}
+        val body=EditorLayout.body(activity).apply {tag="androidDeploy.quickAdd";setPadding(activity.dp(16),activity.dp(16),activity.dp(16),activity.dp(16))}
         body.addView(activity.text(choice.label,14,Loft.MUTED),activity.space(0,12))
         fun editor(title:String,value:String,numeric:Boolean=false)=activity.editor(title).apply {
+            AndroidDeployUiStyle.field(this)
             setSingleLine();gravity=Gravity.CENTER_VERTICAL;setText(value)
             if(numeric)inputType=InputType.TYPE_CLASS_NUMBER
         }
@@ -60,15 +61,20 @@ internal class AndroidDeployQuickAddUi(private val activity:MainActivity,private
                 setOnClickListener {slots.append(manual)}
             }else null
             manualButton?.let {body.addView(it,activity.space(0,8))}
-            if(account.linked()){
+            val vkStatus=account.status()
+            if(vkStatus==VkRelayAccount.Status.LINKED){
                 val amounts=listOf(1,2,3,5,6,10,15,20,30,50)
-                val amount=HomeUiControls.selector(activity,amounts.map {"$it звонков"},amounts.indexOf(count)){index->count=amounts[index]}.apply {visibility=View.GONE}
+                val amount=HomeUiControls.selector(activity,amounts.map {"$it звонков"},amounts.indexOf(count)){index->count=amounts[index]}.apply {AndroidDeployUiStyle.field(this);visibility=View.GONE}
                 body.addView(CheckBox(activity).apply {
                     text="Создать звонки из VK";textSize=14f;setTextColor(Loft.INK)
+                    AndroidDeployUiStyle.field(this);minHeight=activity.dp(48);setPadding(activity.dp(12),activity.dp(8),activity.dp(12),activity.dp(8))
                     buttonTintList=android.content.res.ColorStateList.valueOf(Loft.ACCENT)
                     setOnCheckedChangeListener {_,checked->automatic=checked;slots.visibility=if(checked)View.GONE else View.VISIBLE;manualButton?.visibility=slots.visibility;amount.visibility=if(checked)View.VISIBLE else View.GONE}
                 },activity.space(0,8))
                 body.addView(amount,activity.space(0,8))
+            }else if(vkStatus==VkRelayAccount.Status.SIGN_IN_REQUIRED){
+                body.addView(activity.text("Сеанс VK истёк. Для создания звонков войдите снова в разделе VK Turn.",12,Loft.MUTED),
+                    activity.space(0,8))
             }
         }
         val error=activity.text("",12,Loft.ERROR).apply {tag="androidDeploy.quickAdd.error"}
@@ -82,6 +88,7 @@ internal class AndroidDeployQuickAddUi(private val activity:MainActivity,private
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if(backend.state.running||RemoteServerOperationGate.busy()){error.text="Дождитесь завершения операции сервера";return@setOnClickListener}
                 runCatching {
+                    require(!automatic||account.status()==VkRelayAccount.Status.LINKED) {"Сеанс VK истёк. Войдите снова в VK Turn."}
                     val title=AndroidDeployInventory.name(name.text.toString())
                     val selectedPort=port.text.toString().toIntOrNull()?:throw IllegalArgumentException("Укажите порт")
                     val selectedWg=wgPort.text.toString().toIntOrNull()?:throw IllegalArgumentException("Укажите порт WireGuard")

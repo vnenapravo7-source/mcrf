@@ -276,12 +276,12 @@ try{
     if($taskExpansion){
         # One affected native selection per changed module. Never fall through
         # into the old complete captcha/process-group suites.
-        $expected=switch($Kind){
+        $expected=@(switch($Kind){
             'csqtt' {@('TestCSQTTAccountOptionsRequirePrivateMatchingSession')}
             'qwdtt' {@('TestMcrfQwdttFingerprintHasMatchingBrowserIdentity')}
             'wdtt' {@('TestMcrfMasqueTransportCannotEnrollAndExplicitEnrollmentNeedsConsent','TestMcrfWdttProviderFlagsKeepDefaultsAndExplicitTransport','TestMcrfWdttProviderOptionsRejectUnsafeNamesAndClientLists')}
             'csqtt25' {@('Test25BridgePreservesExactWorkersAndNewSettingsWithoutLegacyRounding','TestRuntimeCannotAcceptMissingOrLegacyOrWrongArtifact','Test25OwnMaskingAndServerGenerationAreNotDropped','Test25UnifiedMaskingAndEmptyFingerprintRetainNewNativeDefaults','Test25AuthenticatedBridgeFieldsNeverBecomeNativeArguments','Test25ExplicitVersionAndWorkersNeverUseLegacyRounding','Test25CaptchaAndOwnTurnSettingsReachNativeSpec','Test25TokenBootstrapDoesNotTruncateOrMixManualHashPool','Test25MalformedUnknownOrUnsafeDataNeverLeaksInErrors')}
-        }
+        })
         if($Kind -in @('csqtt','csqtt25','qwdtt')){
             $expected+=@('TestMcrfChildFailurePreservesReasonWithoutSecrets','TestMcrfChildFailureRejectsPrivateControlAndOversizedOutput','TestMcrfChildFailureStructuredErrorAndTerminalControls')
         }
@@ -380,6 +380,11 @@ try{
             $taskReceipt.retainedAffectedLogSha256=(Get-FileHash -LiteralPath "$taskStage/retained-expansion-affected-tests.jsonl").Hash.ToLowerInvariant()
             $expected=if($allRetained){@()}else{@($failed)}
         }
+        if($Kind -ceq 'qwdtt'){
+            $expected=@($expected)+@('TestMcrfQwdttBridgeVkAuth','TestMcrfAccountTurnResponsesStayWithThePendingCall','TestMcrfQwdttGuestRefusalIsTerminalForThatCall')
+        }elseif($Kind -ceq 'wdtt'){
+            $expected=@($expected)+@('TestMcrfWdttAccountReplyOwnedByCallAndNonce','TestMcrfWdttGuestDenialStopsTheRejectedCall','TestMcrfWdttRejectsPrivateConfigBeforeDNS','TestMcrfWdttPrivateAndroidNeverFallsBackToUntaggedProof')
+        }
         $filter='^('+($expected -join '|')+')$'
         if($expected.Count){
         & $taskGo test -mod=readonly '-ldflags=-checklinkname=0' -json -run $filter ./... |
@@ -389,7 +394,7 @@ try{
             [IO.File]::WriteAllText("$taskStage/expansion-affected-tests.jsonl",'{"Action":"output","Output":"All affected methods retained by full source equality; zero new test execution"}',[Text.UTF8Encoding]::new($false))
         }
         $events=@(Get-Content -LiteralPath (Join-Path $taskStage 'expansion-affected-tests.jsonl')|ForEach-Object {$_|ConvertFrom-Json})
-        $passed=@($events|Where-Object {$_.Action -ceq 'pass' -and $_.Test}|ForEach-Object {$_.Test})
+        $passed=@($events|Where-Object {$_.Action -ceq 'pass' -and $_.Test -and $_.Test -notlike '*/*'}|ForEach-Object {$_.Test})
         if(@($events|Where-Object {$_.Action -cin @('skip','fail')}).Count -or (($passed|Sort-Object)-join ',') -cne (($expected|Sort-Object)-join ',')){throw 'Exact affected native selection incomplete, duplicated or skipped'}
         $taskReceipt.affectedCases=@($retainedCases)+@($passed)
         $taskReceipt.newAffectedExecutionCount=$passed.Count

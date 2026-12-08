@@ -216,3 +216,18 @@ internal class ClientPrimaryRuntimeDnsGate(val generation: Long) : AutoCloseable
         return true
     }
 }
+
+/** Identity stamp for one resolver attachment. Returning to a previous network
+ * never admits its earlier in-flight responses. Serialize select with network updates. */
+internal class PhysicalDnsPath<T : Any> {
+    class Stamp<T : Any>(val value: T)
+
+    @Volatile var current: Stamp<T>? = null
+        private set
+
+    fun select(value: T?) {
+        if (current?.value != value) current = value?.let(::Stamp)
+    }
+
+    fun isCurrent(stamp: Stamp<T>?): Boolean = stamp != null && current === stamp
+}

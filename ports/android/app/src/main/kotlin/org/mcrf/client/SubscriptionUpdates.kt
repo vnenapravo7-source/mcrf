@@ -57,22 +57,51 @@ object SubscriptionUpdates {
         val prefs = context.getSharedPreferences("identity", Context.MODE_PRIVATE)
         prefs.getString("hwid", null) ?: UUID.randomUUID().toString().also { check(prefs.edit().putString("hwid", it).commit()) }
     }
-    @JvmStatic fun fetch(context: Context, url: String): SubscriptionClient.Downloaded {
-        val options = SubscriptionOptionsStore.load(context)
-        return SubscriptionClient.fetch(url, hwid = if(options.sendDeviceHeaders) identity(context) else null,
+    internal fun options(context:Context,url:String,overrideAgent:String?=null,sendDeviceHeaders:Boolean?=null):SubscriptionOptions {
+        val global=SubscriptionOptionsStore.load(context)
+        val saved=Connections(context).apply {load()}.subscriptions()
+            .firstOrNull {it.getString("url")==SubscriptionClient.address(url).toString()}
+        return global.copy(userAgent=overrideAgent?:saved?.optString("userAgent")?.takeIf {it.isNotEmpty()}?:global.userAgent,
+            sendDeviceHeaders=sendDeviceHeaders?:SubscriptionDeviceConsent.allowed(saved,global.sendDeviceHeaders))
+            .also {SubscriptionOptions.header(it.userAgent)}
+    }
+    @JvmStatic @JvmOverloads fun fetch(context: Context, url: String,userAgent:String?=null,sendDeviceHeaders:Boolean?=null): SubscriptionClient.Downloaded {
+        val options = options(context,url,userAgent,sendDeviceHeaders)
+        val downloaded=AdaptivePolicyRuntime.measured(context, BatteryCostReport.Action.SUBSCRIPTION_UPDATE) { SubscriptionClient.fetch(url, hwid = if(options.sendDeviceHeaders) identity(context) else null,
             options = options, model = if(options.sendDeviceHeaders) Build.MODEL else null,
-            osVersion = if(options.sendDeviceHeaders) Build.VERSION.RELEASE else null)
+            osVersion = if(options.sendDeviceHeaders) Build.VERSION.RELEASE else null) }
+        return SubscriptionClient.Downloaded(downloaded.servers,downloaded.metadata,options.userAgent,sendDeviceHeaders=sendDeviceHeaders)
     }
     @JvmStatic fun refresh(context: Context, catalogue: Connections): SubscriptionChanges {
-        val fetched = linkedMapOf<String, SubscriptionClient.Downloaded>()
-        val budget=SubscriptionPayloadBudget()
         val snapshot = catalogue.subscriptions()
-        val expected = snapshot.associate { it.getString("url") to it.getString("id") }
-        snapshot.forEach { sub -> val url=sub.getString("url");val response=fetch(context,url);budget.accept(url,response);fetched[url]=response }
-        val changes = catalogue.refreshFetched(fetched, expected)
-        if(fetched.isNotEmpty())SubscriptionOpenRefresh.completed(context)
+        val defaultAgent = SubscriptionOptionsStore.load(context).userAgent
+        val batch = SubscriptionFetchBatch.fetch(snapshot, defaultAgent) { url, agent -> fetch(context, url, agent) }
+        val updated = if (batch.downloads.isEmpty()) SubscriptionChanges()
+            else catalogue.refreshFetched(batch.downloads, batch.expectedIds)
+        val changes = updated.copy(failedSubscriptions = batch.failedCount)
+        if (batch.failedCount > 0) {
+            ClientEvents.record(context, "Подписки", "Ошибка обновления части подписок · ${batch.failureDetails()}")
+        }
         ClientEvents.record(context, "Подписки", changes.summary())
         return changes
+    }
+    internal data class ProbeRefresh(val changed: Boolean, val failure: String? = null)
+    internal fun refreshDueForProbe(context: Context, catalogue: Connections, id: String,
+                                    checkActive: () -> Unit): ProbeRefresh {
+        checkActive()
+        val concurrentChange = catalogue.refreshPresentationFromStorage()
+        val options = SubscriptionOptionsStore.load(context)
+        val due = SubscriptionSchedule.dueSubscriptions(catalogue.subscriptions().filter { it.optString("id") == id },
+            options.intervalMinutes, System.currentTimeMillis())
+        if (due.isEmpty()) return ProbeRefresh(concurrentChange)
+        val batch = SubscriptionFetchBatch.fetch(due, options.userAgent, checkActive) { url, agent ->
+            fetch(context, url, agent)
+        }
+        if (batch.failedCount > 0) return ProbeRefresh(concurrentChange, batch.failureDetails())
+        val expectedRevision = catalogue.materialServerGroups().firstOrNull { it.id == id }?.entries?.map { it.id }
+        val changes = catalogue.refreshFetchedGuarded(batch.downloads, batch.expectedIds, checkActive)
+        val entries = catalogue.materialServerGroups().firstOrNull { it.id == id }?.entries?.map { it.id }
+        return ProbeRefresh(concurrentChange || changes.subscriptions > 0 || expectedRevision != entries)
     }
     @JvmStatic fun schedule(context: Context, hours: Int) {
         require(hours in HOURS)
@@ -87,9 +116,11 @@ object SubscriptionUpdates {
     }
     @JvmStatic fun scheduleMinutes(context: Context, minutes: Int) {
         SubscriptionSchedule.validateMinutes(minutes)
+        val subscriptions = Connections(context).apply { load() }.subscriptions()
+        val effective = SubscriptionSchedule.pollingMinutes(subscriptions, minutes)
         val scheduler = context.getSystemService(JobScheduler::class.java)
-        if (minutes == 0) { scheduler.cancel(JOB);scheduler.cancel(SubscriptionOpenRefresh.JOB);return }
-        val interval = minutes * 60_000L
+        if (effective == 0) { scheduler.cancel(JOB);scheduler.cancel(SubscriptionOpenRefresh.JOB);return }
+        val interval = effective * 60_000L
         // Opening the app must not postpone the next scheduled update indefinitely.
         if (scheduler.getPendingJob(JOB)?.intervalMillis == interval) return
         check(scheduler.schedule(JobInfo.Builder(JOB, ComponentName(context, SubscriptionUpdateService::class.java))
@@ -120,33 +151,42 @@ class SubscriptionUpdateService : JobService() {
             var phase=SubscriptionFailure.Phase.FETCH
             try {
                 if(fromOpen&&!SubscriptionOpenRefresh.dueNow(this))return@submit
+                if(!AdaptivePolicyRuntime.backgroundUpdatesAllowed(this)){retry=!fromOpen;return@submit}
                 val catalogue = Connections(this); catalogue.load()
-                runCatching {InviteCodeSync.refreshIfLinked(this)}.onFailure {
+                val options = SubscriptionOptionsStore.load(this)
+                if (SubscriptionOpenRefresh.inviteDue(this,options.intervalMinutes)) runCatching {
+                    InviteCodeSync.refreshIfLinked(this)
+                    SubscriptionOpenRefresh.inviteCompleted(this)
+                }.onFailure {
                     ClientEvents.record(this,"Инвайт-код","Автосинхронизация не выполнена; сохранённые подключения оставлены без изменений. ${SubscriptionFailure.describe(it,SubscriptionFailure.Phase.FETCH)}")
                 }
                 catalogue.load()
-                val fetched = linkedMapOf<String, SubscriptionClient.Downloaded>()
-                val budget=SubscriptionPayloadBudget()
-                val snapshot = catalogue.subscriptions()
-                val expected = snapshot.associate { it.getString("url") to it.getString("id") }
-                snapshot.forEach { sub ->
+                val snapshot = SubscriptionSchedule.dueSubscriptions(catalogue.subscriptions(),
+                    options.intervalMinutes, System.currentTimeMillis(), periodic = !fromOpen)
+                val batch = SubscriptionFetchBatch.fetch(snapshot, options.userAgent, checkActive = {
                     attempt.checkActive()
                     if(fromOpen&&!SubscriptionOpenRefresh.idle(this))throw InterruptedException("App-open refresh retired")
-                    val url = sub.getString("url");val response=SubscriptionUpdates.fetch(this,url)
-                    budget.accept(url,response);fetched[url]=response
+                }) { url, agent -> SubscriptionUpdates.fetch(this, url, agent) }
+                if (attempt.active && batch.failedCount > 0) {
+                    retry = !fromOpen
+                    ClientEvents.record(this, "Подписки", "Ошибка автообновления части подписок · ${batch.failureDetails()}")
+                    if (batch.downloads.isEmpty()) SubscriptionUpdates.notifyResult(this,
+                        "Не удалось обновить подписки · ${batch.failedCount}. Сохранённые подключения доступны.", false)
                 }
-                if (attempt.active && fetched.isNotEmpty()) {
+                if (attempt.active && batch.downloads.isNotEmpty()) {
                     if(fromOpen&&!SubscriptionOpenRefresh.idle(this))throw InterruptedException("App-open refresh retired")
                     // Re-read at commit, never overwrite simultaneous user edits with the old snapshot.
                     catalogue.load()
                     val present = catalogue.subscriptions().map { it.getString("url") }.toSet()
-                    val committed = fetched.filterKeys { it in present }
+                    val committed = batch.downloads.filterKeys { it in present }
                     if (committed.isNotEmpty()) {
                         phase=SubscriptionFailure.Phase.SAVE
-                        val changes = catalogue.refreshFetchedGuarded(committed,expected,attempt::checkActive)
+                        val changes = catalogue.refreshFetchedGuarded(
+                            committed,batch.expectedIds,attempt::checkActive,periodic=!fromOpen,
+                        ).copy(failedSubscriptions=batch.failedCount)
                         attempt.checkActive()
-                        val message = changes.summary()
-                        SubscriptionOpenRefresh.completed(this)
+                        val pending=catalogue.subscriptions().count(SubscriptionRulePolicy::pending)
+                        val message=changes.summary()+if(pending>0) " · обновления правил требуют решения ($pending)" else ""
                         ClientEvents.record(this, "Подписки", "По расписанию · $message")
                         if(attempt.active)SubscriptionUpdates.notifyResult(this, message, true)
                     }

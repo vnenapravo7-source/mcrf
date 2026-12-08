@@ -1,0 +1,138 @@
+package socks
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"time"
+
+	xnet "github.com/xtls/xray-core/common/net"
+)
+
+type mcrfAWGEndpoints struct {
+	flowPort uint16
+	flowKey  string
+	relayKey string
+}
+
+const mcrfAWGRelayTag = "awg-private-relay"
+const mcrfAWGProofContext = "mcrf owned socks proof v1"
+
+var mcrfAWGSockets atomic.Pointer[mcrfAWGEndpoints]
+var mcrfAWGLoopback = netip.MustParseAddr("127.0.0.1")
+
+// InstallMcrfAWGFlow installs one exact owned loopback destination in a fresh
+// primary worker. All other destinations still use the protected Xray dialer.
+func InstallMcrfAWGFlow(port uint16, flowKey, relayKey string) error {
+	if port < 1024 || len(flowKey) != 32 || len(relayKey) != 32 ||
+		!mcrfAWGSockets.CompareAndSwap(nil, &mcrfAWGEndpoints{port, flowKey, relayKey}) {
+		return errors.New("AWG loopback flow unavailable")
+	}
+	return nil
+}
+
+func mcrfAWGFlowTarget(dest xnet.Destination) bool {
+	owned := mcrfAWGSockets.Load()
+	return owned != nil && owned.flowPort == uint16(dest.Port) &&
+		dest.Network == xnet.Network_TCP && dest.Address != nil && dest.Address.String() == mcrfAWGLoopback.String()
+}
+
+func mcrfDialAWGFlow(ctx context.Context, dest xnet.Destination) (net.Conn, error) {
+	if !mcrfAWGFlowTarget(dest) {
+		return nil, errors.New("unexpected AWG loopback target")
+	}
+	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: mcrfAWGLoopback.AsSlice()}}
+	conn, err := dialer.DialContext(ctx, "tcp4", netip.AddrPortFrom(mcrfAWGLoopback, uint16(dest.Port)).String())
+	if err != nil {
+		return nil, err
+	}
+	if err := mcrfAWGVerifyFlow(conn, mcrfAWGSockets.Load().flowKey); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func mcrfAWGProof(key string, challenge []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(key))
+	_, _ = mac.Write([]byte(mcrfAWGProofContext))
+	_, _ = mac.Write(challenge)
+	return mac.Sum(nil)
+}
+
+func mcrfAWGVerifyFlow(conn net.Conn, key string) error {
+	var challenge, response [sha256.Size]byte
+	failure := errors.New("AWG flow identity not verified")
+	if conn.SetDeadline(time.Now().Add(2*time.Second)) != nil {
+		return failure
+	}
+	if _, err := rand.Read(challenge[:]); err != nil {
+		return failure
+	}
+	if n, err := conn.Write(challenge[:]); err != nil || n != len(challenge) {
+		return failure
+	}
+	if _, err := io.ReadFull(conn, response[:]); err != nil ||
+		!hmac.Equal(response[:], mcrfAWGProof(key, challenge[:])) {
+		return failure
+	}
+	return conn.SetDeadline(time.Time{})
+}
+
+func mcrfAWGProveRelay(conn net.Conn) error {
+	owned := mcrfAWGSockets.Load()
+	failure := errors.New("AWG relay identity unavailable")
+	if owned == nil || conn.SetDeadline(time.Now().Add(2*time.Second)) != nil {
+		return failure
+	}
+	var challenge [sha256.Size]byte
+	if _, err := io.ReadFull(conn, challenge[:]); err != nil {
+		return failure
+	}
+	mac := mcrfAWGProof(owned.relayKey, challenge[:])
+	if n, err := conn.Write(mac); err != nil || n != len(mac) {
+		return failure
+	}
+	return conn.SetDeadline(time.Time{})
+}
+
+func mcrfAWGListenUDP() (*net.UDPConn, error) {
+	return net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(mcrfAWGLoopback, 0)))
+}
+
+// The UDP response from the authenticated adapter is valid only on IPv4
+// loopback. Keep the original associated source port for every packet.
+func mcrfAWGDatagramLink(candidate net.Conn, dest xnet.Destination) (net.Conn, error) {
+	socket, ok := candidate.(*net.UDPConn)
+	if !ok || socket == nil || dest.Address == nil || dest.Address.String() != mcrfAWGLoopback.String() ||
+		dest.Network != xnet.Network_UDP || dest.Port < 1024 {
+		return nil, errors.New("unexpected AWG UDP relay")
+	}
+	return &mcrfAWGDatagrams{UDPConn: socket, target: netip.AddrPortFrom(mcrfAWGLoopback, uint16(dest.Port))}, nil
+}
+
+type mcrfAWGDatagrams struct {
+	*net.UDPConn
+	target netip.AddrPort
+}
+
+func (c *mcrfAWGDatagrams) Read(buffer []byte) (int, error) {
+	for {
+		count, source, err := c.ReadFromUDPAddrPort(buffer)
+		if err != nil || source == c.target {
+			return count, err
+		}
+	}
+}
+
+func (c *mcrfAWGDatagrams) Write(buffer []byte) (int, error) {
+	return c.WriteToUDPAddrPort(buffer, c.target)
+}
+
+func (c *mcrfAWGDatagrams) RemoteAddr() net.Addr { return net.UDPAddrFromAddrPort(c.target) }

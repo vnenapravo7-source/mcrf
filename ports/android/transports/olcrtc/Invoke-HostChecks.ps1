@@ -3,7 +3,8 @@ $ErrorActionPreference='Stop'
 & "$PSScriptRoot/../../maintenance/Assert-HumanBatchReady.ps1" -Operation test
 function Hash([string]$Path){(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
 $taskSource=Get-Content -LiteralPath "$PreparedSource/receipt.json" -Raw|ConvertFrom-Json
-if($taskSource.state -cne 'SOURCE_PREPARED_NOT_COMPILED' -or $taskSource.commit -cne 'f3ad8fb7c0d0fa981423f83269526fa94077c23d' -or $taskSource.manifestSha256 -cne (Hash "$PreparedSource/SOURCE_MANIFEST.json")){throw 'Frozen OLCRTC source required'}
+$taskLock=(Get-Content "$PSScriptRoot/../transport-lock.json" -Raw|ConvertFrom-Json).olcrtc
+if($taskSource.state -cne 'SOURCE_PREPARED_NOT_COMPILED' -or $taskSource.commit -cne $taskLock.commit -or $taskSource.repository -cne $taskLock.repository -or !$taskSource.dionProviderPresent -or $taskSource.manifestSha256 -cne (Hash "$PreparedSource/SOURCE_MANIFEST.json")){throw 'Frozen DION-capable OLCRTC source required'}
 $taskManifest=@(Get-Content -LiteralPath "$PreparedSource/SOURCE_MANIFEST.json" -Raw|ConvertFrom-Json)
 function Assert-Source {
  if(@(Get-ChildItem -LiteralPath $taskSource.module -Recurse -File).Count -ne $taskManifest.Count){throw 'OLCRTC input set changed'}
@@ -16,7 +17,7 @@ function Assert-Source {
 Assert-Source
 $taskStage="D:/MCRF/Builds/Android/p3-olcrtc-host-$([guid]::NewGuid().ToString('N'))";New-Item -ItemType Directory -Path $taskStage|Out-Null
 $taskProof=@{state='RUNNING';sourceManifestSha256=$taskSource.manifestSha256;failures=0;skipped=0;cases=@();androidRuntimeAccepted=$false;retainedTestsReplayed=$false}
-$taskRequired=@('TestMcrfOlcStrictPrivateSchema','TestMcrfOlcTransportOptionsPreserveOriginalMapping','TestMcrfOlcStopCancelsTheOwnedListener','TestMcrfOlcEOFIsCancellationWithoutReady','TestMcrfOlcStartupFailureIsNotSwallowed','TestShutdownClosesLinkAndConn','TestShutdownWaitsForTrackedGoroutines')
+$taskRequired=@('TestMcrfOlcStrictPrivateSchema','TestMcrfOlcTransportOptionsPreserveOriginalMapping','TestMcrfOlcDionUsesOnlyVP8AndPreservesLegacyProviders','TestMcrfOlcStopCancelsTheOwnedListener','TestMcrfOlcEOFIsCancellationWithoutReady','TestMcrfOlcStartupFailureIsNotSwallowed','TestMcrfOlcPhysicalNetworkAdmission','TestShutdownClosesLinkAndConn','TestShutdownWaitsForTrackedGoroutines','TestMcrfOlcSocks5OfferedMethods','TestMcrfOlcRtxBeforePrimaryVideo')
 $taskNames=@('GOOS','GOARCH','GOARM','CGO_ENABLED','GOROOT','GOENV','GOWORK','GOFLAGS','GOTOOLCHAIN','GOPROXY','GOPATH','GOMODCACHE','GOCACHE','GOTMPDIR');$taskOld=@{}
 foreach($taskName in $taskNames){$taskOld[$taskName]=[Environment]::GetEnvironmentVariable($taskName,'Process')}
 try {
@@ -31,7 +32,9 @@ try {
   # New adapter cases plus original SDK local shutdown cases, never accepted in prior MCRF tests.
   & $taskGo test -mod=readonly '-ldflags=-checklinkname=0' -count=1 -json -timeout 180s -run '^TestMcrfOlc' ./cmd/mcrf-olcrtc > "$taskStage/olcrtc-host-tests.jsonl" 2> "$taskStage/test-build.stderr.log"
   $taskExit=$LASTEXITCODE
-  & $taskGo test -mod=readonly -count=1 -json -timeout 120s -run '^(TestShutdownClosesLinkAndConn|TestShutdownWaitsForTrackedGoroutines)$' ./internal/client >> "$taskStage/olcrtc-host-tests.jsonl" 2>> "$taskStage/test-build.stderr.log"
+  & $taskGo test -mod=readonly -count=1 -json -timeout 120s -run '^(TestShutdownClosesLinkAndConn|TestShutdownWaitsForTrackedGoroutines|TestMcrfOlcSocks5OfferedMethods)$' ./internal/client >> "$taskStage/olcrtc-host-tests.jsonl" 2>> "$taskStage/test-build.stderr.log"
+  if($LASTEXITCODE -ne 0){$taskExit=$LASTEXITCODE}
+  & $taskGo test -mod=readonly -count=1 -json -timeout 120s -run '^TestMcrfOlcRtxBeforePrimaryVideo$' ./internal/engine/jitsi >> "$taskStage/olcrtc-host-tests.jsonl" 2>> "$taskStage/test-build.stderr.log"
   if($LASTEXITCODE -ne 0){$taskExit=$LASTEXITCODE}
  }finally{Pop-Location}
  $taskPassed=@()

@@ -12,6 +12,7 @@ internal class ClientCarrierRetirement(
     private val graceSeconds: Long,
     /** Shared with replies: one FIFO and one stdin writer for this exact child. */
     private val ipc: CarrierIpcWriter = CarrierIpcWriter(child.outputStream),
+    private val forceOwnedTree: (() -> Unit)? = null,
     private val pause: (Long) -> Unit = { Thread.sleep(it) }
 ) : AutoCloseable {
     @Volatile var requested = false
@@ -42,7 +43,13 @@ internal class ClientCarrierRetirement(
                 operation { child.waitFor(graceSeconds, TimeUnit.SECONDS) }
                 if (!dead()) {
                     forced = true // Sticky even if destroy throws or death is delayed.
-                    operation { child.destroy(); child.waitFor(1, TimeUnit.SECONDS) }
+                    // This callback must verify ownership itself. Failure is
+                    // propagated so an unverifiable tree is retained, not orphaned.
+                    forceOwnedTree?.invoke()
+                    // STOP already had its cleanup grace. Android's destroy()
+                    // sends SIGTERM then closes stdin, which can block behind
+                    // the writer if the child ignores SIGTERM. The forced kill
+                    // below closes the child's pipe before joining that writer.
                 }
             }
             var delay = 100L

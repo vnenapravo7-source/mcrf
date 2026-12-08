@@ -7,22 +7,14 @@ import java.net.URLDecoder
 
 /** New-profile local policy only. Coordinator supplies VkRelayRuntime.defaultsForNewQwdtt callback. */
 object CompatibilityImportQwdtt {
-    fun hasCalls(raw: JSONObject): Boolean {
-        for (field in listOf("hashes", "vkHashes")) {
-            val values = raw.opt(field)
-            if (values is JSONArray && (0 until values.length()).any { values.optString(it).isNotBlank() }) return true
-            if (values is String && values.split(Regex("[,;+\\s]+")).any(String::isNotBlank)) return true
-        }
-        return false
-    }
+    fun hasCalls(raw: JSONObject): Boolean = SwgProfile.callFields(raw).isNotEmpty()
     fun applyNew(source: String, defaults: (JSONObject) -> JSONObject): String = try { transform(source, defaults, 0) }
         catch (_: Exception) { throw IllegalArgumentException("Не удалось подготовить новый профиль QWDTT. Проверь формат и источник звонков; данные не добавлены.") }
     private fun policy(raw: JSONObject, defaults: (JSONObject) -> JSONObject): JSONObject? {
         if (raw.optString("type") != "qwdtt") return null
+        if (raw.has("hash_source") || hasCalls(raw)) return null
+        // Supplying missing VK calls must not change the provider transport or peer.
         val output = JSONObject(raw.toString())
-        // Only new imports pass through this policy. Never migrate saved profiles.
-        if (!output.has("mode")) output.put("mode", "raw")
-        if (raw.has("hash_source") || hasCalls(raw)) return output.takeIf { it.toString() != raw.toString() }
         val result = defaults(JSONObject(output.toString()))
         // Defaults cannot add account tokens or replace provider credentials/endpoint.
         for (key in listOf("hash_source", "hashes", "vkHashes")) if (result.has(key)) output.put(key, result.get(key))
@@ -59,15 +51,17 @@ object CompatibilityImportQwdtt {
         }
         if (text.startsWith("qwdtt://", true) || text.startsWith("qwdtt:config?", true)) {
             val uri = URI(if (text.startsWith("qwdtt:config?", true)) "qwdtt://config?" + text.substringAfter('?') else text)
+            require(uri.userInfo == null && uri.port == -1 && uri.path.isNullOrEmpty())
+            val formConfig = "config".equals(uri.host, ignoreCase = true)
             val raw = JSONObject().put("type", "qwdtt")
             uri.rawQuery.orEmpty().split('&').filter(String::isNotBlank).forEach { field ->
                 val parts = field.split('=', limit = 2); require(parts.size == 2)
                 val key = URLDecoder.decode(parts[0], "UTF-8"); require(!raw.has(key))
-                raw.put(key, URLDecoder.decode(if (uri.host == "config") parts[1] else parts[1].replace("+", "%2B"), "UTF-8"))
+                raw.put(key, URLDecoder.decode(if (formConfig) parts[1] else parts[1].replace("+", "%2B"), "UTF-8"))
             }
-            if (uri.host == "connect") {
+            if ("connect".equals(uri.host, ignoreCase = true)) {
                 require(raw.optString("v") == "1"); raw.put("server", raw.getString("host")).put("server_port", raw.getInt("dtls"))
-            } else require(uri.host == "config")
+            } else require(formConfig)
             if (raw.has("dtls_port")) raw.put("server_port", raw.getInt("dtls_port"))
             raw.put("password", raw.optString("password", raw.optString("pass")))
             if (!raw.has("name")) raw.put("name", raw.optString("remark", uri.rawFragment?.let { URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") } ?: "QWDTT"))

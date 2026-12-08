@@ -1,0 +1,10 @@
+Selected UI resources originate from Melodico 0.2.4
+https://gitlab.com/melodiceo/melodico-client
+Reference commit 645ac0f927546bbfd00ec6bf826ecbcfb95df4ee.
+
+Melodico includes work derived from Chumpy
+https://github.com/ChumpyXray/Chumpy
+The Chumpy MIT license is included in CHUMPY-MIT.txt.
+
+Inter is distributed with the SIL Open Font License in INTER-OFL.txt.
+Material Symbols are distributed with the Apache license in MATERIAL-APACHE-2.0.txt.

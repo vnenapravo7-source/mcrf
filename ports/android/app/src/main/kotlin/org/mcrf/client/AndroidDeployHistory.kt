@@ -34,5 +34,6 @@ object AndroidDeployHistory {
             if(calls.length()>0) put("vk_calls",org.json.JSONArray(calls.toString()))
             if(target.options.optBoolean("automatic_calls") && target.options.optString("vk_call_group").isNotBlank()) put("vk_call_group",target.options.getString("vk_call_group"))
         }
+        if(recipe==AndroidDeployOlcDion.RECIPE) put("service",AndroidDeployOlcDion.service(target.operationId)).put("core_commit",AndroidDeployOlcDion.COMMIT)
     }
 }

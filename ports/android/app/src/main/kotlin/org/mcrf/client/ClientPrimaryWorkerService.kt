@@ -38,10 +38,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 open class ClientPrimaryWorkerService : Service() {
     private val lifecycle = Executors.newSingleThreadExecutor { Thread(it, "mcrf-primary-run") }
-    private val controls = ThreadPoolExecutor(4, 4, 0, TimeUnit.MILLISECONDS,
+    private val controlThreads:Int=ProbeConcurrency.controls(javaClass==ClientPrimaryProbeWorkerService::class.java)
+    private val controls = ThreadPoolExecutor(controlThreads, controlThreads, 0, TimeUnit.MILLISECONDS,
         ArrayBlockingQueue<Runnable>(16), { Thread(it, "mcrf-primary-control") })
+    private val packetDiagnostics=ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue<Runnable>(64),{Thread(it,"mcrf-packet-diagnostics")})
     private val stopping = AtomicBoolean()
     private val validatedInput=WorkerValidationCache<Pair<Engine.Validation,String?>>()
+    private val preparedStart = WorkerPreparedStart<JSONObject>()
     private val retired = AtomicBoolean()
     private val reaperArmed = AtomicBoolean()
     private val claimed = AtomicBoolean()
@@ -51,14 +55,16 @@ open class ClientPrimaryWorkerService : Service() {
     @Volatile private var ownerPid = -1
     @Volatile private var generation = 0L
     @Volatile private var engine: Engine? = null
+    @Volatile private var bsBackend:BsNativeWorkerBackend?=null
     @Volatile private var packetBackend: org.mcrf.engine.protocol.v1.PacketBackend? = null
     private var packetRouteAdmission=PacketRouteEnvelope.Admission.LEGACY_IP
     private var packetManagedDnsAdmission=false
     private var packetPipeAllowed=false
+    private var packetRelayAllowed=false
     @Volatile private var packetDns:PacketManagedDnsRuntime?=null
     @Volatile private var platform: Platform? = null
     @Volatile private var running = false
-    private var core: ClientPrimaryCorePolicy.Core? = null
+    @Volatile private var core: ClientPrimaryCorePolicy.Core? = null
     // Intentionally retained until process death; the OS releases the worker's shared lock.
     private var usage: EngineUpdateGate.Usage? = null
     private var providedTun: ParcelFileDescriptor? = null
@@ -129,7 +135,8 @@ open class ClientPrimaryWorkerService : Service() {
                 closeReceived(input);fail(receiver,"BOOTSTRAP_WORKER_ROLE");stopWorker();return true
             }
             if(this@ClientPrimaryWorkerService.javaClass==ClientPrimaryValidationWorkerService::class.java&&
-                (!ClientPrimaryWorkerWire.validationCommand(command)||command=="INIT"&&input.containsKey("platform"))){
+                (!ClientPrimaryWorkerWire.validationCommand(command,core == ClientPrimaryCorePolicy.Core.XRAY)||
+                    command in setOf("INIT","INIT_BS")&&input.containsKey("platform"))){
                 closeReceived(input);fail(receiver,"VALIDATION_WORKER_ROLE");stopWorker();return true
             }
             if (ClientPrimaryWorkerWire.isRouteWorker(this@ClientPrimaryWorkerService.javaClass) && command !in setOf("INIT","INIT_PACKET","OPEN_ROUTE","OPEN_PACKET_ROUTE")) {
@@ -140,6 +147,9 @@ open class ClientPrimaryWorkerService : Service() {
                     check(!stopping.get()) { "PRIMARY_WORKER_STOPPING" }
                     when (command) {
                         "INIT" -> initialize(input, receiver)
+                        "INIT_BS" -> initializeBs(input,receiver)
+                        "VALIDATE_BS" -> validateBs(input,receiver)
+                        "START_BS" -> runBs(input,receiver)
                         "INIT_PACKET" -> initializePacket(input, receiver)
                         "START_PACKET" -> runPacket(input, receiver)
                         "VALIDATE" -> validateInput(input, receiver)
@@ -149,20 +159,21 @@ open class ClientPrimaryWorkerService : Service() {
                         "OPEN_ROUTE" -> openSteerRoute(input, receiver)
                         "OPEN_PACKET_ROUTE" -> openPacketRoute(input,receiver)
                         "ATTACH_ROUTE_PIPE" -> attachRoutePipe(input,receiver)
+                        "ATTACH_ORIGINAL_CARRIER" -> attachRoutePipe(input,receiver,true)
                         else -> control(input, receiver)
                     }
                 } catch (error: Throwable) {
                     debugFailure(command.orEmpty(),error)
                     fail(receiver, if (error is org.mcrf.engine.protocol.v1.PacketBackend.InvalidTun) "PACKET_NATIVE_TUN_REJECTED"
                         else ClientPrimaryPreparationFailure.wireCode(error,if (command in setOf("INIT", "INIT_PACKET")) "PRIMARY_CORE_LOAD_FAILED" else "PRIMARY_WORKER_COMMAND_FAILED"))
-                    if (command in setOf("INIT", "START", "INIT_PACKET", "START_PACKET", "PROBE_STEER", "OPEN_ROUTE", "OPEN_PACKET_ROUTE", "ATTACH_ROUTE_PIPE")) stopWorker()
+                    if (command in setOf("INIT", "START", "INIT_BS", "START_BS", "INIT_PACKET", "START_PACKET", "PROBE_STEER", "OPEN_ROUTE", "OPEN_PACKET_ROUTE", "ATTACH_ROUTE_PIPE", "ATTACH_ORIGINAL_CARRIER")) stopWorker()
                 } finally {
                     // A rejected or malformed START must close its received duplicate too.
                     closeReceived(input)
                 }
             }
             try {
-                if (command in setOf("INIT", "VALIDATE", "PLAN", "START", "INIT_PACKET", "START_PACKET", "PROBE_STEER", "OPEN_ROUTE", "OPEN_PACKET_ROUTE", "ATTACH_ROUTE_PIPE")) lifecycle.execute(task) else controls.execute(task)
+                if (command in setOf("INIT", "VALIDATE", "PLAN", "START", "INIT_BS", "VALIDATE_BS", "START_BS", "INIT_PACKET", "START_PACKET", "PROBE_STEER", "OPEN_ROUTE", "OPEN_PACKET_ROUTE", "ATTACH_ROUTE_PIPE", "ATTACH_ORIGINAL_CARRIER")) lifecycle.execute(task) else controls.execute(task)
             } catch (_: RuntimeException) {
                 closeReceived(input)
                 fail(receiver, "PRIMARY_WORKER_BUSY")
@@ -176,11 +187,29 @@ open class ClientPrimaryWorkerService : Service() {
     }
 
     private fun initialize(input: Bundle, receiver: ResultReceiver) {
-        check(engine == null && packetBackend == null && core == null && !runClaimed.get()) { "PRIMARY_WORKER_FRESH_REQUIRED" }
+        check(engine == null && bsBackend==null && packetBackend == null && core == null && !runClaimed.get()) { "PRIMARY_WORKER_FRESH_REQUIRED" }
         usage = EngineUpdateGate.acquireUsage(this) ?: throw IllegalStateException("PRIMARY_CORE_UPDATE_BUSY")
         val selected = ClientPrimaryCorePolicy.Core.parse(input.getString("choice").orEmpty())
         check(javaClass!=ClientPrimaryBootstrapWorkerService::class.java||selected==ClientPrimaryCorePolicy.Core.SINGBOX){"BOOTSTRAP_WORKER_ROLE"}
         check(!ClientPrimaryWorkerWire.isRouteWorker(javaClass)||selected==ClientPrimaryCorePolicy.Core.STEER) {"STEER_ROUTE_WORKER_ROLE"}
+        if (selected == ClientPrimaryCorePolicy.Core.XRAY) {
+            check(javaClass == ClientPrimaryWorkerService::class.java && input.containsKey("platform") ||
+                javaClass == ClientPrimaryValidationWorkerService::class.java && !input.containsKey("platform")) {
+                "XRAY_PRIMARY_WORKER_ROLE"
+            }
+            val abis = requireNotNull(input.getStringArrayList("artifactAbis"))
+            check(abis.size in 1..2 && abis.distinct().size == abis.size) { "XRAY_PRIMARY_ABI_METADATA" }
+            val pin = ClientXrayPrimaryIdentity.Pin(
+                input.getString("apkSha256").orEmpty(), input.getLong("artifactVersion"),
+                input.getString("sourceCommit").orEmpty(), input.getString("sourceSha256").orEmpty(), abis.toSet(),
+            )
+            engine = ClientXrayPrimaryLoader.load(this, pin)
+            core = selected
+            input.getBinder("platform")?.let { platform = ClientPrimaryPlatformBinder.proxy(it, generation) }
+            check(!stopping.get()) { "PRIMARY_WORKER_STOPPING" }
+            respond(receiver, Bundle().apply { putLong("version", pin.versionCode); putBoolean("vpnOwnerIsolation", false) })
+            return
+        }
         val contract = EngineUpdatePrimary.contract(selected.kind)
         EngineUpdatePrimary.installation(this, selected.kind)
         val resolved = ClientPrimaryCoreLoader.resolve(this, selected, contract.api, input.getString("apkSha256").orEmpty())
@@ -191,24 +220,91 @@ open class ClientPrimaryWorkerService : Service() {
         engine = ClientPrimaryCoreLoader.instantiate(resolved, this) as Engine
         input.getBinder("platform")?.let { platform = ClientPrimaryPlatformBinder.proxy(it, generation) }
         check(!stopping.get()) { "PRIMARY_WORKER_STOPPING" }
-        respond(receiver, Bundle().apply { putLong("version", resolved.version) })
+        val capabilities=JSONObject(checkNotNull(engine).capabilitiesJson())
+        val ownerIsolation=if(selected==ClientPrimaryCorePolicy.Core.SINGBOX)
+            capabilities.opt("vpnOwnerIsolationContract")==2 else capabilities.optBoolean("vpnOwnerIsolation",false)
+        respond(receiver, Bundle().apply { putLong("version", resolved.version);putBoolean("vpnOwnerIsolation",ownerIsolation) })
+    }
+
+    private fun initializeBs(input:Bundle,receiver:ResultReceiver){
+        check(javaClass in setOf(ClientPrimaryWorkerService::class.java,ClientPrimaryValidationWorkerService::class.java)&&engine==null&&bsBackend==null&&packetBackend==null&&core==null&&usage==null&&!runClaimed.get()){"BS_NATIVE_WORKER_FRESH_REQUIRED"}
+        usage=EngineUpdateGate.acquireUsage(this)?:error("BS_NATIVE_UPDATE_BUSY")
+        val pin=ClientPrimaryWorkerWire.smallString(input.getString("apkSha256"),64)
+        BsNativeContract.workerPin(this,pin)
+        bsBackend=BsNativeWorkerBackend(this,generation,pin){stopping.get()||owner?.isBinderAlive!=true}
+        input.getBinder("platform")?.let {platform=ClientPrimaryPlatformBinder.proxy(it,generation)}
+        check(!stopping.get());respond(receiver,Bundle().apply {putString("status","BS_NATIVE_INITIALIZED")})
+    }
+    private fun validateBs(input:Bundle,receiver:ResultReceiver){
+        check(!runClaimed.get()&&!stopping.get()){"BS_NATIVE_ALREADY_RUN"}
+        val payload=ClientPrimaryWorkerWire.readBsInput(this,input.getString("file").orEmpty())
+        val digest=checkNotNull(bsBackend).prepare(payload)
+        respond(receiver,Bundle().apply {putString("status","BS_NATIVE_VALIDATED");putString("digest",digest)})
+    }
+    private fun runBs(input:Bundle,receiver:ResultReceiver){
+        check(javaClass==ClientPrimaryWorkerService::class.java&&runClaimed.compareAndSet(false,true)){"BS_NATIVE_RUN_ROLE"}
+        runReceiver=receiver;var acknowledged=false
+        try {val digest=ClientPrimaryWorkerWire.smallString(input.getString("digest"),64);require(digest.matches(Regex("[0-9a-f]{64}")))
+            checkNotNull(bsBackend).run(digest,checkNotNull(platform)){
+                check(!stopping.get());running=true;acknowledged=true;respond(receiver,Bundle().apply {putString("status","BS_NATIVE_RUNNING");putString("digest",digest)})
+            }
+        }catch(error:Throwable){
+            debugFailure("START_BS",error)
+            if(!stopping.get()){
+                val diagnostic=(error as? CsqttDirectTunDiagnostic.Rejected)?.diagnostic
+                if(diagnostic!=null)ClientEvents.record(this,"BS",diagnostic.detail)
+                val adoptionTimeout=diagnostic?.phase==CsqttDirectTunDiagnostic.Phase.ADOPTED&&
+                    diagnostic.cause==CsqttDirectTunDiagnostic.Cause.TIMEOUT
+                fail(receiver,when {
+                    error is VkCallTurnSession.LoginRequired -> VkCallTurnSession.LOGIN_REQUIRED_WIRE
+                    error is CarrierStartupFailure.TurnQuota -> CarrierStartupFailure.TURN_QUOTA_WIRE
+                    adoptionTimeout -> "PRIMARY_BS_TUN_ADOPTION_TIMEOUT"
+                    else -> "BS_NATIVE_RUN_FAILED"
+                })
+            }
+        }
+        finally{running=false;stopping.set(true);if(!acknowledged)fail(receiver,"BS_NATIVE_EXITED_BEFORE_RUNNING");armReaper();retireWorker()}
     }
 
     private fun initializePacket(input: Bundle, receiver: ResultReceiver) {
-        check(engine == null && packetBackend == null && core == null && usage == null && !runClaimed.get()) { "PACKET_WORKER_FRESH_REQUIRED" }
+        check(engine == null && bsBackend==null && packetBackend == null && core == null && usage == null && !runClaimed.get()) { "PACKET_WORKER_FRESH_REQUIRED" }
         usage = EngineUpdateGate.acquireUsage(this) ?: error("PACKET_BACKEND_UPDATE_BUSY")
         // Explicit candidate command only; not selected by primary chooser or any profile fallback.
         val expectedPin=input.getString("apkSha256").orEmpty()
         val captured=EngineUpdatePacket.capture(this)
         require(captured.apkSha256==expectedPin){"PACKET_MODULE_PIN_CHANGED"}
         require(!ClientPrimaryWorkerWire.isRouteWorker(javaClass)||captured.packetPipe){"PACKET_PIPE_NOT_ADVERTISED"}
-        packetBackend = ClientPacketBackendLoader.load(this,expectedPin)
+        val journal=EngineOutputJournal(applicationContext,WgAddonPolicy.KIND)
+        val eventSink=if(javaClass!=ClientPrimaryWorkerService::class.java)null else java.util.function.BiConsumer<String,String> { code,payload ->
+            if(stopping.get()||owner?.isBinderAlive!=true)return@BiConsumer
+            val observed=SystemClock.elapsedRealtime()
+            val message=PacketNativeEvents.message(code)?.takeIf {payload.isEmpty()}
+            val query=if(code=="TCP_ESTABLISHED")PacketNativeEvents.tcpQuery(payload) else null
+            if(message==null&&query==null)return@BiConsumer
+            try { packetDiagnostics.execute {
+                if(stopping.get()||owner?.isBinderAlive!=true)return@execute
+                if(message!=null)journal.record(message)
+                if(query!=null&&SystemClock.elapsedRealtime()-observed in 0L..250L) {
+                    val host=platform?:return@execute
+                    val observer=host as? ObservedRouteMetadata?:return@execute
+                    runCatching {
+                        val uid=host.connectionOwner(generation,query).uid
+                        if(uid!=Process.myUid())observer.observedRoute(generation,query,uid,null,true)
+                    }
+                }
+            }} catch(_:java.util.concurrent.RejectedExecutionException) { }
+        }
+        packetBackend = ClientPacketBackendLoader.load(this,expectedPin,eventSink)
         packetRouteAdmission=captured.admission
         packetManagedDnsAdmission=captured.managedDns
         packetPipeAllowed=captured.packetPipe
+        packetRelayAllowed=captured.packetRelay
         input.getBinder("platform")?.let { platform = ClientPrimaryPlatformBinder.proxy(it, generation) }
         check(!stopping.get()) { "PACKET_WORKER_STOPPING" }
-        respond(receiver, Bundle().apply { putString("status", "PACKET_INITIALIZED") })
+        respond(receiver, Bundle().apply {
+            putString("status", "PACKET_INITIALIZED")
+            putBoolean("ownerIsolation",packetBackend is org.mcrf.engine.protocol.v1.PacketBackend.OwnerBackend)
+        })
     }
 
     private fun runPacket(input: Bundle, receiver: ResultReceiver) {
@@ -227,9 +323,20 @@ open class ClientPrimaryWorkerService : Service() {
             else PacketRouteEnvelope.workerPlan(originalPlan,settings,packetRouteAdmission,packetManagedDnsAdmission)
         providedTun = requireNotNull(input.getParcelable<ParcelFileDescriptor>("tun")) { "PACKET_TUN_REQUIRED" }
         val request=org.mcrf.engine.protocol.v1.PacketBackend.Request(generation,requireNotNull(providedTun).fd,plan.mtu,plan.secretConfiguration())
-        val packetHost=object : org.mcrf.engine.protocol.v1.PacketBackend.Host {
+        val ownerIsolation=input.getBoolean("ownerIsolation")
+        require(!ownerIsolation||!ownedBlockFixture&&backend is org.mcrf.engine.protocol.v1.PacketBackend.OwnerBackend) {"PACKET_OWNER_ISOLATION_UNSUPPORTED"}
+        val baseHost=object : org.mcrf.engine.protocol.v1.PacketBackend.Host {
             override fun stopping(gen: Long) = gen != generation || stopping.get() || owner?.isBinderAlive != true
             override fun prepareSocket(gen: Long, fd: Int) = !stopping(gen) && hostPlatform.protectAndBind(gen, fd) && !stopping(gen)
+        }
+        val packetHost=if(!ownerIsolation)baseHost else object : org.mcrf.engine.protocol.v1.PacketBackend.OwnerHost {
+            override fun stopping(gen:Long)=baseHost.stopping(gen)
+            override fun prepareSocket(gen:Long,fd:Int)=baseHost.prepareSocket(gen,fd)
+            override fun admitPacketOwner(gen:Long,protocol:Int,source:String,sourcePort:Int,destination:String,destinationPort:Int):Boolean =
+                !stopping(gen)&&try {
+                    val query=Platform.ConnectionQuery(protocol,source,sourcePort,destination,destinationPort)
+                    hostPlatform.connectionOwner(gen,query).uid>=0&&!stopping(gen)
+                }catch(_:Exception){false}
         }
         val captured=PacketRouteEnvelope.decode(settings,originalPlan.routes,originalPlan.addresses)
         val handle=payload.getLong("vpnNetworkHandle")
@@ -243,11 +350,13 @@ open class ClientPrimaryWorkerService : Service() {
             managed.startManaged(request,packetHost,dns.config);dns.start()
         }else{require(handle==0L){"PACKET_UNEXPECTED_VPN_HANDLE"};backend.start(request,packetHost)}
         check(!stopping.get()) { "PACKET_WORKER_STOPPING" }
+        running=true
         respond(receiver, Bundle().apply {
             putString("status", "PACKET_RUNNING")
             putString("routeSettingsSha256",ClientPrimaryWorkerWire.sha256(settings.toByteArray(Charsets.UTF_8)))
             putBoolean("ownedBlockFixture",ownedBlockFixture)
             putBoolean("managedDns",captured.managed!=null)
+            putBoolean("ownerIsolation",ownerIsolation)
             putLong("vpnNetworkHandle",handle)
         })
     }
@@ -259,19 +368,31 @@ open class ClientPrimaryWorkerService : Service() {
         val payload=ClientPrimaryWorkerWire.readInput(this,input.getString("file").orEmpty())
         val profile=payload.getString("profile");val settings=payload.getString("settings");val dial=payload.getString("dial")
         val spec=JSONObject(settings)
-        require(spec.keys().asSequence().toSet()==setOf("schema","destinationDns")&&spec.opt("schema")==1&&
+        val fields=if(spec.has("relay"))setOf("schema","destinationDns","relay")else setOf("schema","destinationDns")
+        require(spec.keys().asSequence().toSet()==fields&&spec.opt("schema")==1&&
             spec.opt("destinationDns")=="owned_by_dispatcher"&&payload.getLong("vpnNetworkHandle")==0L&&
             payload.getJSONArray("dnsBootstrap").length()==0&&!input.containsKey("tun")){"PACKET_PIPE_INPUT"}
         val plan=CompactWireGuardPlan.prepare(WireGuardProfile.parse(profile),dial)
-        val pipe=requireNotNull(input.getParcelable<ParcelFileDescriptor>("pipe")){"PACKET_PIPE_REQUIRED"}
+        val relay=if(spec.has("relay")) {
+            require(packetRelayAllowed && backend is org.mcrf.engine.protocol.pipe.v1.PacketPipeBackend.Relay) {"PACKET_RELAY_NOT_ADVERTISED"}
+            val entry=spec.optJSONObject("relay")?:error("PACKET_RELAY_INPUT")
+            require(entry.keys().asSequence().toSet()==setOf("peer","port","username","password") &&
+                entry.opt("peer")==plan.endpoint && entry.opt("port") is Int) {"PACKET_RELAY_INPUT"}
+            org.mcrf.engine.protocol.pipe.v1.PacketPipeBackend.RelayEntry(plan.endpoint,entry.getInt("port"),
+                entry.opt("username") as? String,entry.opt("password") as? String)
+        }else null
         val hostPlatform=requireNotNull(platform)
         val host=object:org.mcrf.engine.protocol.v1.PacketBackend.Host {
             override fun stopping(gen:Long)=gen!=generation||stopping.get()||owner?.isBinderAlive!=true
-            override fun prepareSocket(gen:Long,fd:Int)=fd>=0&&!stopping(gen)&&
+            override fun prepareSocket(gen:Long,fd:Int)=relay==null&&fd>=0&&!stopping(gen)&&
                 hostPlatform.protectAndBind(gen,fd)&&!stopping(gen)
         }
-        backend.startPacketPipe(org.mcrf.engine.protocol.pipe.v1.PacketPipeBackend.Request(
-            generation,pipe.fd,plan.mtu,ownerPid,plan.secretConfiguration()),host)
+        requireNotNull(input.getParcelable<ParcelFileDescriptor>("pipe")){"PACKET_PIPE_REQUIRED"}.use {pipe->
+            val request=org.mcrf.engine.protocol.pipe.v1.PacketPipeBackend.Request(
+                generation,pipe.fd,plan.mtu,ownerPid,plan.secretConfiguration())
+            if(relay==null)backend.startPacketPipe(request,host)
+            else (backend as org.mcrf.engine.protocol.pipe.v1.PacketPipeBackend.Relay).startPacketPipeViaRelay(request,relay,host)
+        }
         check(!host.stopping(generation)){"PACKET_PIPE_STOPPED"}
         respond(receiver,Bundle().apply {
             putString("status","PACKET_PIPE_STARTED")
@@ -286,12 +407,20 @@ open class ClientPrimaryWorkerService : Service() {
         check(freshCapabilities.toByteArray(Charsets.UTF_8).size<=65536) {"PRIMARY_CORE_CAPABILITY_SIZE"}
         val acquisition = ClientPrimaryWorkerWire.acquisition(selected, mode)
         var capabilityHash: String? = null
-        if (selected == ClientPrimaryCorePolicy.Core.SINGBOX) {
+        if (selected == ClientPrimaryCorePolicy.Core.XRAY) {
+            val cap = JSONObject(freshCapabilities)
+            check(mode == Engine.Mode.VPN && cap.getInt("schema") == 1 && cap.getString("kind") == "xray-primary" &&
+                cap.getInt("spi") == 1 && cap.getInt("coreApi") == 1 && cap.getBoolean("oneRunPerProcess") &&
+                cap.getString("tunPlanMode") == "provided" && cap.getString("profileProjection") == "vless-raw-tls-v1") {
+                "PRIMARY_CORE_CAPABILITIES"
+            }
+        }
+        if (selected.usesConfigEnvelope()) {
             ClientPrimaryWorkerWire.checkSingBoxEnvelope(settings, mode)
             val capabilities = freshCapabilities
             check(capabilities.toByteArray(Charsets.UTF_8).size <= 65536) { "PRIMARY_CORE_CAPABILITY_SIZE" }
             val cap = JSONObject(capabilities)
-            check(cap.getInt("schema") == 1 && cap.getString("kind") == "sing-box" &&
+            check(cap.getInt("schema") == 1 && cap.getString("kind") == selected.kind &&
                 cap.getInt("spi") == 1 && cap.getInt("coreApi") == 1 && cap.getBoolean("fullNativeConfig") &&
                 cap.getBoolean("oneRunPerProcess") && cap.getString("tunPlanMode") == "deferred-native-options" &&
                 (mode != Engine.Mode.PROXY || cap.getBoolean("proxyOnly"))) { "PRIMARY_CORE_CAPABILITIES" }
@@ -304,7 +433,7 @@ open class ClientPrimaryWorkerService : Service() {
         val result = ConnectTiming.measure(this,"native_validate") {native.validate(profile, settings, mode, acquisition)}
         if (result.supported) {
             check(result.mode == mode && result.tunAcquisition == acquisition) { "PRIMARY_CORE_VALIDATION_MODE" }
-            if (selected == ClientPrimaryCorePolicy.Core.SINGBOX) {
+            if (selected.usesConfigEnvelope()) {
                 // Request verifies private validation input/capability fingerprints, including proxy mode.
                 Engine.Request(generation, -1, settings, profile, "", cacheDir.path, 0, emptyArray(), mode,
                     result, acquisition, capabilityHash)
@@ -317,12 +446,19 @@ open class ClientPrimaryWorkerService : Service() {
 
     private fun validateInput(input: Bundle, receiver: ResultReceiver) {
         check(!runClaimed.get()) { "PRIMARY_WORKER_ALREADY_RUN" }
-        val payload = ClientPrimaryWorkerWire.readInput(this, input.getString("file").orEmpty())
+        val path = input.getString("file").orEmpty()
+        val payload = ClientPrimaryWorkerWire.readInput(this, path, core == ClientPrimaryCorePolicy.Core.SINGBOX)
         val mode = Engine.Mode.valueOf(input.getString("mode").orEmpty())
         check(javaClass!=ClientPrimaryBootstrapWorkerService::class.java||mode==Engine.Mode.PROXY){"BOOTSTRAP_WORKER_PROXY_ONLY"}
+        val retainForStart = input.getBoolean("retainForStart")
+        check(!retainForStart || core?.usesConfigEnvelope()==true && platform != null) {
+            "PRIMARY_WORKER_VALIDATED_START_STATE"
+        }
         val checked = try { validated(payload.getString("profile"), payload.getString("settings"), mode) }
             catch (_: Throwable) { Engine.Validation(false, "PRIMARY_CORE_CONFIG_REJECTED", "config") to null }
         val result = checked.first
+        if (retainForStart && result.supported && !stopping.get()) preparedStart.put(File(path).name, mode, payload)
+        else preparedStart.clear()
         val rejection=PrimaryValidationDiagnostic.reject(result.code,result.field)
         respond(receiver, Bundle().apply {
             putBoolean("supported", result.supported)
@@ -331,14 +467,14 @@ open class ClientPrimaryWorkerService : Service() {
             putString("mode", mode.name)
             putString("acquisition", ClientPrimaryWorkerWire.acquisition(requireNotNull(core), mode).name)
             // Hash only, never config or arbitrary native diagnostics.
-            if (result.supported && core == ClientPrimaryCorePolicy.Core.SINGBOX && mode == Engine.Mode.VPN)
+            if (result.supported && core?.usesConfigEnvelope()==true && mode == Engine.Mode.VPN)
                 putString("capabilitySha256", checked.second)
         })
     }
 
     private fun planInput(input: Bundle, receiver: ResultReceiver) {
         check(!runClaimed.get()) { "PRIMARY_WORKER_ALREADY_RUN" }
-        val payload = ClientPrimaryWorkerWire.readInput(this, input.getString("file").orEmpty())
+        val payload = ClientPrimaryWorkerWire.readInput(this, input.getString("file").orEmpty(), core == ClientPrimaryCorePolicy.Core.SINGBOX)
         val mode = Engine.Mode.valueOf(input.getString("mode").orEmpty())
         val profile = payload.getString("profile"); val settings = payload.getString("settings")
         check(validated(profile, settings, mode).first.supported) { "PRIMARY_CORE_CONFIG_REJECTED" }
@@ -352,8 +488,18 @@ open class ClientPrimaryWorkerService : Service() {
         runReceiver = receiver
         try {
             val hostPlatform = requireNotNull(platform) { "PRIMARY_WORKER_PLATFORM_REQUIRED" }
-            val payload = ClientPrimaryWorkerWire.readInput(this, input.getString("file").orEmpty())
             val mode = Engine.Mode.valueOf(input.getString("mode").orEmpty())
+            val payload = if (input.containsKey("preparedInput")) {
+                check(!input.containsKey("file") && core?.usesConfigEnvelope()==true) {
+                    "PRIMARY_WORKER_VALIDATED_START_STATE"
+                }
+                checkNotNull(preparedStart.take(input.getString("preparedInput"), mode)) {
+                    "PRIMARY_WORKER_VALIDATED_START_STATE"
+                }
+            } else {
+                preparedStart.clear()
+                ClientPrimaryWorkerWire.readInput(this, input.getString("file").orEmpty(), core == ClientPrimaryCorePolicy.Core.SINGBOX)
+            }
             check(javaClass!=ClientPrimaryBootstrapWorkerService::class.java||mode==Engine.Mode.PROXY&&!input.containsKey("tun")){"BOOTSTRAP_WORKER_PROXY_ONLY"}
             val profile = payload.getString("profile"); val settings = payload.getString("settings")
             val (validation, hash) = validated(profile, settings, mode)
@@ -361,27 +507,53 @@ open class ClientPrimaryWorkerService : Service() {
             val acquisition = ClientPrimaryWorkerWire.acquisition(requireNotNull(core), mode)
             providedTun = input.getParcelable("tun")
             check((acquisition == Engine.TunAcquisition.PROVIDED) == (providedTun != null)) { "PRIMARY_WORKER_TUN_MODE" }
+            if (core == ClientPrimaryCorePolicy.Core.STEER && hostPlatform.requiresVpnOwnerIsolation(generation))
+                check(JSONObject(requireNotNull(engine).capabilitiesJson()).optBoolean("vpnOwnerIsolation", false)) {
+                    "STEER_TUN_OWNER_ISOLATION_REQUIRED"
+                }
             val handle = payload.getLong("vpnNetworkHandle")
             check(acquisition == Engine.TunAcquisition.PROVIDED || handle == 0L) { "PRIMARY_WORKER_TUN_MODE" }
             check(core != ClientPrimaryCorePolicy.Core.STEER || handle > 0L) { "PRIMARY_WORKER_VPN_NETWORK_REQUIRED" }
             val bootstrap = payload.getJSONArray("dnsBootstrap")
             check(bootstrap.length() <= 8) { "PRIMARY_WORKER_BOOTSTRAP" }
+            if (core == ClientPrimaryCorePolicy.Core.XRAY) {
+                check(!hostPlatform.requiresVpnOwnerIsolation(generation) && handle == 0L &&
+                    bootstrap.length() == 0 && payload.getString("dial").isEmpty()) { "XRAY_RUN_INPUT_UNSUPPORTED" }
+            }
             val dns = Array(bootstrap.length()) { bootstrap.getString(it) }
             val directory = ClientPrimaryWorkerWire.runDirectory(this, input.getString("stateDirectory").orEmpty()).also { stateDirectory = it }
             val request = Engine.Request(generation, providedTun?.fd ?: -1, settings, profile,
                 payload.getString("dial"), directory.path, handle, dns, mode, validation, acquisition, hash)
+            val logKind = requireNotNull(core).kind
+            val diagnostics = lazy {
+                val configuration = JSONObject().put("settings", JSONObject(settings)).put("profile", JSONObject(profile))
+                CarrierFailureDetail(logKind, configuration) to EngineOutputJournal(applicationContext, logKind)
+            }
             check(!stopping.get()) { "PRIMARY_WORKER_STOPPING" }
             requireNotNull(engine).run(request, object : Engine.Host {
                 override fun prepareSocket(gen: Long, fd: Int): Boolean =
                     !stopping(gen) && fd >= 0 && try { hostPlatform.protectAndBind(gen, fd) } catch (_: Exception) { false }
                 override fun state(gen: Long, state: String, reason: String) {
                     if (gen != generation || stopping.get()) return
+                    if (state=="ENGINE_DIAGNOSTIC_OUTPUT_V1") {
+                        if (this@ClientPrimaryWorkerService.javaClass == ClientPrimaryWorkerService::class.java) {
+                            runCatching {
+                                val (clean,journal)=diagnostics.value
+                                clean.journalLine(reason,allowInfo=true)?.let(journal::record)
+                            }
+                        }
+                        return
+                    }
                     val accepted = ClientPrimaryWorkerWire.acknowledgesStart(requireNotNull(core), state)
                     val steerPort = if (accepted && core == ClientPrimaryCorePolicy.Core.STEER)
                         ClientSteerStartMetadata.moduleReason(reason, JSONObject(settings)) else null
                     if (accepted && runningSent.compareAndSet(false, true)) {
                         running = true
                         respond(receiver, Bundle().apply { putString("status", state); if (steerPort != null) putInt("steerProxyPort", steerPort) })
+                        if (this@ClientPrimaryWorkerService.javaClass == ClientPrimaryWorkerService::class.java) {
+                            ClientEvents.record(applicationContext, EngineOutputJournal.hostSource(requireNotNull(core).kind),
+                                EngineOutputJournal.READY)
+                        }
                     } else if (state in setOf("ERROR", "FAILED")) {
                         fail(receiver, "PRIMARY_CORE_RUN_FAILED"); stopWorker()
                     }
@@ -394,6 +566,7 @@ open class ClientPrimaryWorkerService : Service() {
             debugFailure("RUN",error)
             fail(receiver, ClientPrimaryPreparationFailure.wireCode(error,"PRIMARY_CORE_RUN_FAILED"))
         } finally {
+            preparedStart.close()
             running = false; stopping.set(true)
             if (!runningSent.get()) fail(receiver, "PRIMARY_CORE_EXITED_BEFORE_RUNNING")
             armReaper()
@@ -466,15 +639,19 @@ open class ClientPrimaryWorkerService : Service() {
         })
         // No death/resource ACK here. Main retains this exact worker and lease.
     }
-    private fun attachRoutePipe(input:Bundle,receiver:ResultReceiver) {
+    private fun attachRoutePipe(input:Bundle,receiver:ResultReceiver,originalCarrier:Boolean=false) {
         check(javaClass==ClientPrimaryWorkerService::class.java&&core==ClientPrimaryCorePolicy.Core.SINGBOX&&
             !runClaimed.get()&&!running&&providedTun==null&&packetBackend==null){"PACKET_ROUTE_DISPATCHER_PRESTART"}
         val native=requireNotNull(engine);val capabilities=native.capabilitiesJson()
-        check(capabilities.toByteArray(Charsets.UTF_8).size<=65536&&JSONObject(capabilities).opt("packetRouteBridge")==PacketRoutePipeSpec.CAPABILITY){"PACKET_ROUTE_NOT_ADVERTISED"}
-        val payload=ClientPrimaryWorkerWire.readInput(this,input.getString("file").orEmpty())
+        val capabilityKey=if(originalCarrier)"originalCarrierBridge" else "packetRouteBridge"
+        val capability=if(originalCarrier)OriginalCarrierPacketSpec.CAPABILITY else PacketRoutePipeSpec.CAPABILITY
+        check(capabilities.toByteArray(Charsets.UTF_8).size<=65536&&JSONObject(capabilities).opt(capabilityKey)==capability){"PACKET_ROUTE_NOT_ADVERTISED"}
+        val payload=ClientPrimaryWorkerWire.readInput(this,input.getString("file").orEmpty(),singBox=true)
         check(!input.containsKey("tun")&&payload.getLong("vpnNetworkHandle")==0L&&payload.getJSONArray("dnsBootstrap").length()==0&&payload.getString("dial").isEmpty()){ "PACKET_ROUTE_PIPE_INPUT" }
         val spec=payload.getString("profile");val settings=payload.getString("settings")
-        PacketRoutePipeSpec.parse(spec);ClientPrimaryWorkerWire.checkSingBoxEnvelope(settings,Engine.Mode.valueOf(JSONObject(settings).getString("mode").uppercase(java.util.Locale.ROOT)))
+        if(originalCarrier)OriginalCarrierPacketSpec.parse(spec) else PacketRoutePipeSpec.parse(spec)
+        ClientPrimaryWorkerWire.checkSingBoxEnvelope(settings,Engine.Mode.valueOf(JSONObject(settings).getString("mode").uppercase(java.util.Locale.ROOT)))
+        val endpointOwnerPid=if(originalCarrier)input.getInt("peerPid").also {check(it>0 && it!=ownerPid){"ORIGINAL_CARRIER_PEER"}} else ownerPid
         val pipe=requireNotNull(input.getParcelable<ParcelFileDescriptor>("pipe")){"PACKET_ROUTE_PIPE_REQUIRED"}
         val hostPlatform=requireNotNull(platform)
         val host=object:Engine.Host {
@@ -484,17 +661,90 @@ open class ClientPrimaryWorkerService : Service() {
             override fun packageName()=this@ClientPrimaryWorkerService.packageName
             override fun platform()=hostPlatform
         }
-        val method=native.javaClass.getMethod("attachPacketRoute",String::class.java,String::class.java,
+        val method=native.javaClass.getMethod(if(originalCarrier)"attachOriginalCarrier" else "attachPacketRoute",String::class.java,String::class.java,
             Int::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!,Long::class.javaPrimitiveType!!,Engine.Host::class.java)
         check(method.declaringClass===native.javaClass&&native.javaClass.name==ClientPrimaryCorePolicy.Core.SINGBOX.entryClass){"PACKET_ROUTE_ENTRY_IDENTITY"}
-        method.invoke(native,settings,spec,pipe.fd,ownerPid,generation,host)
+        method.invoke(native,settings,spec,pipe.fd,endpointOwnerPid,generation,host)
         check(!host.stopping(generation)){"PACKET_ROUTE_STOPPED"}
-        respond(receiver,Bundle().apply {putString("status","PACKET_ROUTE_ATTACHED");putString("requestSha256",SteerProbeSpec.requestSha(spec,settings,""))})
+        respond(receiver,Bundle().apply {putString("status",if(originalCarrier)"ORIGINAL_CARRIER_ATTACHED" else "PACKET_ROUTE_ATTACHED");putString("requestSha256",SteerProbeSpec.requestSha(spec,settings,""))})
     }
     private fun control(input: Bundle, receiver: ResultReceiver) {
+        packetBackend?.let { backend ->
+            check(javaClass==ClientPrimaryWorkerService::class.java&&running&&!stopping.get()&&
+                input.getString("command")=="ACTIVE_CONNECTIONS") {"PACKET_WORKER_CONTROL_UNSUPPORTED"}
+            val method=try { backend.javaClass.getMethod("activeConnectionRows") }
+                catch(_:NoSuchMethodException) { null }
+            val snapshot=if(method==null||method.declaringClass!==backend.javaClass||
+                method.returnType!=Array<String>::class.java)LiveConnectionSnapshot.Unsupported
+                else try { LiveConnectionSnapshot.fromPacketTcp(method.invoke(backend)) }
+                catch(_:ReflectiveOperationException) { LiveConnectionSnapshot.Unavailable }
+            check(!stopping.get()) {"PACKET_WORKER_STOPPING"}
+            respond(receiver,Bundle().apply {LiveConnectionSnapshot.write(snapshot,this)})
+            return
+        }
+        bsBackend?.let {native->
+            check(running&&!stopping.get()){"BS_NATIVE_NOT_RUNNING"};val result=Bundle()
+            when(input.getString("command")){
+                "STATS"->{
+                    val counts=native.counters()
+                    result.putLong("tx",counts[0]);result.putLong("rx",counts[1])
+                    result.putInt("streams",counts[2].takeIf {it in 0L..TurnStreams.MAX.toLong()}?.toInt()?:-1)
+                }
+                "HEALTH"->{check(ClientPrimaryWorkerWire.smallString(input.getString("tag"),512)==native.selected()){"BS_NATIVE_PROBE_TARGET"};result.putLong("latency",native.health(ClientPrimaryWorkerWire.smallString(input.getString("url"),8192),input.getInt("timeout")))}
+                "BS_STARTUP_HEALTH"->{
+                    check(ClientPrimaryWorkerWire.smallString(input.getString("tag"),512)==native.selected()){"BS_NATIVE_PROBE_TARGET"}
+                    val urls=requireNotNull(input.getStringArrayList("urls"))
+                    require(urls.size in 1..2)
+                    result.putLong("latency",native.startupHealth(urls.map {ClientPrimaryWorkerWire.smallString(it,8192)},input.getInt("timeout")))
+                }
+                "SELECTED"->result.putString("tag",native.selected())
+                "ACTIVE_CONNECTIONS"->LiveConnectionSnapshot.write(native.activeConnections(),result)
+                "RESET"->{stopWorker();error("BS_NATIVE_FRESH_NETWORK_REQUIRED")}
+                else->error("BS_NATIVE_CONTROL_UNSUPPORTED")
+            };check(!stopping.get());respond(receiver,result);return
+        }
+
         check(running && !stopping.get()) { "PRIMARY_WORKER_NOT_RUNNING" }
         val native = requireNotNull(engine)
         val result = Bundle()
+        if(input.getString("command")=="XRAY_EXIT_HEALTH"){
+            check(javaClass==ClientPrimaryWorkerService::class.java&&core==ClientPrimaryCorePolicy.Core.XRAY&&
+                native.javaClass.name==ClientPrimaryCorePolicy.Core.XRAY.entryClass){"XRAY_EXIT_HEALTH_ROLE"}
+            val site=input.getInt("site")
+            val timeout=input.getInt("timeout")
+            val address=ClientPrimaryWorkerWire.smallString(input.getString("address"),64)
+            require(site in 1..2&&timeout in 1..10000&&RouteRules.literal(address)!=null){"XRAY_EXIT_HEALTH_INPUT"}
+            val method=native.javaClass.getMethod("exitHealth",Long::class.javaPrimitiveType!!,Int::class.javaPrimitiveType!!,
+                String::class.java,Int::class.javaPrimitiveType!!)
+            check(method.declaringClass===native.javaClass&&method.returnType==Long::class.javaPrimitiveType){"XRAY_EXIT_HEALTH_IDENTITY"}
+            val delay=method.invoke(native,generation,site,address,timeout) as Long
+            check(!stopping.get()){"PRIMARY_WORKER_STOPPING"}
+            result.putLong("latency",delay.takeIf {it in 0..timeout.toLong()}?:-1)
+            respond(receiver,result)
+            return
+        }
+        if(input.getString("command")=="ACTIVE_CONNECTIONS") {
+            val choice=core
+            val steer=choice==ClientPrimaryCorePolicy.Core.STEER
+            val supported=javaClass==ClientPrimaryWorkerService::class.java&&choice!=null&&
+                native.javaClass.name==choice.entryClass&&(!steer||runCatching {
+                    val capability=native.javaClass.getMethod("activeConnectionRowsSupported")
+                    capability.declaringClass===native.javaClass&&capability.returnType==Boolean::class.javaPrimitiveType&&
+                        capability.invoke(native)==true
+                }.getOrDefault(false))
+            val method=if(supported)try {
+                native.javaClass.getMethod("activeConnectionRows",Long::class.javaPrimitiveType!!)
+            }catch(_:NoSuchMethodException) {null} else null
+            val snapshot=if(method==null||method.declaringClass!==native.javaClass||method.returnType!=Array<String>::class.java) {
+                LiveConnectionSnapshot.Unsupported
+            } else try {
+                LiveConnectionSnapshot.fromAdapter(method.invoke(native,generation),allowUnknownCounters=steer||choice==ClientPrimaryCorePolicy.Core.XRAY)
+            }catch(_:ReflectiveOperationException) {LiveConnectionSnapshot.Unavailable}
+            check(!stopping.get()) {"PRIMARY_WORKER_STOPPING"}
+            LiveConnectionSnapshot.write(snapshot,result)
+            respond(receiver,result)
+            return
+        }
         if(input.getString("command")=="DROP_ROUTE_PIPE") {
             check(javaClass==ClientPrimaryWorkerService::class.java&&core==ClientPrimaryCorePolicy.Core.SINGBOX){"PACKET_ROUTE_DISPATCHER_ROLE"}
             val tag=ClientPrimaryWorkerWire.smallString(input.getString("tag"),96)
@@ -512,7 +762,7 @@ open class ClientPrimaryWorkerService : Service() {
                 stats.rxPayload.value?.let { result.putLong("rx", it) }
                 stats.blockedAttempts.value?.let { result.putLong("blocked", it) }
             }
-            "HEALTH", "RESET", "SELECT", "SELECTED" -> {
+            "HEALTH", "TRAFFIC_DIAGNOSTIC", "RESET", "SELECT", "SELECTED" -> {
                 check(core == ClientPrimaryCorePolicy.Core.SINGBOX && native.javaClass.name == ClientPrimaryCorePolicy.Core.SINGBOX.entryClass) { "PRIMARY_CORE_CONTROL_UNSUPPORTED" }
                 fun invoke(name: String, types: Array<Class<*>>, vararg args: Any): Any? {
                     val method = native.javaClass.getMethod(name, *types)
@@ -520,6 +770,23 @@ open class ClientPrimaryWorkerService : Service() {
                     return method.invoke(native, *args)
                 }
                 when (input.getString("command")) {
+                    "TRAFFIC_DIAGNOSTIC" -> {
+                        val tag = ClientPrimaryWorkerWire.smallString(input.getString("tag"),512)
+                        val url = ClientPrimaryWorkerWire.smallString(input.getString("url"),8192)
+                        val timeout = input.getInt("timeout")
+                        require(timeout in 1..10000)
+                        val types: Array<Class<*>> = arrayOf(String::class.java,String::class.java,Int::class.javaPrimitiveType!!)
+                        val method = try {native.javaClass.getMethod("urlTestDiagnostic",*types)} catch(_:NoSuchMethodException) {null}
+                        val outcome = if(method != null) {
+                            check(method.declaringClass === native.javaClass)
+                            TrafficProbeOutcome.parse(method.invoke(native,tag,url,timeout) as? String)
+                        } else {
+                            val delay = invoke("urlTest",types,tag,url,timeout) as? Long
+                            if(delay != null && delay >= 0)TrafficProbeOutcome("OK",delay) else TrafficProbeOutcome("LEGACY")
+                        }
+                        result.putString("outcome",outcome.code)
+                        outcome.delayMs?.let {result.putLong("delay",it)}
+                    }
                     "HEALTH" -> {
                         val tag = ClientPrimaryWorkerWire.smallString(input.getString("tag"), 512)
                         val url = ClientPrimaryWorkerWire.smallString(input.getString("url"), 8192)
@@ -551,10 +818,11 @@ open class ClientPrimaryWorkerService : Service() {
 
     private fun stopWorker() {
         validatedInput.close()
+        preparedStart.close()
         armReaper()
         if (!stopping.compareAndSet(false, true)) return
         // Dedicated stop lane cannot be starved by slow concurrent URL tests.
-        Thread({ try { packetDns?.close() } catch (_: Throwable) {};try { packetBackend?.close() } catch (_: Throwable) {}; try { engine?.requestStop() } catch (_: Throwable) {} }, "mcrf-primary-stop").start()
+        Thread({ try {bsBackend?.requestStop()}catch(_:Throwable){};try { packetDns?.close() } catch (_: Throwable) {};try { packetBackend?.close() } catch (_: Throwable) {}; try { engine?.requestStop() } catch (_: Throwable) {} }, "mcrf-primary-stop").start()
         try { lifecycle.execute { retireWorker() } } catch (_: RuntimeException) {}
     }
 
@@ -577,6 +845,7 @@ open class ClientPrimaryWorkerService : Service() {
     private fun retireWorker() {
         if (!retired.compareAndSet(false, true)) return
         try {
+            try { bsBackend?.close() } catch (_:Throwable) {}
             try { packetDns?.close() } catch (_: Throwable) {}
             try { packetBackend?.close() } catch (_: Throwable) {}
             try { engine?.requestStop() } finally {
@@ -585,13 +854,13 @@ open class ClientPrimaryWorkerService : Service() {
         } catch (_: Throwable) {
             // Process death is still mandatory even if native/transport cleanup failed.
         } finally {
-            platform = null; engine = null; packetBackend = null; packetDns=null;packetRouteAdmission=PacketRouteEnvelope.Admission.LEGACY_IP;packetManagedDnsAdmission=false;packetPipeAllowed=false
+            platform = null; engine = null; bsBackend=null;packetBackend = null; packetDns=null;packetRouteAdmission=PacketRouteEnvelope.Admission.LEGACY_IP;packetManagedDnsAdmission=false;packetPipeAllowed=false;packetRelayAllowed=false
             try { providedTun?.close() } catch (_: Exception) {}; providedTun = null
             // Native multiplexers may still reference this private directory.
             // Only the main owner removes it AFTER observed process death.
             // Every admitted START/PROBE/OPEN_ROUTE path registers the exact
             // directory in main before sending the request; no early unlink.
-            controls.shutdownNow(); lifecycle.shutdown()
+            packetDiagnostics.shutdownNow(); controls.shutdownNow(); lifecycle.shutdown()
             runReceiver?.let { fail(it, "PRIMARY_WORKER_STOPPED") }; runReceiver = null
             // Never ACK termination here: main must observe actual Binder death before releasing its lease.
             stopSelf()
@@ -646,6 +915,11 @@ internal object ClientPrimaryWorkerWire {
     const val DESCRIPTOR = "org.mcrf.client.primary.worker.v1"
     const val TRANSACTION = IBinder.FIRST_CALL_TRANSACTION
     const val MAX_INPUT = 4 * 1024 * 1024
+    // Compiled sing-box configs can repeat provider matches for routing and DNS.
+    // The source import cap and the other workers retain their own limits.
+    const val MAX_SINGBOX_SETTINGS = 12 * 1024 * 1024
+    private const val MAX_SINGBOX_INPUT = 16 * 1024 * 1024
+    const val MAX_BS_INPUT = 28 * 1024 * 1024
     const val MAX_PLAN = 256 * 1024
     private val inputName = Regex("mcrf-primary-input-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.json")
     private val outputName = Regex("mcrf-primary-output-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.json")
@@ -669,10 +943,11 @@ internal object ClientPrimaryWorkerWire {
     }
     fun acquisition(core: ClientPrimaryCorePolicy.Core, mode: Engine.Mode): Engine.TunAcquisition = when {
         mode == Engine.Mode.PROXY -> Engine.TunAcquisition.NONE
-        core == ClientPrimaryCorePolicy.Core.SINGBOX -> Engine.TunAcquisition.DEFERRED
+        core.usesConfigEnvelope() -> Engine.TunAcquisition.DEFERRED
         else -> Engine.TunAcquisition.PROVIDED
     }
-    fun validationCommand(command:String?):Boolean=command in setOf("INIT","VALIDATE","STOP")
+    fun validationCommand(command:String?, xray:Boolean=false):Boolean =
+        command in setOf("INIT","VALIDATE","INIT_BS","VALIDATE_BS","STOP") || xray && command == "PLAN"
     fun bootstrapCommand(command:String?):Boolean=command in setOf("INIT","VALIDATE","START","STOP")
     fun acknowledgesStart(core: ClientPrimaryCorePolicy.Core, state: String?): Boolean =
         state == "RUNNING" || (core == ClientPrimaryCorePolicy.Core.STEER && state == "STARTING")
@@ -693,17 +968,22 @@ internal object ClientPrimaryWorkerWire {
         require(it.length <= cap && it.none { char -> Character.isISOControl(char) }) { "PRIMARY_WORKER_STRING" }
     }
     fun checkSingBoxEnvelope(settings: String, mode: Engine.Mode) {
-        check(settings.length <= MAX_INPUT) { "PRIMARY_CORE_CONFIG_SIZE" }
+        check(settings.length <= MAX_SINGBOX_SETTINGS && settings.toByteArray(Charsets.UTF_8).size <= MAX_SINGBOX_SETTINGS) {
+            "PRIMARY_CORE_CONFIG_SIZE"
+        }
         val json = JSONObject(settings)
         check(json.keys().asSequence().toSet() == setOf("schema", "mode", "metered", "config") &&
             json.get("schema") is Int && json.getInt("schema") == 1 && json.get("metered") is Boolean &&
             json.get("config") is JSONObject && json.getString("mode") == if (mode == Engine.Mode.VPN) "vpn" else "proxy") { "PRIMARY_CORE_CONFIG_ENVELOPE" }
     }
-    fun writeInput(context: Context, payload: JSONObject): File {
+    fun inputLimit(singBox:Boolean):Int=if(singBox) MAX_SINGBOX_INPUT else MAX_INPUT
+    fun writeInput(context:Context,payload:JSONObject,singBox:Boolean=false)=writeObject(context,payload,inputLimit(singBox))
+    fun writeBsInput(context:Context,payload:JSONObject)=writeObject(context,payload,MAX_BS_INPUT)
+    private fun writeObject(context: Context, payload: JSONObject,limit:Int): File {
         val text = payload.toString()
-        require(text.length <= MAX_INPUT) { "PRIMARY_WORKER_INPUT_SIZE" }
+        require(text.length <= limit) { "PRIMARY_WORKER_INPUT_SIZE" }
         val bytes = text.toByteArray(Charsets.UTF_8)
-        require(bytes.size <= MAX_INPUT) { "PRIMARY_WORKER_INPUT_SIZE" }
+        require(bytes.size <= limit) { "PRIMARY_WORKER_INPUT_SIZE" }
         val base = context.cacheDir.canonicalFile
         val file = File(base, "mcrf-primary-input-${UUID.randomUUID()}.json")
         val fd = Os.open(file.path, OsConstants.O_WRONLY or OsConstants.O_CREAT or OsConstants.O_EXCL or OsConstants.O_NOFOLLOW, 0x180)
@@ -753,7 +1033,11 @@ internal object ClientPrimaryWorkerWire {
         return Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
     }
-    fun readInput(context: Context, path: String): JSONObject {
+    fun readInput(context:Context,path:String,singBox:Boolean=false)=readObject(context,path,inputLimit(singBox)).also {
+        require(it.keys().asSequence().toSet()==setOf("profile","settings","dial","dnsBootstrap","vpnNetworkHandle")){"PRIMARY_WORKER_INPUT_FIELDS"}
+    }
+    fun readBsInput(context:Context,path:String)=readObject(context,path,MAX_BS_INPUT)
+    private fun readObject(context: Context, path: String,limit:Int): JSONObject {
         val base = context.cacheDir.canonicalFile
         val file = File(path)
         require(inputName.matches(file.name) && file.absoluteFile.parentFile == base &&
@@ -762,13 +1046,13 @@ internal object ClientPrimaryWorkerWire {
         val bytes = try {
             val stat = Os.fstat(fd)
             require(OsConstants.S_ISREG(stat.st_mode) && stat.st_uid == Process.myUid() &&
-                stat.st_mode and 0x1ff == 0x180 && stat.st_size in 1..MAX_INPUT.toLong()) { "PRIMARY_WORKER_INPUT_FILE" }
+                stat.st_mode and 0x1ff == 0x180 && stat.st_size in 1..limit.toLong()) { "PRIMARY_WORKER_INPUT_FILE" }
             FileInputStream(fd).use { input ->
                 val output = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
                     val n = input.read(buffer); if (n < 0) break
-                    require(output.size() + n <= MAX_INPUT) { "PRIMARY_WORKER_INPUT_SIZE" }
+                    require(output.size() + n <= limit) { "PRIMARY_WORKER_INPUT_SIZE" }
                     output.write(buffer, 0, n)
                 }
                 output.toByteArray()
@@ -777,9 +1061,7 @@ internal object ClientPrimaryWorkerWire {
         finally { removeInput(context, file) }
         val text = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString()
-        return JSONObject(text).also {
-            require(it.keys().asSequence().toSet() == setOf("profile", "settings", "dial", "dnsBootstrap", "vpnNetworkHandle")) { "PRIMARY_WORKER_INPUT_FIELDS" }
-        }
+        return JSONObject(text)
     }
     fun removeInput(context: Context, file: File) {
         try {

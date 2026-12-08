@@ -12,6 +12,13 @@ internal class SteerProbeDelays(values:Map<String,Long>,completedAt:Map<String,L
     init {require(values.keys==completedAt.keys&&values.values.all {it>=-1}&&completedAt.values.all {it>=0}&&moduleSha.matches(Regex("[0-9a-f]{64}"))&&networkHandle>0&&values.keys.containsAll(assisted.keys))}
 }
 
+/** Only independent carrier measurements can enter the shared persisted catalogue. */
+internal class SteerCatalogueProbeDelays(native:SteerProbeDelays,carriers:Map<String,Long>) :
+    Map<String,Long> by java.util.Collections.unmodifiableMap(native+carriers) {
+    val independentCarriers:Map<String,Long> = java.util.Collections.unmodifiableMap(LinkedHashMap(carriers))
+    init {require(native.keys.intersect(carriers.keys).isEmpty())}
+}
+
 /** Volatile presentation hints only. Actual automatic admission always probes
  * afresh; no saved/generic result is a native Steer connectivity proof. */
 internal object SteerProbeCache {

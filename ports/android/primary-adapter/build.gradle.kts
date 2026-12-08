@@ -34,6 +34,7 @@ tasks.register("verifyReleaseAdapter") {
     }
 }
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     compileOnly(project(":primary-spi"))
     compileOnly(files("../app/libs/libbox.aar"))
 }

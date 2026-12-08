@@ -1,0 +1,31 @@
+package tun
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/xtls/xray-core/common/net"
+)
+
+func TestMcrfPrimaryConnectionRows(t *testing.T) {
+	tcp := trackPrimaryConnection(net.TCPDestination(net.ParseAddress("192.0.2.10"), 443))
+	udp := trackPrimaryConnection(net.UDPDestination(net.ParseAddress("2001:db8::53"), 53))
+	if rows := PrimaryConnectionRows(); !slices.Equal(rows, []string{"complete", "tcp\t192.0.2.10:443\t-\t-", "udp\t[2001:db8::53]:53\t-\t-"}) {
+		t.Fatalf("unexpected active connection rows: %q", rows)
+	}
+	tcp()
+	udp()
+	var finish []func()
+	for i := 0; i <= primaryConnectionLimit; i++ {
+		finish = append(finish, trackPrimaryConnection(net.TCPDestination(net.ParseAddress("192.0.2.1"), 80)))
+	}
+	if rows := PrimaryConnectionRows(); rows[0] != "truncated" || len(rows) != primaryConnectionLimit+1 {
+		t.Fatal("active connection limit not enforced")
+	}
+	for _, close := range finish {
+		close()
+	}
+	if rows := PrimaryConnectionRows(); !slices.Equal(rows, []string{"complete"}) {
+		t.Fatal("connection rows survived retirement")
+	}
+}

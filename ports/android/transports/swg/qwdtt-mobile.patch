@@ -1,18 +1,61 @@
 diff --git a/qwdtt/bridge_config.go b/qwdtt/bridge_config.go
 --- a/qwdtt/bridge_config.go
 +++ b/qwdtt/bridge_config.go
-@@ -62,8 +62,8 @@ func readBridgeConfig(filename string) (*bridgeConfig, error) {
+@@ -17,6 +17,7 @@
+ type bridgeConfig struct {
+ 	ProbeOnly          bool     `json:"probe_only"`
+ 	InteractiveCaptcha bool     `json:"interactive_captcha"`
++	VKAuth             string   `json:"vk_auth"`
+ 	VKAnonPath         string   `json:"vk_anon_path"`
+ 	CaptchaMode        string   `json:"captcha_mode"`
+ 	Peer               string   `json:"peer"`
+@@ -63,8 +64,8 @@
+ 	if err != nil || host == "" || p < 1 || p > 65535 {
+ 		return nil, fmt.Errorf("invalid server address")
+ 	}
 -	if len(c.Hashes) == 0 || len(c.Hashes) > 4 {
 -		return nil, fmt.Errorf("one to four VK hashes required")
 +	if len(c.Hashes) == 0 {
 +		return nil, fmt.Errorf("at least one VK hash required")
  	}
-@@ -77,8 +77,8 @@ func readBridgeConfig(filename string) (*bridgeConfig, error) {
+ 	for _, h := range c.Hashes {
+ 		if strings.TrimSpace(h) == "" {
+@@ -74,8 +75,8 @@
+ 	if c.Workers == 0 {
+ 		c.Workers = 9
+ 	}
 -	if c.Workers < 1 || c.Workers > 108 {
 -		return nil, fmt.Errorf("workers must be between 1 and 108")
 +	if c.Workers < 1 || c.Workers > 162 {
 +		return nil, fmt.Errorf("workers must be between 1 and 162")
  	}
+ 	// Match the profile editor and the anonymous client's groups of nine.
+ 	c.Workers = max(9, min(c.Workers, len(c.Hashes)*27)) / 9 * 9
+@@ -113,6 +114,15 @@
+ 	if len(c.SOCKSUser) < 1 || len(c.SOCKSUser) > 255 || len(c.SOCKSPass) < 1 || len(c.SOCKSPass) > 255 {
+ 		return nil, fmt.Errorf("invalid SOCKS bridge credentials")
+ 	}
++	if c.VKAuth == "" {
++		c.VKAuth = "anonymous"
++	}
++	if c.VKAuth != "anonymous" && c.VKAuth != "account" {
++		return nil, fmt.Errorf("invalid VK authentication mode")
++	}
++	if c.VKAuth == "account" && c.ProbeOnly {
++		return nil, fmt.Errorf("MCRF_QWDTT_VK_ACCOUNT_BRIDGE_1: VK account authorization is unavailable for native probes")
++	}
+ 	return &c, nil
+ }
+ 
+@@ -138,7 +148,7 @@
+ 		"turn-tcp": strconv.FormatBool(c.TurnTCP), "obfs": c.Obfs, "go-dns": c.DNS,
+ 		"listen": c.Listen, "socks": c.SOCKS, "socks-auth": "true",
+ 		"socks-user": c.SOCKSUser, "socks-pass": c.SOCKSPass,
+-		"captcha-mode": c.CaptchaMode, "vk-auth": "anonymous", "vk-anon-path": c.VKAnonPath,
++		"captcha-mode": c.CaptchaMode, "vk-auth": c.VKAuth, "vk-anon-path": c.VKAnonPath,
+ 	}
+ 	for k, v := range values {
+ 		if err := flag.Set(k, v); err != nil {
 diff --git a/qwdtt/main.go b/qwdtt/main.go
 --- a/qwdtt/main.go
 +++ b/qwdtt/main.go
@@ -49,6 +92,15 @@ diff --git a/qwdtt/bridge_socks.go b/qwdtt/bridge_socks.go
 diff --git a/qwdtt/group.go b/qwdtt/group.go
 --- a/qwdtt/group.go
 +++ b/qwdtt/group.go
+@@ -60,7 +60,3 @@
+ 	hash := tp.Hashes[hashIndex%len(tp.Hashes)]
+-	shortHash := hash
+-	if len(shortHash) > 8 {
+-		shortHash = shortHash[:8]
+-	}
+-	log.Printf("[ГРУППА #%d] Запрос кредов (хеш: %s...)", groupID, shortHash)
++	log.Printf("[ГРУППА #%d] Запрос кредов", groupID)
+ 
 @@ -68,3 +68,18 @@
  	credStreamID := groupID * 100
 -	user, pass, turnURLs, err := GetCreds(ctx, hash, credStreamID)
@@ -65,3 +117,477 @@ diff --git a/qwdtt/group.go b/qwdtt/group.go
 +		getStreamCache(credStreamID).invalidate(credStreamID)
 +	}
  	var creds *Credentials
+diff --git a/qwdtt/session.go b/qwdtt/session.go
+--- a/qwdtt/session.go
++++ b/qwdtt/session.go
+@@ -4,7 +4,6 @@
+ 	"context"
+ 	"crypto/tls"
+ 	"fmt"
+-	"io"
+ 	"log"
+ 	"math/rand"
+ 	"net"
+@@ -132,7 +131,7 @@
+ // TURN-relay душится/дропается, а TCP до того же relay проходит — сравни
+ // github.com/anton48/vk-turn-proxy-ios, который к той же VK/OK TURN-инфре
+ // (calls.okcdn.ru) по умолчанию ходит именно через TCP.
+-func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketConn, io.Closer, error) {
++func dialTURNConn(ctx context.Context, turnAddr string, tcp bool) (net.PacketConn, net.Conn, error) {
+ 	if err := ctx.Err(); err != nil {
+ 		return nil, nil, err
+ 	}
+@@ -216,9 +215,12 @@
+ 	// NETLINK_ROUTE. Some Huawei/Honor ROMs deny that operation to apps.
+ 	// The zero-value stdnet.Net provides everything this UDP client uses
+ 	// without performing the unnecessary interface enumeration.
++	// Pin the TURN client to the peer chosen by the connected socket.
++	// A second DNS lookup can select a different address or outlive the dial.
++	connectedAddr := turnConnCloser.RemoteAddr().String()
+ 	tc, err := turn.NewClient(&turn.ClientConfig{
+-		STUNServerAddr:         turnAddr,
+-		TURNServerAddr:         turnAddr,
++		STUNServerAddr:         connectedAddr,
++		TURNServerAddr:         connectedAddr,
+ 		Conn:                   turnConn,
+ 		Net:                    new(stdnet.Net),
+ 		Username:               creds.User,
+@@ -255,6 +257,9 @@
+ 
+ 	relay, err := tc.Allocate()
+ 	if err != nil {
++		if ctx.Err() != nil {
++			return false, ctx.Err()
++		}
+ 		if isAuthError(err) {
+ 			handleAuthError(creds.CacheStreamID)
+ 		}
+@@ -474,11 +479,7 @@
+ 	if getConfig && configCh != nil && tp.RawMode {
+ 		ip, dnsCSV, mtu, confErr := RequestRawConfig(activeConn, deviceID, password)
+ 		if confErr != nil {
+-			errStr := confErr.Error()
+-			if strings.Contains(errStr, "FATAL_AUTH") {
+-				return false, confErr
+-			}
+-			log.Printf("[ВОРКЕР #%d] Ошибка RAW-конфига: %v", sessionID, confErr)
++			return false, confErr
+ 		} else if ip != "" {
+ 			conf := fmt.Sprintf("RAWCONF:%s|%s|%d", ip, dnsCSV, mtu)
+ 			select {
+@@ -490,16 +491,13 @@
+ 				log.Printf("[ВОРКЕР #%d] RAW-конфиг уже был доставлен другим воркером", sessionID)
+ 			}
+ 		} else {
+-			log.Printf("[ВОРКЕР #%d] Сервер ещё не назначил raw IP, повторим позже", sessionID)
++			// Release the group's config request slot before retrying.
++			return false, fmt.Errorf("сервер ещё не назначил raw IP")
+ 		}
+ 	} else if getConfig && configCh != nil {
+ 		conf, confErr := RequestConfig(activeConn, localPort, deviceID, password)
+ 		if confErr != nil {
+-			errStr := confErr.Error()
+-			if strings.Contains(errStr, "FATAL_AUTH") {
+-				return false, confErr
+-			}
+-			log.Printf("[ВОРКЕР #%d] Ошибка конфига: %v", sessionID, confErr)
++			return false, confErr
+ 		} else if conf != "" {
+ 			select {
+ 			case configCh <- conf:
+@@ -510,11 +508,11 @@
+ 				log.Printf("[ВОРКЕР #%d] Конфиг уже был доставлен другим воркером", sessionID)
+ 			}
+ 		} else {
+-			log.Printf("[ВОРКЕР #%d] Сервер ещё не выдал WireGuard-конфиг, повторим позже", sessionID)
++			return false, fmt.Errorf("сервер ещё не выдал WireGuard-конфиг")
+ 		}
+ 	} else {
+ 		if authErr := SendAuth(activeConn, deviceID, password); authErr != nil {
+-			log.Printf("[ВОРКЕР #%d] Ошибка авторизации: %v", sessionID, authErr)
++			return false, authErr
+ 		}
+ 	}
+ 
+@@ -738,9 +736,12 @@
+ 		addrFamily = turn.RequestedAddressFamilyIPv6
+ 	}
+ 
++	// Pin the TURN client to the peer chosen by the connected socket.
++	// A second DNS lookup can select a different address or outlive the dial.
++	connectedAddr := turnConnCloser.RemoteAddr().String()
+ 	tc, err := turn.NewClient(&turn.ClientConfig{
+-		STUNServerAddr:         turnAddr,
+-		TURNServerAddr:         turnAddr,
++		STUNServerAddr:         connectedAddr,
++		TURNServerAddr:         connectedAddr,
+ 		Conn:                   turnConn,
+ 		Net:                    new(stdnet.Net),
+ 		Username:               creds.User,
+@@ -752,6 +753,8 @@
+ 		return 0, err
+ 	}
+ 	defer tc.Close()
++	stopAllocate := context.AfterFunc(ctx, func() { tc.Close(); _ = turnConnCloser.Close() })
++	defer stopAllocate()
+ 
+ 	if err = tc.Listen(); err != nil {
+ 		return 0, err
+@@ -759,9 +762,15 @@
+ 
+ 	relay, err := tc.Allocate()
+ 	if err != nil {
++		if ctx.Err() != nil {
++			return 0, ctx.Err()
++		}
+ 		return 0, err
+ 	}
+ 	defer relay.Close()
++	if !stopAllocate() {
++		return 0, ctx.Err()
++	}
+ 
+ 	pipeA, pipeB := connutil.AsyncPacketPipe()
+ 	defer pipeA.Close()
+@@ -882,9 +891,14 @@
+ 			_, _ = activeConn.Write([]byte("DISCONNECT_RAW:" + deviceID))
+ 		}
+ 		_ = activeConn.SetDeadline(time.Now())
+-		// A concurrent GETCONF can replace its read deadline after cancellation.
+-		// Close after DISCONNECT so cancellation cannot be undone by that update.
+-		_ = activeConn.Close()
++		// A concurrent read can replace its deadline after cancellation.
++		// The session owns its TURN allocation, while obfsDirectConn.Close
++		// itself leaves the underlying socket open for shared peer fixtures.
++		if wrapped, ok := activeConn.(*obfsDirectConn); ok {
++			_ = wrapped.relay.Close()
++		} else {
++			_ = activeConn.Close()
++		}
+ 	})
+ 	return func() {
+ 		if !stopConn() {
+diff --git a/qwdtt/creds.go b/qwdtt/creds.go
+--- a/qwdtt/creds.go
++++ b/qwdtt/creds.go
+@@ -68,7 +68,9 @@
+ 	}
+ 
+ 	code := vkErrorCode(errObj["error_code"])
+ 	switch {
++	case code == 980:
++		return &CallUnavailableError{Code: code, Message: "Call requires auth: anonymous calls are disabled"}
+ 	case code == 951, code == 954:
+ 		// VKCalls messages.*: call not found / invalid join link.
+ 	case code >= 9000 && code <= 9999:
+diff --git a/qwdtt/vk_account.go b/qwdtt/vk_account.go
+--- a/qwdtt/vk_account.go
++++ b/qwdtt/vk_account.go
+@@ -2,7 +2,9 @@
+ 
+ import (
+ 	"context"
++	"crypto/rand"
+ 	"encoding/base64"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"fmt"
+ 	"log"
+@@ -45,8 +47,62 @@
+ 	injectedCredsByLink = make(map[string]injectedTurnCreds)
+ }
+ 
+-// TurnCredsResultChan receives TURN credentials from Android stdin handler.
+-var TurnCredsResultChan = make(chan turnCredsPayload, 1)
++// Each configured call has its own pending result. Workers waiting on the same
++// call share one request, while a response for another call cannot satisfy it.
++type accountTurnWaiter struct {
++	done   chan struct{}
++	nonce  string
++	result turnCredsPayload
++	users  int
++}
++
++var accountTurnWaiters = struct {
++	sync.Mutex
++	byLink map[string]*accountTurnWaiter
++}{byLink: make(map[string]*accountTurnWaiter)}
++
++func acquireAccountTurnWaiter(link string) (*accountTurnWaiter, bool, error) {
++	accountTurnWaiters.Lock()
++	defer accountTurnWaiters.Unlock()
++	if pending := accountTurnWaiters.byLink[link]; pending != nil {
++		pending.users++
++		return pending, false, nil
++	}
++	var random [16]byte
++	if _, err := rand.Read(random[:]); err != nil {
++		return nil, false, fmt.Errorf("VK account authorization request could not be initialized")
++	}
++	pending := &accountTurnWaiter{done: make(chan struct{}), nonce: hex.EncodeToString(random[:]), users: 1}
++	accountTurnWaiters.byLink[link] = pending
++	return pending, true, nil
++}
++
++func releaseAccountTurnWaiter(link string, pending *accountTurnWaiter) {
++	accountTurnWaiters.Lock()
++	defer accountTurnWaiters.Unlock()
++	if accountTurnWaiters.byLink[link] == pending {
++		pending.users--
++		if pending.users == 0 {
++			delete(accountTurnWaiters.byLink, link)
++		}
++	}
++}
++
++func deliverAccountTurnResult(link, nonce string, payload turnCredsPayload) bool {
++	accountTurnWaiters.Lock()
++	defer accountTurnWaiters.Unlock()
++	pending := accountTurnWaiters.byLink[link]
++	if pending == nil || pending.nonce != nonce {
++		return false
++	}
++	if payload.User != "" {
++		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
++	}
++	pending.result = payload
++	delete(accountTurnWaiters.byLink, link)
++	close(pending.done)
++	return true
++}
+ 
+ func setVkAuthMode(mode string) string {
+ 	mode = strings.ToLower(strings.TrimSpace(mode))
+@@ -81,13 +137,6 @@
+ 		return "vkcalls"
+ 	}
+ 	return path
+-}
+-
+-func drainTurnCredsResult() {
+-	select {
+-	case <-TurnCredsResultChan:
+-	default:
+-	}
+ }
+ 
+ func injectTurnCreds(link, user, pass string, urls []string) {
+@@ -152,37 +201,31 @@
+ 
+ func handleTurnCredsStdinLine(line string) {
+ 	line = strings.TrimPrefix(line, "TURN_CREDS|")
+-	if strings.HasPrefix(line, "error:") {
+-		drainTurnCredsResult()
+-		TurnCredsResultChan <- turnCredsPayload{}
+-		return
+-	}
+-
+-	parts := strings.SplitN(line, "|", 2)
+-	if len(parts) != 2 {
++	parts := strings.SplitN(line, "|", 3)
++	if len(parts) != 3 || len(parts[0]) > 4096 || len(parts[1]) != 32 || len(parts[2]) > 16384 {
+ 		return
+ 	}
+ 	link := strings.TrimSpace(parts[0])
+-	payloadRaw, err := base64.StdEncoding.DecodeString(parts[1])
++	if link == "" {
++		return
++	}
++	if parts[2] == "cancel" {
++		deliverAccountTurnResult(link, parts[1], turnCredsPayload{})
++		return
++	}
++	payloadRaw, err := base64.StdEncoding.DecodeString(parts[2])
+ 	if err != nil {
+-		log.Printf("[VK Auth] TURN_CREDS decode error: %v", err)
+ 		return
+ 	}
+ 	var payload turnCredsPayload
+-	if err := json.Unmarshal(payloadRaw, &payload); err != nil {
+-		log.Printf("[VK Auth] TURN_CREDS JSON error: %v", err)
+-		return
+-	}
+-	if payload.User == "" || payload.Pass == "" || len(payload.URLs) == 0 {
+-		log.Printf("[VK Auth] TURN_CREDS rejected: empty fields for link %s", link)
+-		return
+-	}
+-	injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+-	normalized := turnURLsToAddresses(payload.URLs)
+-	payload.URLs = cloneStringSlice(normalized)
+-	drainTurnCredsResult()
+-	TurnCredsResultChan <- payload
+-	log.Printf("[VK Auth] Account TURN creds received for link %s (urls=%d)", link, len(payload.URLs))
++	if json.Unmarshal(payloadRaw, &payload) != nil || len(payload.User) < 1 || len(payload.User) > 1024 ||
++		len(payload.Pass) < 1 || len(payload.Pass) > 1024 || len(payload.URLs) < 1 || len(payload.URLs) > 16 {
++		return
++	}
++	payload.URLs = turnURLsToAddresses(payload.URLs)
++	if len(payload.URLs) != 0 && deliverAccountTurnResult(link, parts[1], payload) {
++		log.Printf("[VK Auth] Account TURN credentials accepted")
++	}
+ }
+ 
+ func requestAccountTurnCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+@@ -191,25 +234,29 @@
+ 		return u, p, urls, nil
+ 	}
+ 
+-	drainTurnCredsResult()
+-	fmt.Printf("VK_AUTH_REQUIRED|%s\n", link)
+-	log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN creds (link=%s...)", streamID, shortLink(link))
++	pending, first, err := acquireAccountTurnWaiter(link)
++	if err != nil {
++		return "", "", nil, err
++	}
++	defer releaseAccountTurnWaiter(link, pending)
++	if u, p, urls, ok := getInjectedTurnCreds(link); ok {
++		return u, p, urls, nil
++	}
++	if first {
++		fmt.Printf("VK_AUTH_REQUIRED|%s|%s\n", link, pending.nonce)
++		log.Printf("[STREAM %d] [VK Auth] Waiting for account TURN credentials", streamID)
++	}
+ 
+ 	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+ 	defer cancel()
+-
+ 	select {
+-	case payload := <-TurnCredsResultChan:
+-		if payload.User == "" {
+-			return "", "", nil, fmt.Errorf("VK account auth cancelled")
++	case <-pending.done:
++		if pending.result.User == "" {
++			return "", "", nil, fmt.Errorf("VK account authorization cancelled")
+ 		}
+-		injectTurnCreds(link, payload.User, payload.Pass, payload.URLs)
+-		if u, p, urls, ok := getInjectedTurnCreds(link); ok {
+-			return u, p, urls, nil
+-		}
+-		return payload.User, payload.Pass, turnURLsToAddresses(payload.URLs), nil
++		return pending.result.User, pending.result.Pass, cloneStringSlice(pending.result.URLs), nil
+ 	case <-waitCtx.Done():
+-		return "", "", nil, fmt.Errorf("VK account auth timeout: %w", waitCtx.Err())
++		return "", "", nil, fmt.Errorf("VK account authorization timeout: %w", waitCtx.Err())
+ 	}
+ }
+ 
+diff --git a/qwdtt/creds_vkcalls.go b/qwdtt/creds_vkcalls.go
+--- a/qwdtt/creds_vkcalls.go
++++ b/qwdtt/creds_vkcalls.go
+@@ -147,7 +147,7 @@
+ 		return "", "", nil, newVKCallsFailure("setup", vkCallsFailureSetup, fmt.Errorf("create tls client: %w", err))
+ 	}
+ 
+-	log.Printf("[STREAM %d] [VKCalls] Identity - Name: %s | device_id=%s | TLS=Chrome_146 | UA: %s", streamID, name, deviceID, profile.UserAgent)
++	log.Printf("[STREAM %d] [VKCalls] Client initialized (TLS=Chrome_146)", streamID)
+ 
+ 	doRequest := func(step string, url string) (map[string]interface{}, error) {
+ 		req, err := fhttp.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(nil))
+@@ -176,7 +176,7 @@
+ 
+ 		var resp map[string]interface{}
+ 		if err := json.Unmarshal(body, &resp); err != nil {
+-			return nil, newVKCallsFailure(step, vkCallsFailureDecode, fmt.Errorf("unmarshal JSON: %w, body: %s", err, truncateVKCallsLog(string(body), 200)))
++			return nil, newVKCallsFailure(step, vkCallsFailureDecode, fmt.Errorf("invalid JSON in provider reply"))
+ 		}
+ 		return resp, nil
+ 	}
+@@ -193,7 +193,7 @@
+ 	}
+ 	anonymToken, err := extractVKCallsStr(resp1, "response", "token")
+ 	if err != nil {
+-		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp1)))
++		return "", "", nil, newVKCallsFailure(step1, vkCallsFailureParse, fmt.Errorf("parse token: %w", err))
+ 	}
+ 	anonymTokenEnc := neturl.QueryEscape(anonymToken)
+ 	log.Printf("[STREAM %d] [VKCalls] step1 OK, anonymous_token (%d chars)", streamID, len(anonymToken))
+@@ -208,8 +208,8 @@
+ 		return "", "", nil, err
+ 	}
+ 	if apiErr := vkCallsAPIError(resp2); apiErr != nil {
+-		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
+-			log.Printf("[STREAM %d] [VKCalls] step2 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
++		if _, ok := apiErr.(*VkCaptchaError); ok {
++			log.Printf("[STREAM %d] [VKCalls] step2 captcha gate appeared", streamID)
+ 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
+ 			log.Printf("[STREAM %d] [VKCalls] step2 non-retryable call error: %v", streamID, callErr)
+ 		}
+@@ -217,14 +217,14 @@
+ 	}
+ 	userIDFloat, err := extractVKCallsFloat(resp2, "response", "user_id")
+ 	if err != nil {
+-		return "", "", nil, newVKCallsFailure(step2, vkCallsFailureParse, fmt.Errorf("parse user_id: %w (resp: %s)", err, truncateVKCallsResp(resp2)))
++		return "", "", nil, newVKCallsFailure(step2, vkCallsFailureParse, fmt.Errorf("parse user_id: %w", err))
+ 	}
+ 	userIDStr := fmt.Sprintf("%.0f", userIDFloat)
+ 	secret, err := extractVKCallsStr(resp2, "response", "secret")
+ 	if err != nil {
+ 		return "", "", nil, newVKCallsFailure(step2, vkCallsFailureParse, fmt.Errorf("parse secret: %w", err))
+ 	}
+-	log.Printf("[STREAM %d] [VKCalls] step2 OK, user_id=%s, secret (%d chars)", streamID, userIDStr, len(secret))
++	log.Printf("[STREAM %d] [VKCalls] step2 OK", streamID)
+ 
+ 	step3 := "step3 messages.getAnonymCallToken"
+ 	step3URL := fmt.Sprintf(
+@@ -237,8 +237,8 @@
+ 		return "", "", nil, err
+ 	}
+ 	if apiErr := vkCallsAPIError(resp3); apiErr != nil {
+-		if captchaErr, ok := apiErr.(*VkCaptchaError); ok {
+-			log.Printf("[STREAM %d] [VKCalls] step3 captcha gate appeared (sid=%q, redirect_uri=%t)", streamID, captchaErr.CaptchaSid, captchaErr.RedirectURI != "")
++		if _, ok := apiErr.(*VkCaptchaError); ok {
++			log.Printf("[STREAM %d] [VKCalls] step3 captcha gate appeared", streamID)
+ 		} else if callErr, ok := asCallUnavailableError(apiErr); ok {
+ 			log.Printf("[STREAM %d] [VKCalls] step3 non-retryable call error: %v", streamID, callErr)
+ 		}
+@@ -246,7 +246,7 @@
+ 	}
+ 	okAnonymToken, err := extractVKCallsStr(resp3, "response", "token")
+ 	if err != nil {
+-		return "", "", nil, newVKCallsFailure(step3, vkCallsFailureParse, fmt.Errorf("parse token: %w (resp: %s)", err, truncateVKCallsResp(resp3)))
++		return "", "", nil, newVKCallsFailure(step3, vkCallsFailureParse, fmt.Errorf("parse token: %w", err))
+ 	}
+ 	log.Printf("[STREAM %d] [VKCalls] step3 OK, OK anonymToken (%d chars)", streamID, len(okAnonymToken))
+ 
+@@ -263,7 +263,7 @@
+ 	}
+ 	sessionKey, err := extractVKCallsStr(resp4, "session_key")
+ 	if err != nil {
+-		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse session_key: %w (resp: %s)", err, truncateVKCallsResp(resp4)))
++		return "", "", nil, newVKCallsFailure(step4, vkCallsFailureParse, fmt.Errorf("parse session_key: %w", err))
+ 	}
+ 	log.Printf("[STREAM %d] [VKCalls] step4 OK, OK session_key (%d chars)", streamID, len(sessionKey))
+ 
+@@ -277,12 +277,12 @@
+ 		return "", "", nil, err
+ 	}
+ 	if okErr := vkCallsOKError(resp5); okErr != nil {
+-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureOKCDN, fmt.Errorf("%w (resp: %s)", okErr, truncateVKCallsResp(resp5)))
++		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureOKCDN, fmt.Errorf("%w", okErr))
+ 	}
+ 
+ 	user, err := extractVKCallsStr(resp5, "turn_server", "username")
+ 	if err != nil {
+-		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("parse username: %w (resp: %s)", err, truncateVKCallsResp(resp5)))
++		return "", "", nil, newVKCallsFailure(step5, vkCallsFailureParse, fmt.Errorf("parse username: %w", err))
+ 	}
+ 	pass, err := extractVKCallsStr(resp5, "turn_server", "credential")
+ 	if err != nil {
+@@ -347,7 +347,6 @@
+ 		}
+ 		clean := strings.Split(s, "?")[0]
+ 		addr := strings.TrimPrefix(strings.TrimPrefix(clean, "turn:"), "turns:")
+-		log.Printf("[VKCalls] turn_server.urls[%d]=%s", i, addr)
+ 		addrs = append(addrs, addr)
+ 	}
+ 	return addrs
+@@ -367,9 +366,6 @@
+ 		return callErr
+ 	}
+ 	if int(code) == 14 {
+-		if errJSON, err := json.Marshal(errObj); err == nil {
+-			log.Printf("[VKCalls] captcha error response: %s", truncateVKCallsLog(string(errJSON), 300))
+-		}
+ 		return parseVkCaptchaError(errObj)
+ 	}
+ 	return &vkCallsVKAPIError{Code: int(code), Message: msg}

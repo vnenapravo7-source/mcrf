@@ -5,7 +5,16 @@ import org.json.JSONObject
 
 /** Runtime DNS policy only. No catalogue/settings migration and no TUN address changes. */
 object DirectDnsFamily {
-    fun requiresRestart(applied:Boolean?,current:Boolean):Boolean=applied!=null&&applied!=current
+    internal fun canRouteGlobalIpv6(address: java.net.InetAddress, prefixLength: Int): Boolean {
+        val bytes = address.address
+        if (bytes.size != 16 || prefixLength !in 0..128) return false
+        // A split global route can carry IPv6 even without a default route.
+        val bits = minOf(prefixLength, 3)
+        val mask = (0xff shl (8 - bits)) and 0xff
+        return (bytes[0].toInt() and mask) == (0x20 and mask)
+    }
+
+    fun requiresRestart(applied:Boolean?,current:Boolean?):Boolean=applied!=null&&current!=null&&applied!=current
     /** Only an unambiguous first app rule or built-in country policy decides Direct before sniffing.
      * The native TUN pre-match rejects before its synthetic TCP accept, allowing
      * Happy Eyeballs to try cached IPv4. Never pre-empt arbitrary domain/app policies. */

@@ -16,6 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class QrScanActivity : Activity() {
     private lateinit var preview: TextureView
     private lateinit var hint: TextView
+    private lateinit var resetParts: Button
+    private val configParts = ConfigShareQr.Collector()
+    private var scannerHint = "Наведите камеру на QR подключения, подписки или конфигурации"
     private var thread: HandlerThread? = null
     private var background: Handler? = null
     private var camera: CameraDevice? = null
@@ -27,6 +30,11 @@ class QrScanActivity : Activity() {
     @Volatile private var cameraGeneration = 0
     private var previewSize: android.util.Size? = null
     private var sensorOrientation = 90
+    private val displayListener = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) = Unit
+        override fun onDisplayRemoved(id: Int) = Unit
+        override fun onDisplayChanged(id: Int) { if (preview.display?.displayId == id) transformPreview() }
+    }
     private var lastFrame = 0L
     private val gallery = java.util.concurrent.Executors.newSingleThreadExecutor()
     override fun onCreate(state: Bundle?) {
@@ -38,7 +46,14 @@ class QrScanActivity : Activity() {
         fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
         val layout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background=Loft.rootBackground(this@QrScanActivity); fitsSystemWindows = true; setPadding(dp(16), dp(12), dp(16), dp(12)) }
         layout.addView(TextView(this).apply { text = "Сканировать QR"; textSize = 22f; setTextColor(Loft.INK); setPadding(8, 8, 8, 20) })
-        hint = TextView(this).apply { text = "Наведите камеру на QR подключения или подписки"; textSize = 14f; setTextColor(Loft.MUTED); setPadding(8, 8, 8, 20) }; layout.addView(hint)
+        hint = TextView(this).apply {
+            text = scannerHint
+            textSize = 14f
+            setTextColor(Loft.MUTED)
+            setPadding(8, 8, 8, 20)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        layout.addView(hint)
         preview = TextureView(this).apply { surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) { openCamera() }
             override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) { transformPreview() }
@@ -46,19 +61,32 @@ class QrScanActivity : Activity() {
             override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
         } }
         layout.addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
-        layout.addView(themedButton("Выбрать изображение QR").apply { setOnClickListener { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), 2) } })
-        layout.addView(themedButton("Отмена").apply { setOnClickListener { finish() } }); setContentView(layout)
-        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) hint.text = "На устройстве нет камеры. Выберите изображение QR."
+        layout.addView(themedButton("Выбрать изображение QR").apply {
+            setOnClickListener { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), 2) }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) })
+        resetParts = themedButton("Сбросить части QR").apply {
+            visibility = View.GONE
+            setOnClickListener {
+                configParts.reset()
+                updateScanHint(scannerHint)
+            }
+        }
+        layout.addView(resetParts, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        layout.addView(themedButton("Отмена").apply {
+            setOnClickListener { finish() }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        setContentView(layout)
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) updateScannerHint("На устройстве нет камеры. Выберите изображение QR.")
         else if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
     }
     private fun themedButton(label:String)=StandardButtons.style(this,Button(this),label)
-    override fun onResume() { super.onResume(); resumed = true; thread = HandlerThread("mcrf-qr").apply { start() }; background = Handler(thread!!.looper); if (preview.isAvailable) openCamera() }
-    override fun onPause() { resumed = false; closeCamera(); background = null; thread?.quitSafely(); thread = null; super.onPause() }
-    override fun onDestroy() { gallery.shutdownNow(); super.onDestroy() }
+    override fun onResume() { super.onResume(); resumed = true; getSystemService(android.hardware.display.DisplayManager::class.java).registerDisplayListener(displayListener, Handler(Looper.getMainLooper())); thread = HandlerThread("mcrf-qr").apply { start() }; background = Handler(thread!!.looper); if (preview.isAvailable) openCamera() }
+    override fun onPause() { resumed = false; getSystemService(android.hardware.display.DisplayManager::class.java).unregisterDisplayListener(displayListener); closeCamera(); background = null; thread?.quitSafely(); thread = null; super.onPause() }
+    override fun onDestroy() { configParts.reset(); gallery.shutdownNow(); super.onDestroy() }
     override fun onRequestPermissionsResult(request: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(request, permissions, results)
         if (request == 1 && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) openCamera()
-        else hint.text = "Без доступа к камере можно выбрать изображение QR."
+        else updateScannerHint("Без доступа к камере можно выбрать изображение QR.")
     }
     private fun openCamera() {
         val handler = background ?: return
@@ -75,6 +103,7 @@ class QrScanActivity : Activity() {
             preview.surfaceTexture!!.setDefaultBufferSize(size.width, size.height)
             previewSize = size
             transformPreview()
+            var lastCameraValue: String? = null
             images = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2).apply {
                 setOnImageAvailableListener({ reader -> try { reader.acquireLatestImage()?.use { image ->
                     if (!resumed || generation != cameraGeneration || completed.get() || SystemClock.elapsedRealtime()-lastFrame < 250) return@use
@@ -82,7 +111,11 @@ class QrScanActivity : Activity() {
                     try {
                         val plane = image.planes[0]
                         val bytes = QrCodec.cameraLuminance(image.width, image.height, plane.rowStride, plane.pixelStride, plane.buffer)
-                        QrCodec.decode(image.width, image.height, bytes)?.let(::found)
+                        val value = QrCodec.decode(image.width, image.height, bytes)
+                        if (value != lastCameraValue) {
+                            lastCameraValue = value
+                            if (value != null) found(value, generation)
+                        }
                     } catch (_: Exception) { }
                 } } catch (_: IllegalStateException) { /* Reader may close while a frame callback is queued. */ } }, handler)
             }
@@ -109,25 +142,58 @@ class QrScanActivity : Activity() {
             }, handler)
         } catch (_: Exception) { opening = false; cameraError() }
     }
-    private fun cameraError() { runOnUiThread { if (!isFinishing) hint.text = "Камера недоступна. Выберите изображение QR." } }
+    private fun cameraError() { runOnUiThread { if (!isFinishing && !isDestroyed) updateScannerHint("Камера недоступна. Выберите изображение QR.") } }
     private fun closeCamera() { cameraGeneration++; session?.close(); session = null; camera?.close(); camera = null; images?.close(); images = null; opening = false }
     private fun transformPreview() {
         val size = previewSize ?: return
         if (preview.width == 0 || preview.height == 0) return
         val displayDegrees = when (windowManager.defaultDisplay.rotation) { Surface.ROTATION_90 -> 90; Surface.ROTATION_180 -> 180; Surface.ROTATION_270 -> 270; else -> 0 }
-        val rotation = (sensorOrientation - displayDegrees + 360) % 360
-        val sideways = rotation == 90 || rotation == 270
-        val scale = maxOf(preview.width.toFloat() / if (sideways) size.height else size.width, preview.height.toFloat() / if (sideways) size.width else size.height)
+        val transform = QrPreviewTransform.calculate(size.width, size.height, preview.width, preview.height, sensorOrientation, displayDegrees)
         val cx = preview.width / 2f; val cy = preview.height / 2f
         preview.setTransform(Matrix().apply {
-            setScale(size.width.toFloat()/preview.width, size.height.toFloat()/preview.height, cx, cy)
-            postRotate(rotation.toFloat(), cx, cy)
-            postScale(scale, scale, cx, cy)
+            setScale(transform.scaleX, transform.scaleY, cx, cy)
+            postRotate(transform.rotation, cx, cy)
         })
     }
-    private fun found(text: String) {
-        if (text.isBlank() || text.toByteArray(Charsets.UTF_8).size > ServerImport.MAX_BYTES || !completed.compareAndSet(false, true)) return
-        runOnUiThread { if (!isDestroyed && !isFinishing) { setResult(RESULT_OK, Intent().putExtra("qr", text)); finish() } }
+    private fun updateScannerHint(text: String) {
+        scannerHint = text
+        updateScanHint(text)
+    }
+
+    private fun updateScanHint(message: String = "") {
+        val progress = configParts.progress
+        resetParts.visibility = if (progress == null) View.GONE else View.VISIBLE
+        val secure = WindowManager.LayoutParams.FLAG_SECURE
+        val protected = window.attributes.flags and secure != 0
+        if (progress != null && !protected) window.addFlags(secure)
+        if (progress == null && protected) window.clearFlags(secure)
+        val text = if (progress == null) message else {
+            val status = "Получено ${progress.received} из ${progress.total}. Отсканируйте часть ${progress.nextMissing}."
+            if (message.isEmpty()) status else "$message\n$status"
+        }
+        if (hint.text.toString() != text) hint.text = text
+    }
+
+    private fun found(text: String, generation: Int? = null) {
+        if (text.isBlank() || text.toByteArray(Charsets.UTF_8).size > ServerImport.MAX_BYTES) return
+        runOnUiThread {
+            if (isDestroyed || isFinishing || completed.get()) return@runOnUiThread
+            if (generation != null && (!resumed || generation != cameraGeneration)) return@runOnUiThread
+            when (val result = configParts.accept(text)) {
+                ConfigShareQr.Scan.Ordinary -> finishWithQr(text)
+                is ConfigShareQr.Scan.Complete -> finishWithQr(result.link)
+                is ConfigShareQr.Scan.Progress -> updateScanHint()
+                ConfigShareQr.Scan.Mismatch -> updateScanHint("Получен другой QR. Чтобы начать новую передачу, сбросьте полученные части.")
+                ConfigShareQr.Scan.Invalid -> updateScanHint("Некорректная часть QR. Попробуйте отсканировать её снова.")
+                ConfigShareQr.Scan.Corrupt -> updateScanHint("Части не удалось проверить. Отсканируйте все части заново.")
+            }
+        }
+    }
+
+    private fun finishWithQr(text: String) {
+        completed.set(true)
+        setResult(RESULT_OK, Intent().putExtra("qr", text))
+        finish()
     }
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
@@ -144,8 +210,22 @@ class QrScanActivity : Activity() {
                 val pixels = IntArray(bitmap!!.width*bitmap!!.height); bitmap!!.getPixels(pixels, 0, bitmap!!.width, 0, 0, bitmap!!.width, bitmap!!.height)
                 val value = QrCodec.decodePixels(bitmap!!.width, bitmap!!.height, pixels) ?: throw IllegalArgumentException()
                 found(value)
-            } catch (_: Exception) { runOnUiThread { if (!isFinishing) hint.text = "QR не найден. Выберите другое изображение." } }
+            } catch (_: Exception) { runOnUiThread { if (!isFinishing && !isDestroyed) updateScanHint("QR не найден. Выберите другое изображение.") } }
             finally { bitmap?.recycle() }
         }
+    }
+}
+
+/** TextureView already applies SENSOR_ORIENTATION; compensate only display rotation. */
+internal object QrPreviewTransform {
+    data class Transform(val scaleX: Float, val scaleY: Float, val rotation: Float)
+    fun calculate(bufferWidth: Int, bufferHeight: Int, viewWidth: Int, viewHeight: Int, sensor: Int, display: Int): Transform {
+        require(bufferWidth > 0 && bufferHeight > 0 && viewWidth > 0 && viewHeight > 0)
+        require(sensor in setOf(0, 90, 180, 270) && display in setOf(0, 90, 180, 270))
+        val width = (if (sensor % 180 == 0) bufferWidth else bufferHeight).toFloat()
+        val height = (if (sensor % 180 == 0) bufferHeight else bufferWidth).toFloat()
+        val sideways = display % 180 != 0
+        val fill = maxOf(viewWidth / (if (sideways) height else width), viewHeight / (if (sideways) width else height))
+        return Transform(width / viewWidth * fill, height / viewHeight * fill, -display.toFloat())
     }
 }

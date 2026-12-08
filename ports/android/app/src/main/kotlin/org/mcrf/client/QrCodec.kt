@@ -22,7 +22,8 @@ object QrCodec {
 
     @JvmStatic fun decodePixels(width: Int, height: Int, pixels: IntArray): String? {
         require(width in 1..4096 && height in 1..4096 && width.toLong()*height <= 8_388_608 && pixels.size == width*height)
-        return decodeSource(RGBLuminanceSource(width, height, pixels))
+        val source = RGBLuminanceSource(width, height, pixels)
+        return decodeSource(source) ?: decodeDigitalImage(source)
     }
 
     /** Camera Y planes may include row padding, pixel stride and a non-zero buffer position. */
@@ -39,6 +40,19 @@ object QrCodec {
         for (candidate in listOf(source, source.invert())) {
             try { return MultiFormatReader().decode(BinaryBitmap(HybridBinarizer(candidate)), hints).text }
             catch (_: ReaderException) { }
+        }
+        return null
+    }
+
+    /** Gallery images can be pristine QR bitmaps whose dense finder patterns confuse the scene detector. */
+    private fun decodeDigitalImage(source: LuminanceSource): String? {
+        val hints = mapOf(DecodeHintType.PURE_BARCODE to true, DecodeHintType.CHARACTER_SET to "UTF-8")
+        for (candidate in listOf(source, source.invert())) {
+            try {
+                return com.google.zxing.qrcode.QRCodeReader().decode(
+                    BinaryBitmap(com.google.zxing.common.GlobalHistogramBinarizer(candidate)), hints
+                ).text
+            } catch (_: ReaderException) { }
         }
         return null
     }

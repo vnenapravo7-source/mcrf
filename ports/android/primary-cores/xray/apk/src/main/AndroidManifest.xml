@@ -1,0 +1,30 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- The embedded gomobile manifest has no target SDK. Remove the merger's implicit legacy permissions. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
+    <application android:label="MCRF Xray primary candidate" android:hasCode="true"
+        android:allowBackup="false">
+        <meta-data android:name="org.mcrf.engines.kind" android:value="xray-primary" />
+        <meta-data android:name="org.mcrf.engines.primary-core" android:value="1" />
+        <meta-data android:name="org.mcrf.engine.spi.version" android:value="1" />
+        <meta-data android:name="org.mcrf.engine.core.api" android:value="1" />
+        <meta-data android:name="org.mcrf.engines.core-api" android:value="1" />
+        <meta-data android:name="org.mcrf.engine.entry" android:value="org.mcrf.engines.xrayprimary.XrayEngine" />
+        <meta-data android:name="org.mcrf.engines.entry" android:value="org.mcrf.engines.xrayprimary.XrayEngine" />
+        <meta-data android:name="org.mcrf.engine.abis" android:value="${artifactAbis}" />
+        <meta-data android:name="org.mcrf.engines.source.repository" android:value="throneproj/xray-core" />
+        <meta-data android:name="org.mcrf.engines.source.version" android:value="${sourceCommit}" />
+        <meta-data android:name="org.mcrf.engines.source.sha256" android:value="${sourceSha256}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.candidate-receipt" android:value="${receiptSha256}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.doh" android:value="${dohContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.wg-exit" android:value="${wgExitContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.trojan" android:value="${trojanContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.vmess" android:value="${vmessContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.fakedns" android:value="${fakeDnsContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.awg-exit" android:value="${awgExitContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.address-rules" android:value="${addressRulesContract}" />
+        <meta-data android:name="org.mcrf.engines.xray-primary.full-profile" android:value="${fullProfileContract}" />
+    </application>
+</manifest>

@@ -4,10 +4,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object OptionalCoreConfig {
-    data class Request(val kind: String,val outbound: JSONObject,val certificateStore: String? = null,val serverDns:JSONObject?=null,val physicalNetworkHandle:Long?=null)
+    data class Request(val kind: String,val outbound: JSONObject,val certificateStore: String? = null,val serverDns:JSONObject?=null,val physicalNetworkHandle:Long?=null) {
+        override fun toString() = "OptionalCoreRequest($kind, redacted)"
+    }
     /** Called on each selected outbound BEFORE the base core tuning pass. No source mutation. */
     fun prepare(source: JSONObject, settings: OptionalCoreSettings,serverDns:(JSONObject)->JSONObject?={null}): Request? {
         settings.validate();val out=JSONObject(source.toString());val type=out.optString("type")
+        require(out.optJSONObject("outbound")?.let(XrayFullProfile::isOutbound)!=true){
+            "Для полного профиля Xray выберите основной движок Xray в настройках движков."
+        }
         val tls=out.optJSONObject("tls");val tcpTls=tls?.optBoolean("enabled")==true && type in setOf("vless","vmess","trojan","http","socks")
         if (tcpTls) {
             if(settings.customFragmentDefault && !out.has("tls_fragment")) {
@@ -29,6 +34,7 @@ object OptionalCoreConfig {
         }
         if(needsXray) {
             val xray=if(type=="xray") JSONObject(out.getJSONObject("outbound").toString()) else XrayConfig.fromSingBox(out)
+            require(!xray.has(NativeDefaultExit.FIELD)) { "Параметр локального входа цепочки создаётся приложением." }
             if(type=="xray" && xray.optJSONObject("streamSettings")?.optString("security") in setOf("tls","reality")) {
                 require(!settings.customFragmentDefault && !settings.mixedCaseSniDefault) {"Совместное применение Xray и custom fragment/TLS tricks пока не поддерживается; выбери одно ядро."}
             }
@@ -50,7 +56,7 @@ object OptionalCoreConfig {
     fun privateConfig(request: Request,port: Int,user: String,password: String): JSONObject {
         require(port in 1..65535 && user.toByteArray().size in 16..255 && password.toByteArray().size in 16..255)
         require(request.certificateStore==null || request.kind in setOf("tls-core","protocols") && request.certificateStore in setOf("system","mozilla")) {"Этот optional core не поддерживает выбранное хранилище CA."}
-        require(request.physicalNetworkHandle==null||request.kind=="protocols"&&request.physicalNetworkHandle>0){"Физическая сеть допустима только для протокольного модуля."}
+        require(request.physicalNetworkHandle==null||request.kind in setOf("protocols","xray","tls-core")&&request.physicalNetworkHandle>0){"Некорректная физическая сеть дополнительного ядра."}
         return JSONObject().put("api",1).put("socks","127.0.0.1:$port").put("socks_user",user).put("socks_pass",password).put("outbound",JSONObject(request.outbound.toString()))
             .also {request.certificateStore?.let {store -> it.put("certificate_store",store)};request.serverDns?.let {itDns->it.put("server_dns",JSONObject(itDns.toString()))};request.physicalNetworkHandle?.let {network->it.put("physical_network_handle",network)}}
     }

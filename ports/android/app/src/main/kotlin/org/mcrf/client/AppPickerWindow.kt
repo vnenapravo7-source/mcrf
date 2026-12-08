@@ -11,16 +11,18 @@ import android.graphics.Rect
 
 object AppPickerWindow {
     /** Configure bounds before the first visible frame, not in an on-show resize. */
-    fun prepare(activity: MainActivity,dialog: AlertDialog) {
+    fun prepare(activity: MainActivity,dialog: AlertDialog,wrapContent:Boolean=false) {
         dialog.create()
         val metrics=activity.resources.displayMetrics
         dialog.window?.apply {
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
             attributes=attributes.apply {
                 width=(metrics.widthPixels-activity.dp(24)).coerceAtLeast(1).coerceAtMost(activity.dp(560))
-                height=AppPickerWindowBounds.height(metrics.heightPixels,metrics.heightPixels,activity.dp(24))
+                height=if(wrapContent)WindowManager.LayoutParams.WRAP_CONTENT
+                    else AppPickerWindowBounds.height(metrics.heightPixels,metrics.heightPixels,activity.dp(24))
                 gravity=Gravity.CENTER
             }
+            if(wrapContent)return@apply
             val window=this
             val decor=decorView
             val visible=Rect()

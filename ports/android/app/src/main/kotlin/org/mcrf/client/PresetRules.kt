@@ -5,12 +5,18 @@ import org.json.JSONObject
 
 /** Small portable references; the large immutable lists live in compiled assets. */
 object PresetRules {
+    internal const val CATALOGUE_SIZE=69
+    internal const val IP_CHECKERS="d33d35e0d0355ba3"
+    internal const val IP_CHECKERS_NAME="Чекеры IP"
     fun ids(rule: JSONObject): List<String> {
         val values = rule.optJSONArray("presetIds") ?: return emptyList()
-        require(values.length() in 1..68) { "Выбери от одного до 68 готовых списков." }
+        require(values.length() in 1..CATALOGUE_SIZE) { "Выбери от одного до $CATALOGUE_SIZE готовых списков." }
         val ids = (0 until values.length()).map { values.getString(it) }
         require(ids.distinct().size == ids.size && ids.all { it.matches(Regex("[0-9a-f]{16}")) }) { "Неизвестная ссылка на готовый список." }
-        require(rule.optString("mode", "addresses") == "addresses") { "Готовые списки используются с условием «Домены/IP»." }
+        val mode = rule.optString("mode", "addresses")
+        require(mode == "addresses" || mode == "in-apps" && AppDestinationTimeout.selected(rule)) {
+            "Готовые списки используются с условием «Домены/IP» или с подменой ответов для выбранных приложений."
+        }
         return ids
     }
     fun needed(settings: JSONObject): Set<String> = settings.getJSONArray("rules").let { rules ->

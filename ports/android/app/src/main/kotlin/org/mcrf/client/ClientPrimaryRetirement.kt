@@ -23,6 +23,10 @@ class ClientPrimaryRetirement<T : Any>(
         private set
     @Volatile var attempts=0
         private set
+    @Volatile var pendingStep="request_stop"
+        private set
+    @Volatile var failureType:String?=null
+        private set
     init { pending.add(this) }
 
     /** A close step must be idempotent/retryable when it throws. No subsequent
@@ -32,15 +36,18 @@ class ClientPrimaryRetirement<T : Any>(
         if(complete)return true
         attempts++
         try {
-            if(!stopRequested){requestStop();stopRequested=true}
-            if(!callbacksRetired){retireCallbacks();callbacksRetired=true}
-            if(!ownerClosed){owner?.let(closeOwner);ownerClosed=true}
-            while(dependentIndex<dependents.size){dependents[dependentIndex]();dependentIndex++}
+            if(!stopRequested){pendingStep="request_stop";requestStop();stopRequested=true}
+            if(!callbacksRetired){pendingStep="callbacks";retireCallbacks();callbacksRetired=true}
+            if(!ownerClosed){pendingStep="owner";owner?.let(closeOwner);ownerClosed=true}
+            while(dependentIndex<dependents.size){pendingStep="dependent_$dependentIndex";dependents[dependentIndex]();dependentIndex++}
+            pendingStep="completion"
             completed()
             complete=true
             pending.remove(this)
+            failureType=null
             return true
         }catch(error:Exception){
+            failureType=error.javaClass.simpleName
             if(error is InterruptedException)Thread.currentThread().interrupt()
             return false
         }

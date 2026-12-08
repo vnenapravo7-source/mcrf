@@ -14,14 +14,19 @@ internal object SubscriptionOpenRefresh {
     fun idle(context:Context)=!McrfVpnService.cleanupPending()&&!McrfVpnService.ownsCurrentTun()&&!McrfVpnService.wifiPaused()&&
         !ConnectionPresentation.connected(McrfVpnService.status)&&!ConnectionPresentation.pending(McrfVpnService.status)&&
         !context.getSharedPreferences("MainActivity",Context.MODE_PRIVATE).getBoolean("wantedRunning",false)
-    fun completed(context:Context){context.getSharedPreferences(CLOCK,Context.MODE_PRIVATE).edit().putLong("completed",System.currentTimeMillis()).apply()}
-    fun dueNow(context:Context)=due(SubscriptionOptionsStore.load(context).intervalMinutes,
-        context.getSharedPreferences(CLOCK,Context.MODE_PRIVATE).getLong("completed",0),System.currentTimeMillis())
+    fun inviteDue(context:Context,minutes:Int)=due(minutes,
+        context.getSharedPreferences(CLOCK,Context.MODE_PRIVATE).getLong("inviteCompleted",0),System.currentTimeMillis())
+    fun inviteCompleted(context:Context) {
+        context.getSharedPreferences(CLOCK,Context.MODE_PRIVATE).edit().putLong("inviteCompleted",System.currentTimeMillis()).apply()
+    }
+    fun dueNow(context:Context): Boolean {
+        val options = SubscriptionOptionsStore.load(context)
+        return SubscriptionSchedule.dueSubscriptions(Connections(context).apply { load() }.subscriptions(),
+            options.intervalMinutes, System.currentTimeMillis()).isNotEmpty()
+    }
     fun onOpen(context:Context,hasSubscriptions:Boolean) {
         if(!hasSubscriptions||!idle(context))return
-        val minutes=SubscriptionOptionsStore.load(context).intervalMinutes
-        val last=context.getSharedPreferences(CLOCK,Context.MODE_PRIVATE).getLong("completed",0)
-        if(!due(minutes,last,System.currentTimeMillis()))return
+        if (!dueNow(context)) return
         val scheduler=context.getSystemService(JobScheduler::class.java)
         if(scheduler.getPendingJob(JOB)!=null)return
         val info=JobInfo.Builder(JOB,ComponentName(context,SubscriptionUpdateService::class.java))

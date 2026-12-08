@@ -14,19 +14,22 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 
 /** SOURCE ONLY explicit Geo preparation and read-only origin-bound capture.
- * No preview/start download, no old sing-box-cache fallback. The UI must invoke
- * prepare explicitly; a record is committed only after ALL categories succeed.
+ * Ordinary previews never download. Imported profile connections may refresh
+ * only their own validated cached sources; a record is committed only after ALL categories succeed.
  * Content-addressed category files may remain after cancellation, but the prior
  * usable record and routing/profile settings are not replaced on failure.
  */
 internal object SteerGeoPreparation {
+    private const val MAX_RECORD_BYTES=1024*1024
+    private const val DATASET_BATCH_SIZE=64
+    private const val MAX_COMPILED_BYTES=8*1024*1024
     private val prepareLock=java.util.concurrent.locks.ReentrantLock()
     private fun sha(bytes:ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it.toInt() and 255)}
     internal fun identity(state:JSONObject,plan:SteerGeoProjection.Plan)=sha((GeoDataConfig.value(state).toString()+"\n"+plan.neededSelectors.joinToString(",")).toByteArray(Charsets.UTF_8))
-    private fun sourceName(state:JSONObject,kind:String)=sha(GeoDataConfig.value(state).getString("${kind}Url").toByteArray(Charsets.UTF_8))+".dat"
+    private fun sourceName(state:JSONObject,kind:String)=GeoDataConfig.sourceName(GeoDataConfig.value(state),kind)
     private fun host(context:Context) {
         require(Looper.myLooper()!=Looper.getMainLooper()){"Подготовка геоданных выполняется в фоне."}
-        require(context.packageName=="org.mcrf.client"&&context.applicationInfo.uid==android.os.Process.myUid())
+        require((context.packageName=="org.mcrf.client"||BuildConfig.ISOLATED_UI_FIXTURE&&context.packageName=="org.mcrf.client.onboardingfixture")&&context.applicationInfo.uid==android.os.Process.myUid())
     }
     private fun root(filesDir:Path,create:Boolean):Path {
         val files=filesDir.toRealPath();val root=files.resolve("mcrf-geodata")
@@ -74,45 +77,83 @@ internal object SteerGeoPreparation {
         try {
             val contract=ClientPrimarySelection.steerContract(context)
             require(contract.model==2&&contract.geoRules&&contract.nativeAddressRules){"Установленный Steer не заявляет подготовку GeoIP/GeoSite."}
-            return prepareCaptured(context,state,current)
+            return prepareCaptured(context,state,contract,current)
         } finally {prepareLock.unlock()}
     }
-    private fun prepareCaptured(context:Context,state:JSONObject,current:()->Boolean):Int {
+    internal fun convertBatches(bytes:ByteArray,kind:String,codes:Collection<String>,current:()->Boolean,consume:(String,ByteArray)->Unit) {
+        require(codes.size in 1..SteerGeoProjection.MAX_SELECTORS)
+        var total=0L
+        for(batch in codes.chunked(DATASET_BATCH_SIZE)){
+            checkCurrent(current)
+            val dataset=SteerGeoDat.Dataset(bytes,batch.toSet())
+            for(code in batch){
+                checkCurrent(current)
+                val converted=dataset.convert(kind,code).toString().toByteArray(Charsets.UTF_8)
+                total+=converted.size
+                require(total<=MAX_COMPILED_BYTES){"Геоданные превышают ограничения Steer."}
+                consume(code,converted)
+            }
+        }
+    }
+    private fun prepareCaptured(context:Context,state:JSONObject,contract:SteerSnapshotContract,current:()->Boolean):Int {
         val captured=JSONObject(state.toString());GeoDataConfig.validate(GeoDataConfig.value(captured))
         val plan=SteerGeoProjection.plan(captured);checkCurrent(current)
         if(plan.neededSelectors.isEmpty())return 0
+        contract.requireGeoCapacity(plan.neededSelectors)
+        PresetAssets.requireSteerGeo(context,captured,plan.neededSelectors.toSet())
         val directory=root(context.filesDir.toPath(),true);val pins=JSONArray();val sources=JSONArray();var total=0L
-        val kinds=plan.neededSelectors.map {plan.selector(it).getString("kind")}.toSet()
-        for(kind in kinds){
+        val groups=GeoDataConfig.sourceGroups(GeoDataConfig.value(captured),plan.neededSelectors.toSet())
+        val refreshDeadline=System.nanoTime()+30_000_000_000L
+        for(group in groups){
+            val kind=group.kind;val settings=group.settings
             checkCurrent(current)
-            val sourcePath=directory.resolve(sourceName(captured,kind))
+            val sourcePath=directory.resolve(GeoDataConfig.sourceName(settings,kind))
             val newSource=!Files.exists(sourcePath,NOFOLLOW_LINKS)
-            val bytes=if(newSource)GeoDataConfig.fetchForSteer(context,GeoDataConfig.value(captured),kind) else read(sourcePath,64*1024*1024)
+            val before=if(newSource)null else fingerprint(sourcePath,64L*1024*1024)
+            val codes=group.indices.map {plan.selector(it).getString("code")}.distinctBy {it.lowercase(java.util.Locale.ROOT)}
+            val refreshing=settings.has("cacheNamespace")
+            val converted=hashMapOf<String,ByteArray>()
+            var validated:ByteArray?=null
+            fun validate(bytes:ByteArray) {
+                checkCurrent(current)
+                if(validated===bytes)return
+                validated=null
+                converted.clear()
+                convertBatches(bytes,kind,codes,current){code,payload->converted[code.lowercase(java.util.Locale.ROOT)]=payload}
+                validated=bytes
+            }
+            val bytes=if(refreshing)GeodataRefresh.bytes(
+                {GeoDataConfig.fetchForSteer(context,settings,kind,refreshDeadline)},
+                {GeoDataConfig.cachedProfileBytes(context,settings,kind,::validate)},::validate)
+                else if(newSource)GeoDataConfig.fetchForSteer(context,settings,kind)else read(sourcePath,64*1024*1024)
+            validate(bytes)
             val sourceSha=sha(bytes)
-            val codes=plan.neededSelectors.map {plan.selector(it)}.filter {it.getString("kind")==kind}.map {it.getString("code")}.toSet()
-            val dataset=SteerGeoDat.Dataset(bytes,codes);val converted=hashMapOf<String,ByteArray>()
-            sources.put(JSONObject().put("kind",kind).put("file",sourceName(captured,kind)).put("bytes",bytes.size).put("sha256",sourceSha))
-            for(index in plan.neededSelectors){
+            sources.put(JSONObject().put("kind",kind).put("file",GeoDataConfig.sourceName(settings,kind)).put("bytes",bytes.size).put("sha256",sourceSha))
+            for(index in group.indices){
                 val selector=plan.selector(index);if(selector.getString("kind")!=kind)continue
                 checkCurrent(current)
                 val code=selector.getString("code");val key=code.lowercase(java.util.Locale.ROOT)
-                val compiled=converted.getOrPut(key){dataset.convert(kind,code).toString().toByteArray(Charsets.UTF_8)}
-                total+=compiled.size;require(compiled.isNotEmpty()&&compiled.size<=8*1024*1024&&total<=8L*1024*1024){"Геоданные превышают ограничения Steer."}
+                val compiled=converted.getValue(key)
+                total+=compiled.size;require(compiled.isNotEmpty()&&total<=MAX_COMPILED_BYTES){"Геоданные превышают ограничения Steer."}
                 val digest=sha(compiled);val target=directory.resolve("$digest.json")
                 if(Files.exists(target,NOFOLLOW_LINKS))require(fingerprint(target,8L*1024*1024)==Fingerprint(compiled.size.toLong(),digest))
                 else write(target,compiled)
                 pins.put(JSONObject().put("selector",index).put("file","$digest.json").put("sha256",digest).put("bytes",compiled.size)
                     .put("kind",kind).put("code",selector.getString("code")))
             }
-            if(newSource){
+            if(newSource||refreshing){
                 // Only absent DATs may be published. A racing refresh must not
                 // be overwritten by the earlier fetch; identical bytes may be reused.
                 checkCurrent(current)
-                GeoDataConfig.withSourceWriteLock(context,GeoDataConfig.value(captured),kind){destination ->
+                GeoDataConfig.withSourceWriteLock(context,settings,kind){destination ->
                     checkCurrent(current)
                     require(destination.toPath()==sourcePath)
-                    if(Files.exists(sourcePath,NOFOLLOW_LINKS))require(fingerprint(sourcePath,64L*1024*1024)==Fingerprint(bytes.size.toLong(),sourceSha))
-                    else write(sourcePath,bytes)
+                    if(Files.exists(sourcePath,NOFOLLOW_LINKS)) {
+                        val actual=fingerprint(sourcePath,64L*1024*1024)
+                        require(actual==before||actual==Fingerprint(bytes.size.toLong(),sourceSha)){"Геоданные изменились во время обновления."}
+                    }
+                    write(sourcePath,bytes)
+                    GeoDataConfig.rememberProfileBytes(context,settings,kind,bytes)
                 }
             }
         }
@@ -120,21 +161,21 @@ internal object SteerGeoPreparation {
         checkSources(directory,captured,plan,sources);checkCurrent(current)
         val key=identity(captured,plan)
         val record=JSONObject().put("version",1).put("identity",key).put("sources",sources).put("pins",pins).toString().toByteArray(Charsets.UTF_8)
-        require(record.size<=65536);write(directory.resolve("steer-$key.json"),record)
+        require(record.size<=MAX_RECORD_BYTES);write(directory.resolve("steer-$key.json"),record)
         return pins.length()
     }
     private fun checkSources(directory:Path,state:JSONObject,plan:SteerGeoProjection.Plan,sources:JSONArray) {
-        val wanted=plan.neededSelectors.map {plan.selector(it).getString("kind")}.toSet();val seen=hashSetOf<String>()
-        require(sources.length()==wanted.size&&sources.length() in 1..2)
+        val wanted=GeoDataConfig.sourceGroups(GeoDataConfig.value(state),plan.neededSelectors.toSet()).associate {GeoDataConfig.sourceName(it.settings,it.kind) to it.kind};val seen=hashSetOf<String>()
+        require(sources.length()==wanted.size&&sources.length() in 1..64)
         repeat(sources.length()){i ->
             val source=sources.getJSONObject(i);exact(source,"kind","file","bytes","sha256")
-            val kind=string(source,"kind");require(kind in wanted&&seen.add(kind))
-            val name=string(source,"file");require(name==sourceName(state,kind))
+            val kind=string(source,"kind")
+            val name=string(source,"file");require(wanted[name]==kind&&seen.add(name))
             val hash=string(source,"sha256");require(hash.matches(Regex("[0-9a-f]{64}")))
             val bytes=number(source,"bytes");require(bytes in 1..64L*1024*1024)
             require(fingerprint(directory.resolve(name),64L*1024*1024)==Fingerprint(bytes,hash)){"Исходная геобаза изменилась. Подготовь категории Steer заново."}
         }
-        require(seen==wanted)
+        require(seen==wanted.keys)
     }
     private fun record(bytes:ByteArray):JSONObject {
         // Bound nesting BEFORE the platform JSONObject parser. This is a private
@@ -158,14 +199,14 @@ internal object SteerGeoPreparation {
     internal fun captureFiles(filesDir:Path,state:JSONObject,plan:SteerGeoProjection.Plan):JSONArray {
         if(plan.neededSelectors.isEmpty())return JSONArray()
         val directory=root(filesDir,false);val key=identity(state,plan)
-        val record=record(read(directory.resolve("steer-$key.json"),65536));exact(record,"version","identity","sources","pins")
+        val record=record(read(directory.resolve("steer-$key.json"),MAX_RECORD_BYTES));exact(record,"version","identity","sources","pins")
         require(number(record,"version")==1L&&string(record,"identity")==key)
         checkSources(directory,state,plan,record.getJSONArray("sources"))
-        val expected=record.getJSONArray("pins");require(expected.length()==plan.neededSelectors.size&&expected.length()<=64)
+        val expected=record.getJSONArray("pins");require(expected.length()==plan.neededSelectors.size&&expected.length()<=SteerGeoProjection.MAX_SELECTORS)
         val paths=linkedMapOf<String,String>();val byId=hashMapOf<Int,JSONObject>()
         repeat(expected.length()){i ->
             val pin=expected.getJSONObject(i);exact(pin,"selector","file","bytes","sha256","kind","code")
-            val id=number(pin,"selector");require(id in 0..63);val index=id.toInt();require(index in plan.neededSelectors&&byId.put(index,pin)==null)
+            val id=number(pin,"selector");require(id>=0&&id<SteerGeoProjection.MAX_SELECTORS);val index=id.toInt();require(index in plan.neededSelectors&&byId.put(index,pin)==null)
             val hash=string(pin,"sha256");require(hash.matches(Regex("[0-9a-f]{64}"))&&string(pin,"file")=="$hash.json")
             val selector=plan.selector(index);require(string(pin,"kind")==selector.getString("kind")&&string(pin,"code")==selector.getString("code"))
             require(number(pin,"bytes") in 1..8L*1024*1024);paths["geo-$index"]=directory.resolve("$hash.json").toString()

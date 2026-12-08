@@ -12,12 +12,16 @@ object EngineUpdatePrimary {
     data class Contract(val id:String,val packageName:String,val entry:String,val api:Int,val library:String,val abis:Set<String>)
     val contracts=listOf(
         Contract("sing-box","org.mcrf.engines.singbox","org.mcrf.engines.singbox.SingBoxEngine",1,"libbox.so",setOf("arm64-v8a","armeabi-v7a","x86_64")),
-        Contract("steer","org.mcrf.engines.steer","org.mcrf.engines.steer.SteerEngine",2,"libsteer_vpn.so",setOf("arm64-v8a","x86_64"))
-    )
+        Contract("steer","org.mcrf.engines.steer","org.mcrf.engines.steer.SteerEngine",2,"libsteer_vpn.so",setOf("arm64-v8a","x86_64")),
+        Contract(ClientXrayPrimaryIdentity.KIND,ClientXrayPrimaryIdentity.PACKAGE,ClientXrayPrimaryIdentity.ENTRY,1,
+            ClientXrayPrimaryIdentity.LIBRARY,setOf("arm64-v8a","x86_64"))
+    )+ClientPrimaryCorePolicy.Core.values().filter {it.isAlternative()}.map {core->
+        Contract(core.kind,core.packageName,core.entryClass,1,"libmcrf_primary.so",setOf("arm64-v8a","armeabi-v7a","x86_64"))
+    }
     val kinds=contracts.map{it.id}.toSet()
     /** Host choice ID differs from the stable public package/asset kind for sing-box. */
-    fun choiceId(kind:String)=when(kind){"sing-box"->"singbox";"steer"->"steer";else->throw IllegalArgumentException("Unknown primary kind")}
-    fun kindForChoice(choiceId:String)=when(choiceId){"singbox"->"sing-box";"steer"->"steer";else->throw IllegalArgumentException("Unknown primary choice")}
+    fun choiceId(kind:String)=ClientPrimaryCorePolicy.Core.values().single { it.kind==kind }.id
+    fun kindForChoice(choiceId:String)=ClientPrimaryCorePolicy.Core.parse(choiceId).kind
     fun contract(kind:String)=contracts.single{it.id==kind}
     fun validate(kind:String,packageId:String,spi:Int,api:Int,entry:String,sourceHash:String,abis:Set<String>,abi:String) {
         val expected=contract(kind)
@@ -48,6 +52,10 @@ object EngineUpdatePrimary {
     }
     fun installation(context:Context,kind:String):ApplicationInfo {
         val pm=context.packageManager
+        if(kind==ClientXrayPrimaryIdentity.KIND) {
+            ClientXrayPrimaryReceipt.installedPin(context)
+            return pm.getApplicationInfo(ClientXrayPrimaryIdentity.PACKAGE,PackageManager.GET_META_DATA)
+        }
         val inspected=EngineSignatures.installed(pm,contract(kind).packageName)
         val info=inspected.info
         EngineSignerPolicy.requireSame(inspected.signers,EngineSignatures.installed(pm,context.packageName).signers)
@@ -60,7 +68,12 @@ object EngineUpdatePrimary {
         return app
     }
     fun verifyArchive(context:Context,file:File,kind:String) {
-        val app=requireNotNull(EngineSignatures.archive(context.packageManager,file.absolutePath)?.info?.applicationInfo) {"Не удалось прочитать метаданные APK основного движка."}
+        val info=requireNotNull(EngineSignatures.archive(context.packageManager,file.absolutePath)?.info) {"Не удалось прочитать метаданные APK основного движка."}
+        if(kind==ClientXrayPrimaryIdentity.KIND) {
+            ClientXrayPrimaryLoader.verifyArchive(context,file,ClientXrayPrimaryReceipt.pin(context,info.longVersionCode))
+            return
+        }
+        val app=requireNotNull(info.applicationInfo)
         // Archive ApplicationInfo.packageName is available without loading any module code.
         val abi=EnginePackage.abi(Build.SUPPORTED_ABIS.toList(),Process.is64Bit())
         metadata(kind,app,abi);verifyNative(file,kind,abi)

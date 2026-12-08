@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Recycled, fixed-height rows. Package-manager icon I/O never runs in getView. */
 class AppSelectionList(private val activity: MainActivity,private val selected: MutableSet<String>,private val changed: () -> Unit): ListView(activity) {
     data class Item(val id: String,val title: String,val detail: String,val installed: Boolean=true)
+    internal var itemActions:((View,String)->Boolean)?=null
     private var items=emptyList<Item>()
     val displayedItems: List<Item> get()=items
     fun isSelected(id: String)=id in selected
@@ -30,6 +31,10 @@ class AppSelectionList(private val activity: MainActivity,private val selected: 
     private val failedIcons=HashSet<String>()
     private val pm=activity.applicationContext.packageManager
     private fun dp(value: Int)=activity.dp(value)
+    internal fun heightForRows(count:Int):Int =
+        if(count==0)0 else count*dp(ROW_HEIGHT_DP)+(count-1)*dividerHeight+paddingTop+paddingBottom
+
+    private companion object { const val ROW_HEIGHT_DP=68 }
     private class Row(val root: LinearLayout,val icon: ImageView,val title: TextView,val detail: TextView,val check: CheckBox,var installed:Boolean=true)
     private fun loadIcon(id:String) {
         if(stopped.get()||id in failedIcons||!iconLoads.reserve(id))return
@@ -71,6 +76,9 @@ class AppSelectionList(private val activity: MainActivity,private val selected: 
                 changed()
             }
             row.root.setOnClickListener {row.check.performClick()}
+            row.root.setOnLongClickListener(if(itemActions==null)null else View.OnLongClickListener {view->
+                itemActions?.invoke(view,item.id)==true
+            })
             row.icon.tag=item.id
             row.icon.setImageResource(android.R.drawable.sym_def_app_icon)
             if(item.installed) {
@@ -89,7 +97,7 @@ class AppSelectionList(private val activity: MainActivity,private val selected: 
     private fun createRow(): Row {
         val root=LinearLayout(activity).apply {
             gravity=Gravity.CENTER_VERTICAL;setPadding(dp(10),dp(6),dp(4),dp(6))
-            layoutParams=AbsListView.LayoutParams(-1,dp(68))
+            layoutParams=AbsListView.LayoutParams(-1,dp(ROW_HEIGHT_DP))
         }
         val icon=ImageView(activity).apply {importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO}
         root.addView(icon,LinearLayout.LayoutParams(dp(36),dp(36)).apply {rightMargin=dp(12)})

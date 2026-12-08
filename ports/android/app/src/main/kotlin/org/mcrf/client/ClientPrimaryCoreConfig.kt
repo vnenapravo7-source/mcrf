@@ -15,6 +15,7 @@ object ClientPrimaryCoreConfig {
     }
     fun envelope(finalConfig: JSONObject,vpn: Boolean,metered: Boolean): String {
         val captured=JSONObject(finalConfig.toString())
+        UdpOverTcpPolicy.validate(captured)
         val inbounds=captured.optJSONArray("inbounds")
         val tunCount=(0 until (inbounds?.length() ?: 0)).count {inbounds!!.getJSONObject(it).optString("type")=="tun"}
         require(if(vpn)tunCount==1 else tunCount==0 && inbounds!=null && inbounds.length()>0) {"PRIMARY_CONFIG_TUN_MODE"}
@@ -33,6 +34,7 @@ object ClientPrimaryCoreConfig {
     /** Main can build this without loading module runtime; worker validation remains mandatory. */
     fun probeEnvelope(finalConfig: JSONObject): String {
         val config=JSONObject(finalConfig.toString())
+        UdpOverTcpPolicy.validate(config)
         require(config.optJSONArray("inbounds").let {it==null || it.length()==0} &&
             config.optJSONArray("services").let {it==null || it.length()==0} && !config.has("ntp") &&
             config.optJSONObject("experimental").let {it==null || !it.has("clash_api") && !it.has("v2ray_api") && !it.has("debug")}) {"PRIMARY_PROBE_LISTENER_FORBIDDEN"}

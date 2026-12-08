@@ -6,7 +6,7 @@ import android.text.InputType
 import android.view.View
 import android.widget.*
 
-/** Only the retained refresh interval: the former subscription-options screen has been removed. */
+/** Refresh schedule and global client compatibility share the existing subscription menu. */
 object SubscriptionGroupingRefreshUi {
     fun chooseInterval(context:Context,anchor:View,changed:()->Unit={}):Boolean {
         ThemedActionMenu(context,anchor).apply {

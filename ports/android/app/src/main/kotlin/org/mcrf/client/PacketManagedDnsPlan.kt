@@ -35,7 +35,7 @@ object PacketManagedDnsPlan {
     private fun validName(text:String):Boolean = text.length in 1..253&&text.split('.').all {label->
         label.length in 1..63&&label.first().isLetterOrDigit()&&label.last().isLetterOrDigit()&&label.all {it in 'a'..'z'||it in 'A'..'Z'||it in '0'..'9'||it=='-'}
     }
-    private fun endpoint(value:JSONObject):Endpoint {
+    internal fun endpoint(value:JSONObject):Endpoint {
         require(value.keys().asSequence().toSet()==endpointFields) {"PACKET_DNS_ENDPOINT_FIELDS"}
         fun text(key:String)=value.get(key).also {require(it is String&&it.length<=1024){"PACKET_DNS_ENDPOINT_TYPE"}} as String
         val type=text("type");val server=text("server");val path=text("path");val name=text("tlsName")
@@ -56,24 +56,38 @@ object PacketManagedDnsPlan {
             .put("port",value.optInt("server_port",53)).put("path",value.optString("path"))
             .put("tlsName",value.optJSONObject("tls")?.optString("server_name").orEmpty()))
     }
-    fun needed(state:JSONObject,original:CompactWireGuardPlan.Plan,ipv4Only:Boolean):Boolean = ipv4Only||AdvancedDnsConfig.value(state).optBoolean("enabled")||
-        original.dns.isEmpty()&&DnsConfig.build(state.getJSONObject("globalDns"),"chosen","bootstrap").let {it.optString("type")!="udp"||it.optInt("server_port",53)!=53||RouteRules.literal(it.optString("server"))==null}
+    fun needed(state:JSONObject,original:CompactWireGuardPlan.Plan,ipv4Only:Boolean):Boolean {
+        val saved=AdvancedDnsConfig.value(state)
+        return ipv4Only||saved.optBoolean("enabled")||saved.optString("final")=="direct"||
+            original.dns.isEmpty()&&DnsConfig.build(state.getJSONObject("globalDns"),"chosen","bootstrap").let {
+                it.optString("type")!="udp"||it.optInt("server_port",53)!=53||RouteRules.literal(it.optString("server"))==null
+            }
+    }
 
     fun prepare(state:JSONObject,original:CompactWireGuardPlan.Plan,ipv4Only:Boolean):Plan {
-        val advanced=AdvancedDnsConfig.value(state);AdvancedDnsConfig.validate(advanced)
-        val enabled=advanced.getBoolean("enabled")
+        val enabled=AdvancedDnsConfig.value(state).getBoolean("enabled")
+        val advanced=DirectDnsFamily.settings(state,true,false)
+        AdvancedDnsConfig.validate(advanced)
         if(enabled){
-            require(!advanced.getBoolean("fakeIp")&&!advanced.getBoolean("optimistic")&&advanced.getString("custom").isBlank()) {"Компактный WG: FakeIP, оптимистичный кэш и произвольный DNS-JSON пока недоступны; настройки не отброшены."}
+            require(!advanced.getBoolean("fakeIp")&&!advanced.getBoolean("optimistic")) {
+                "Компактный WG: FakeIP и оптимистичный кэш пока недоступны; настройки сохранены."
+            }
         }
-        val remote=if(original.dns.isNotEmpty())PacketDnsSnapshot.numeric(original.dns).map {endpoint(JSONObject().put("type","udp").put("server",it).put("port",53).put("path","").put("tlsName",""))}
-            else listOf(fromSettings(state.getJSONObject("globalDns")))
-        val system=JSONObject().put("provider","Системный").put("protocol","Системный")
-        val local=fromSettings(if(enabled)advanced.getJSONObject("local") else system)
+        val profileDns=original.dns.takeIf {it.isNotEmpty()}?.let(PacketDnsSnapshot::numeric).orEmpty().map {endpoint(JSONObject().put("type","udp")
+            .put("server",it).put("port",53).put("path","").put("tlsName",""))}
+        val custom=advanced.getString("custom").takeIf {enabled&&it.isNotBlank()}
+        if(custom!=null){
+            val resolver=ServerBootstrapPolicy.capture(state).independentEndpoint(requireExplicitDetour=true)
+            return decode(Plan(profileDns.ifEmpty {listOf(resolver)},resolver,resolver,true,ipv4Only,
+                false,false,1024,5000,JSONObject(),original.dns,"").json())
+        }
+        val remote=profileDns.ifEmpty {listOf(fromSettings(state.getJSONObject("globalDns")))}
+        val local=fromSettings(advanced.getJSONObject("local"))
         require(local.type=="system"||RouteRules.literal(local.server)!=null) {"DNS для адресов серверов должен быть системным или с числовым адресом."}
-        val direct=fromSettings(if(enabled)advanced.getJSONObject("direct") else system)
+        val direct=fromSettings(advanced.getJSONObject("direct"))
         val timeout=if(enabled){val text=advanced.getString("timeout");val factor=when{ text.endsWith("ms")->1L;text.endsWith('s')->1000L;else->60000L};val number=text.removeSuffix("ms").removeSuffix("s").removeSuffix("m").toLong();require(number*factor in 100L..30000L){"Компактный WG: время DNS должно быть от100ms до30s."};(number*factor).toInt()}else 5000
         val hosts=if(enabled&&advanced.getBoolean("hosts"))AdvancedDnsConfig.answers(advanced.getString("answers")) else JSONObject()
-        val prepared=Plan(remote,direct,local,enabled&&advanced.getString("final")=="direct",ipv4Only,
+        val prepared=Plan(remote,direct,local,advanced.getString("final")=="direct",ipv4Only,
             enabled&&advanced.getBoolean("remoteNoAAAA"),enabled&&advanced.getBoolean("directNoAAAA"),
             if(!enabled||advanced.getBoolean("cache"))if(enabled)advanced.getInt("capacity") else 1024 else 0,timeout,hosts,
             Collections.unmodifiableList(original.dns.toList()),if(enabled)advanced.getString("strategy") else "prefer_ipv4")
@@ -112,6 +126,9 @@ object PacketManagedDnsPlan {
         require(original.addresses.none {address->controls.any {it==RouteRules.literal(address.substringBefore('/'))}}){"PACKET_DNS_ADDRESS_COLLISION"}
         for(endpoint in plan.remote+listOf(plan.direct,plan.local))require(controls.none {it==RouteRules.literal(endpoint.server)}){"PACKET_DNS_RECURSION"}
         fun covered(ip:String):Boolean {val literal=RouteRules.literal(ip)?:return true;val host=ClientTunCidr.parse("$ip/${literal.address.size*8}");return original.addresses.any {ClientTunCidr.parse(it,false).bits==host.bits}&&projection.peer.any {ClientTunCidr.parse(it).overlaps(host)}}
-        for(endpoint in plan.remote){require(endpoint.type!="system"){"Компактный WG: DNS туннеля должен быть выбран явно, не системный выход."};require(covered(endpoint.server)){"IP-правила выводят DNS из туннеля или блокируют его."};require(controls.none {it==RouteRules.literal(endpoint.server)}){"PACKET_DNS_RECURSION"}}
+        if(!plan.finalDirect)for(endpoint in plan.remote){
+            require(endpoint.type!="system"){"Компактный WG: DNS туннеля должен быть выбран явно, не системный выход."}
+            require(covered(endpoint.server)){"IP-правила выводят DNS из туннеля или блокируют его."}
+        }
     }
 }

@@ -28,26 +28,15 @@ object DirectAccessCheck {
         fun shouldReturn(enabled:Boolean,inVpnSection:Boolean)=
             enabled&&!inVpnSection&&directComplete&&anyInternetResponse
     }
-    fun physical(context:Context):Network? {
+    fun physical(context:Context, allowSuspended:Boolean=true):Network? {
         val manager=context.getSystemService(ConnectivityManager::class.java)
-        val networks=manager.allNetworks.filter {network->manager.getNetworkCapabilities(network)?.let {
-            it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)&&it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }==true}
-        return manager.activeNetwork?.takeIf {it in networks}?:networks.maxByOrNull {network->
-            val caps=manager.getNetworkCapabilities(network)
-            (if(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true)100 else 0)+
-                when {
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)==true->20
-                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true->10
-                    else->0
-                }
-        }
+        return PhysicalNetworkSelection.choose(manager,manager.allNetworks.asIterable(),allowSuspended)
     }
     fun check(context:Context,includeYoutube:Boolean=false,cancelled:()->Boolean={false},sites:List<String> = BsDetectionSites.load {key,fallback->context.getSharedPreferences("MainActivity",Context.MODE_PRIVATE).getString(key,fallback)?:fallback}):Result {
         require(sites.size==3)
         fun stopped()=Thread.currentThread().isInterrupted||cancelled()
         if(stopped())return Result(Outcome.CANCELLED,Outcome.CANCELLED,if(includeYoutube)Outcome.CANCELLED else null)
-        val network=try{physical(context)}catch(_:SecurityException){return Result(Outcome.RESTRICTED,Outcome.RESTRICTED)}
+        val network=try{physical(context,allowSuspended=false)}catch(_:SecurityException){return Result(Outcome.RESTRICTED,Outcome.RESTRICTED)}
             ?:return Result(Outcome.NO_NETWORK,Outcome.NO_NETWORK,if(includeYoutube)Outcome.NO_NETWORK else null)
         val openedConnections=java.util.concurrent.ConcurrentLinkedQueue<HttpURLConnection>()
         val batchStopped=java.util.concurrent.atomic.AtomicBoolean()
@@ -88,7 +77,7 @@ object DirectAccessCheck {
             AccessProbeBatch.State.UNAVAILABLE->Outcome.RESTRICTED
         }}
         val result=Result(values[0],values[1],if(includeYoutube)values[2]else null)
-        return try{if(stopped()||physical(context)!=network)Result(Outcome.CANCELLED,Outcome.CANCELLED,if(includeYoutube)Outcome.CANCELLED else null)else result}
+        return try{if(stopped()||physical(context,allowSuspended=false)!=network)Result(Outcome.CANCELLED,Outcome.CANCELLED,if(includeYoutube)Outcome.CANCELLED else null)else result}
             catch(_:SecurityException){Result(Outcome.RESTRICTED,Outcome.RESTRICTED)}
     }
 }

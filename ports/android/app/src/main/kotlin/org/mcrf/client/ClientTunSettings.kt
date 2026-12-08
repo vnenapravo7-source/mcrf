@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.net.ServerSocket
 
 data class ClientTunSettings(
-    val mtu: Int = 1400, val ipv6: Boolean = true,
+    val mtu: Int = DEFAULT_MTU, val ipv6: Boolean = true,
     val address4: String = DEFAULT_ADDRESS4, val address6: String = DEFAULT_ADDRESS6,
     val bypassPrivate: Boolean = false, val privateRanges: String = DEFAULT_PRIVATE,
     val bypassDirectIps: Boolean = false, val mixedEnabled: Boolean = true,
@@ -66,9 +66,10 @@ data class ClientTunSettings(
         .put("ipv4Compatibility", ipv4Compatibility)
     companion object {
         const val KEY = "clientTun"
+        const val DEFAULT_MTU = 1400
         const val DEFAULT_ADDRESS4 = "172.19.0.1/30"
         const val DEFAULT_ADDRESS6 = "fdfe:dcba:9876::1/126"
         const val DEFAULT_PRIVATE = "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n169.254.0.0/16\nfc00::/7\nfe80::/10"
-        fun fromJson(j: JSONObject): ClientTunSettings { CoreTuningJson.validateTypes(j,ClientTunSettings().json()); return ClientTunSettings(j.optInt("mtu",1400),j.optBoolean("ipv6",true),j.optString("address4",DEFAULT_ADDRESS4),j.optString("address6",DEFAULT_ADDRESS6),j.optBoolean("bypassPrivate"),j.optString("privateRanges",DEFAULT_PRIVATE),j.optBoolean("bypassDirectIps"),j.optBoolean("mixedEnabled",true),j.optBoolean("randomPort"),j.optInt("mixedPort",10808),j.optBoolean("httpProxy"),j.optString("httpBypass"),j.optBoolean("shareLan"),j.optInt("lanPort",10809),j.optInt("dnsPort"),j.optString("customInbounds"),j.optBoolean("ipv4Compatibility",false)).validate() }
+        fun fromJson(j: JSONObject): ClientTunSettings { CoreTuningJson.validateTypes(j,ClientTunSettings().json()); return ClientTunSettings(j.optInt("mtu",DEFAULT_MTU),j.optBoolean("ipv6",true),j.optString("address4",DEFAULT_ADDRESS4),j.optString("address6",DEFAULT_ADDRESS6),j.optBoolean("bypassPrivate"),j.optString("privateRanges",DEFAULT_PRIVATE),j.optBoolean("bypassDirectIps"),j.optBoolean("mixedEnabled",true),j.optBoolean("randomPort"),j.optInt("mixedPort",10808),j.optBoolean("httpProxy"),j.optString("httpBypass"),j.optBoolean("shareLan"),j.optInt("lanPort",10809),j.optInt("dnsPort"),j.optString("customInbounds"),j.optBoolean("ipv4Compatibility",false)).validate() }
     }
 }

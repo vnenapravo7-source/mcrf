@@ -17,7 +17,9 @@ import java.util.concurrent.atomic.AtomicLong
  * DoQ/H3/custom JSON uses an owned external DNS-only worker, not a protocol
  * downgrade. It is retired before the main dispatcher's DNS/monitor starts. */
 internal class ServerBootstrapResolver(private val context:Context,private val policy:ServerBootstrapPolicy,private val parent:Platform,
-                                       private val generation:Long,private val networkHandle:()->Long?,private val stopping:()->Boolean):AutoCloseable {
+                                       private val generation:Long,private val networkHandle:()->Long?,
+                                       private val allowAuxiliaryCore:Boolean=true,observeParentClose:Boolean=true,
+                                       private val stopping:()->Boolean):AutoCloseable {
     private val physicalHandle=networkHandle()
     private val closed=AtomicBoolean();private val lock=Any();private val queryLock=Any()
     private val resources=linkedSetOf<Closeable>();private val systemRequests=linkedSetOf<Long>()
@@ -39,21 +41,27 @@ internal class ServerBootstrapResolver(private val context:Context,private val p
         { /* Retain bounded Closeable references until the owner verifies cleanup. */ })
     init {
         require(generation>0&&physicalHandle!=null&&physicalHandle>0&&parent !is NativeRoutePlatforms.Child&&parent is ClientPrimaryPlatformLifetime){"SERVER_BOOTSTRAP_PARENT"}
-        (parent as ClientPrimaryPlatformLifetime).onClose {requestStop()}
+        if(observeParentClose)(parent as ClientPrimaryPlatformLifetime).onClose {requestStop()}
     }
     fun ipv4(host:String):String=synchronized(queryLock){
         live()
         val scope=transport.Scope(SystemClock.elapsedRealtime()+8000)
         val alarm=timers.schedule({scope.close();native?.requestStop()},8000,TimeUnit.MILLISECONDS)
         try{policy.ipv4(host){endpoint,query->
-            if(policy.requiresCore){
+            val selected=when {
+                !policy.requiresCore->endpoint
+                !allowAuxiliaryCore->policy.independentEndpoint()
+                else->try {policy.independentEndpoint(requireExplicitDetour=true)}
+                    catch (_:IllegalArgumentException) {null}
+            }
+            if(selected==null){
                 val owner=native?:ServerBootstrapCore(context,policy,parent,generation,::live).also {
                     synchronized(lock){live();native=it}
                 }
                 owner.exchange(query,scope)
             }else {
-                val addresses=if(endpoint.type=="system")emptyList()else listOf(requireNotNull(RouteRules.literal(endpoint.server)))
-                transport.exchange(endpoint,query,true,addresses,scope)
+                val addresses=if(selected.type=="system")emptyList()else listOf(requireNotNull(RouteRules.literal(selected.server)))
+                transport.exchange(selected,query,true,addresses,scope)
             }
         }.also {scope.remaining();live()}}
         finally{alarm.cancel(false);scope.close()}

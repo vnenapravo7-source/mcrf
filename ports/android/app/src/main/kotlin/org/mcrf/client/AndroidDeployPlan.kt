@@ -13,7 +13,8 @@ data class AndroidDeployRecipe(val id: String,val repository: String,val commit:
             AndroidDeployRecipe("3xui","MHSanaei/3x-ui","74c3cc38821cabd66ad316ea562851422d0b0063","install.sh","9684bae4f769b2127fcceceb4f200045657381311867529e6ba76c6b58e2825d","v3.10.0"),
             AndroidDeployRecipe("openflux","vnenapravo7-source/openflux-deploy","6e1b5a995d5fd1c00c6ff372d25f5f88b9e7e636","deploy.sh","91f7a699faf930740eda0d0eadf81e7c6012ffe8ac41ff57c09d40838c413417","6e1b5a9"),
             AndroidDeployRecipe("swg","SanityProtocol/swg-panel","9c4a59d523ae4ec42fb8205198678c8a7ffc6263","bootstrap.sh","a64586c2a49acc3bab520a28c86903aa6291c213e3cac79485696edf5c2e2fd5","1.8.10-beta"),
-            AndroidDeployRecipe(S3BypassProfile.KIND,S3BypassProfile.REPOSITORY,S3BypassProfile.COMMIT,"","","embedded-1")
+            AndroidDeployRecipe(S3BypassProfile.KIND,S3BypassProfile.REPOSITORY,S3BypassProfile.COMMIT,"","","embedded-1"),
+            AndroidDeployRecipe("olcrtc-dion","ghostlane-project/olcrtc","353c5eb0ea1f6f09e778c2a303ff13a3ad0998e3","install.sh","","proofkit-353c5eb")
         )
     }
 }
@@ -44,11 +45,12 @@ object AndroidDeployPlan {
         }
         require(AndroidDeployRecipe.all.any { it.id==recipe }) { "Неизвестный установщик" }
         require(host(target.host) && target.sshPort in 1..65535 &&
-            (recipe==S3BypassProfile.KIND || (target.panelPort in 1024..65535 && target.panelPort!=target.sshPort))) { "Проверьте адрес и порты SSH/панели" }
+            (recipe in setOf(S3BypassProfile.KIND,"olcrtc-dion") || (target.panelPort in 1024..65535 && target.panelPort!=target.sshPort))) { "Проверьте адрес и порты SSH/панели" }
         require(Regex("[a-z_][a-zA-Z0-9_-]{0,31}").matches(target.user)) { "Некорректный SSH-логин" }
         require(target.privateKey.isNotBlank() || target.sshPassword.isNotEmpty()) { "Нужен пароль или SSH-ключ" }
         require(target.privateKey.length<=65536 && target.keyPassword.length<=8192 && target.sshPassword.length<=8192)
         if(recipe==S3BypassProfile.KIND){AndroidDeployS3.validate(target);return}
+        if(recipe=="olcrtc-dion"){AndroidDeployOlcDion.validate(target);return}
         require(target.panelUser.isNotBlank() && target.panelUser.length<=64 && target.panelPassword.length in 8..1024 && listOf(target.panelUser,target.panelPassword).none { s -> s.any { it.isISOControl() } }) { "Проверьте учётные данные панели" }
         require(target.domain.isEmpty() || (host(target.domain) && !target.domain.contains(':'))) { "Укажите домен без схемы и пути" }
         val o=target.options;require(o.toString().length<128_000)
@@ -63,9 +65,9 @@ object AndroidDeployPlan {
                 require(Regex("[A-Za-z0-9_.-]{0,128}").matches(o.optString("grpc_service")))
             }
             "openflux" -> {
-                val t=o.optString("transport","direct");require(t in listOf("direct","yandex","vyandex","boards","telemost","mailru","cupsonline"))
+                AndroidDeployOpenFlux.validate(o)
+                val t=o.optString("transport","direct")
                 if(t=="direct") port("direct_port",5443)
-                else if(t!="cupsonline") { val link=o.optString("carrier_url");val u=URI(link);require(link.length<=8192 && u.scheme=="https" && u.host!=null && u.userInfo==null && link.none { it.isISOControl() }) { "Нужна HTTPS-ссылка сервиса" } }
             }
             "swg" -> {
                 if(o.has("swg_profiles")) {
@@ -85,7 +87,7 @@ object AndroidDeployPlan {
     }
     fun normalizedOptions(target: AndroidDeployTarget): JSONObject = JSONObject(target.options.toString()).apply {
         if(!has("create")) put("create",true)
-        for((k,v) in mapOf("tcp" to true,"grpc" to true,"tcp_port" to 12325,"grpc_port" to 15931,"sni" to "pinterest.com","grpc_service" to "","transport" to "direct","direct_port" to 5443,"carrier_url" to "","relay_kind" to "qwdtt","relay_port" to 56000,"wg_port" to 51820)) if(!has(k)) put(k,v)
+        for((k,v) in mapOf("tcp" to true,"grpc" to true,"tcp_port" to 12325,"grpc_port" to 15931,"sni" to "pinterest.com","grpc_service" to "","transport" to "direct","direct_port" to 5443,"carrier_url" to "","relay_kind" to "qwdtt","relay_port" to 56000,"wg_port" to 51820,"dion_room" to "","dion_key" to "","dion_dns" to "8.8.8.8:53","dion_name" to "MCRF DION")) if(!has(k)) put(k,v)
         for(k in listOf("tcp_port","grpc_port","direct_port","relay_port","wg_port")) put(k,integer(this,k,0))
         put("call_count",integer(this,"call_count",6))
         if(has("swg_profiles")) put("swg_profiles",JSONArray(AndroidDeploySwg.profiles(this)))
@@ -93,6 +95,7 @@ object AndroidDeployPlan {
     private fun integer(o: JSONObject,key: String,default: Int): Int = if(!o.has(key)) default else o.get(key).toString().toIntOrNull() ?: throw IllegalArgumentException("Порт $key должен быть целым числом")
     fun validateResult(result: JSONObject,target: AndroidDeployTarget) {
         if(result.optString("recipe_id")==S3BypassProfile.KIND){AndroidDeployS3.validateResult(result,target);return}
+        if(result.optString("recipe_id")=="olcrtc-dion"){AndroidDeployOlcDion.validateResult(result,target);return}
         val u=URI(result.getString("panel_url"))
         require(result.optBoolean("ready") && u.scheme=="https" && u.port==target.panelPort && u.userInfo==null && u.host?.trim('[',']') in listOf(target.host.trim('[',']'),target.domain)) { "Панель не подтвердила HTTPS-адрес и готовность" }
         require(result.optString("username").isNotBlank() && result.optString("password").isNotBlank() && Regex("[a-fA-F0-9]{64}").matches(result.optString("certificate_sha256")))

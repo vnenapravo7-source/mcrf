@@ -11,12 +11,12 @@ internal object ServerBootstrapDns {
     fun implicitTags(entries:List<ServerImport.Server>):Set<String> = entries.filter {entry->
         entry.configuration==null&&entry.carrier==null&&(entry.outbound?:entry.endpoint)?.let {!it.has("domain_resolver")}==true
     }.mapTo(linkedSetOf(),ServerImport::tag)
-    fun apply(config:JSONObject,serverTag:String,strategy:String,implicitTags:Set<String> = emptySet()) {
+    fun apply(config:JSONObject,serverTag:String,strategy:String,implicitTags:Set<String> = emptySet(),replaceExisting:Boolean=false) {
         require(serverTag.isNotBlank())
         require(strategy in setOf("","prefer_ipv4","prefer_ipv6","ipv4_only","ipv6_only"))
         fun domain(host:String)=host.isNotBlank()&&RouteRules.literal(host)==null
         fun bind(node:JSONObject) {
-            if(node.has("domain_resolver")){
+            if(!replaceExisting&&node.has("domain_resolver")){
                 val old=node.optJSONObject("domain_resolver")
                 val generated=node.optString("tag") in implicitTags&&old!=null&&
                     old.keys().asSequence().toSet()==setOf("server","strategy")&&old.optString("server")=="bootstrap"&&old.optString("strategy")=="prefer_ipv4"
@@ -30,7 +30,10 @@ internal object ServerBootstrapDns {
             repeat(nodes.length()){index->
                 val node=nodes.getJSONObject(index)
                 // Selectors and direct destinations are not remote server names.
-                if(node.optString("type") !in setOf("direct","block","dns","selector","urltest")&&domain(node.optString("server")))bind(node)
+                if(node.optString("type") !in setOf("direct","block","dns","selector","urltest")&&
+                    (domain(node.optString("server"))||replaceExisting&&node.has("domain_resolver")))bind(node)
+                if(replaceExisting&&node.optString("type")=="direct"&&node.has("domain_resolver"))
+                    node.put("domain_resolver","mcrf-dns-direct")
             }
         }
         config.optJSONArray("endpoints")?.let {nodes->
@@ -38,7 +41,8 @@ internal object ServerBootstrapDns {
                 val node=nodes.getJSONObject(index)
                 if(node.optString("type")=="wireguard")node.optJSONArray("peers")?.let {peers->
                     // Dial fields belong to the endpoint, NOT its peer objects.
-                    if((0 until peers.length()).any {peer->domain(peers.getJSONObject(peer).optString("address"))})bind(node)
+                    if(replaceExisting&&node.has("domain_resolver")||
+                        (0 until peers.length()).any {peer->domain(peers.getJSONObject(peer).optString("address"))})bind(node)
                 }
             }
         }

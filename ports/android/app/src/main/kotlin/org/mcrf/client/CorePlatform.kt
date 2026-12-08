@@ -59,15 +59,7 @@ abstract class CorePlatform : VpnService(), PlatformInterface {
         if (properties != null) synchronized(networks) { networks[network] = properties; selectUnderlying() }
     }
     private fun selectUnderlying() {
-        var selected = connectivity.activeNetwork
-        if (!networks.containsKey(selected)) selected = networks.keys.maxByOrNull { network ->
-            val caps = connectivity.getNetworkCapabilities(network)
-            (if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) 100 else 0) + when {
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 20
-                caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 10
-                else -> 0
-            }
-        }
+        val selected = PhysicalNetworkSelection.choose(connectivity,networks.keys)
         val previous=underlying
         underlying = selected
         if (vpnMode) try { setUnderlyingNetworks(selected?.let { arrayOf(it) }) } catch (_: SecurityException) { }

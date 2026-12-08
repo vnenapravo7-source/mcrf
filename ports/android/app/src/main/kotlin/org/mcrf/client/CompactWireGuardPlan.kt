@@ -13,6 +13,7 @@ object CompactWireGuardPlan {
         val addresses: List<String>,
         val routes: List<String>,
         val dns: List<String>,
+        internal val endpoint: String,
         private val configuration: String
     ) {
         /** Contains secrets. Pass directly to the isolated backend; never log or persist it. */
@@ -50,6 +51,7 @@ object CompactWireGuardPlan {
         val original = endpoint.host.removePrefix("[").removeSuffix("]")
         if (isLiteral(original)) require(literal(original).contentEquals(ip)) { "IP сервера не совпадает с профилем." }
         val authority = if (resolvedEndpointIp.contains(':')) "[$resolvedEndpointIp]" else resolvedEndpointIp
+        val peer = "$authority:${endpoint.port}"
         val routes = split(f["allowedips"] ?: "0.0.0.0/0, ::/0")
         val uapi = buildString {
             append("private_key=${hex(f.getValue("privatekey"))}\n")
@@ -59,12 +61,12 @@ object CompactWireGuardPlan {
             } }
             append("replace_peers=true\npublic_key=${hex(f.getValue("publickey"))}\n")
             f["presharedkey"]?.let { append("preshared_key=${hex(it)}\n") }
-            append("endpoint=$authority:${endpoint.port}\nreplace_allowed_ips=true\n")
+            append("endpoint=$peer\nreplace_allowed_ips=true\n")
             routes.forEach { append("allowed_ip=$it\n") }
             f["persistentkeepalive"]?.let { append("persistent_keepalive_interval=$it\n") }
         }
         require(uapi.toByteArray(Charsets.UTF_8).size <= 65536) { "Конфигурация компактного WG слишком велика." }
-        return Plan(mtu, split(f.getValue("address")), routes, split(f["dns"].orEmpty()), uapi)
+        return Plan(mtu, split(f.getValue("address")), routes, split(f["dns"].orEmpty()), peer, uapi)
     }
 
     /** Worker-local immutable peer narrowing. NEVER edits the stored profile,
@@ -87,7 +89,7 @@ object CompactWireGuardPlan {
             }
         }
         require(declarations==1&&text.toByteArray(Charsets.UTF_8).size<=65536) {"PACKET_PEER_CONFIGURATION_BOUND"}
-        return Plan(original.mtu,original.addresses,canonical,original.dns,text)
+        return Plan(original.mtu,original.addresses,canonical,original.dns,original.endpoint,text)
     }
 
     private fun hex(key: String) = Base64.getDecoder().decode(key).joinToString("") { "%02x".format(it.toInt() and 255) }

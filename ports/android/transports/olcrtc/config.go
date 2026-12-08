@@ -74,8 +74,11 @@ func makeClient(c config) (client.Config, error) {
 	if err != nil || host != "127.0.0.1" || n < 1 || n > 65535 || c.DeviceID == "" || strings.TrimSpace(c.Room) == "" {
 		return client.Config{}, errors.New("invalid local session configuration")
 	}
-	if c.Provider != "jitsi" && c.Provider != "telemost" && c.Provider != "wbstream" {
+	if c.Provider != "jitsi" && c.Provider != "telemost" && c.Provider != "wbstream" && c.Provider != "dion" {
 		return client.Config{}, errors.New("unknown service")
+	}
+	if c.Provider == "dion" && c.Transport != "vp8channel" {
+		return client.Config{}, errors.New("unsupported DION transport")
 	}
 	if c.Provider == "telemost" && (c.Transport == "datachannel" || c.Transport == "seichannel") {
 		return client.Config{}, errors.New("unsupported Telemost transport")

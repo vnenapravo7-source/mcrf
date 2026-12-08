@@ -1,0 +1,2 @@
+-keep class go.** { *; }
+-keep class org.mcrf.engines.xrayprimary.** { *; }

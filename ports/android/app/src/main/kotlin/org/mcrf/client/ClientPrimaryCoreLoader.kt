@@ -57,7 +57,7 @@ object ClientPrimaryCoreLoader {
         }
         require(hash(apk).equals(expectedApkSha256,true)) { "PRIMARY_CORE_APK_HASH" }
         val libraries=File(requireNotNull(app.nativeLibraryDir)).canonicalFile
-        val nativeName=if(core==ClientPrimaryCorePolicy.Core.SINGBOX) "libbox.so" else "libsteer_vpn.so"
+        val nativeName=EngineUpdatePrimary.contract(core.kind).library
         val native=File(libraries,nativeName)
         require(native.canonicalFile.parentFile==libraries && native.isFile && native.canRead()) { "PRIMARY_CORE_EXTRACTED_ABI_REQUIRED" }
         val header=native.inputStream().use { input -> ByteArray(20).also { input.readFully(it) } }

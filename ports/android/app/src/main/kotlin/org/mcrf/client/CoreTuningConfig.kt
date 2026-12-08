@@ -60,15 +60,26 @@ object CoreTuningConfig {
     private fun default(target: JSONObject, key: String, value: Any?) { if (!target.has(key) && value != null && value != "") target.put(key,value) }
     private fun applyOutbound(output: JSONObject, s: CoreTuningSettings) {
         val type = output.optString("type")
-        applyTls(output,s,type !in setOf("hysteria","hysteria2","tuic","masque"))
+        if (type == "naive") {
+            useNativeNaiveTls(output)
+        } else {
+            applyTls(output,s,type !in setOf("hysteria","hysteria2","tuic","masque"))
+        }
         if (type in setOf("vmess","vless","trojan","shadowsocks")) {
-            val mux = output.optJSONObject("multiplex") ?: if (s.muxDefault && output.optString("flow") != "xtls-rprx-vision") JSONObject().also { output.put("multiplex",it) } else null
+            val mux = output.optJSONObject("multiplex") ?: if (s.muxDefault &&
+                output.optString("flow") !in setOf("xtls-rprx-vision","xtls-rprx-vision-udp443"))
+                JSONObject().also { output.put("multiplex",it) } else null
             mux?.let { default(it,"enabled",s.muxDefault); if (it.optBoolean("enabled")) { default(it,"protocol",s.muxProtocol); default(it,"max_streams",s.muxConcurrency); default(it,"padding",s.muxPadding) } }
         }
         if (type in setOf("hysteria","hysteria2","tuic")) { applyH2(output,s); default(output,"initial_packet_size",s.initialPacketSize.takeIf { it > 0 }); if (s.disablePmtu) default(output,"disable_path_mtu_discovery",true) }
         output.optJSONObject("transport")?.takeIf { it.optString("type") in setOf("http","grpc") }?.let { default(it,"idle_timeout",s.idleTimeout) }
         output.optJSONObject("http_client")?.let { applyHttpClient(it,s) }
     }
+    // Cronet owns Naive's TLS handshake. Old or imported profiles may contain uTLS.
+    internal fun useNativeNaiveTls(output: JSONObject) {
+        output.optJSONObject("tls")?.remove("utls")
+    }
+
     private fun applyTls(target: JSONObject, s: CoreTuningSettings, tcp: Boolean) {
         target.optJSONObject("tls")?.takeIf { it.optBoolean("enabled") }?.let { tls ->
             if (s.insecure) tls.put("insecure",true) else default(tls,"insecure",false)

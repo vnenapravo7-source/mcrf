@@ -3,77 +3,134 @@ package org.mcrf.client
 import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
-import android.text.InputType
-import android.text.method.PasswordTransformationMethod
 import android.widget.LinearLayout
 import java.io.File
 import java.util.UUID
 
 class BackupUi @JvmOverloads constructor(private val activity: MainActivity, private val dialogShown: (AlertDialog) -> Unit = {}) {
     fun resetDefaults() {
-        if(activity.active()) { activity.alert("Сброс настроек", "Сначала отключите соединение MCRF."); return }
-        val names = arrayOf("Все настройки приложения и сети", "Приложение и поведение VPN", "Сеть, ядро и обновление подписок")
-        val scopes = arrayOf(BackupDefaults.Scope.ALL_SETTINGS,BackupDefaults.Scope.GENERAL,BackupDefaults.Scope.ADVANCED)
-        ThemedDialogBuilder(activity).setTitle("Что сбросить?").setItems(names) { _, index ->
+        if(activity.active()||ProbeCoordinator.measurements!=null) { activity.alert("Сброс настроек", "Сначала отключите соединение MCRF и остановите замер серверов."); return }
+        val scopes = SettingsResetPlan.Choice.entries.toTypedArray()
+        val names=scopes.map {it.title}.toTypedArray()
+        var picker:AlertDialog?=null
+        fun choose(index:Int) {
             val scope = scopes[index]
+            val engines=if(scope==SettingsResetPlan.Choice.ALL_WITH_ENGINES)EngineStorage.allRemovalKinds(activity)else emptyList()
+            val removal=if(scope!=SettingsResetPlan.Choice.ALL_WITH_ENGINES)""else if(engines.isEmpty())"\n\nОтдельных установленных движков нет."else
+                "\n\nAndroid предложит удалить эти пакеты:\n"+engines.joinToString("\n",transform=EngineStorage::removalPackageId)+"\n\nУдаление каждого пакета можно отменить в системном окне."
             ThemedDialogBuilder(activity).setTitle("Сбросить: ${names[index]}?")
-                .setMessage("Вернутся значения по умолчанию в выбранной области. Подключения, подписки, маршруты, авторизация локального прокси и VK, данные деплоя, доверенные SSH-ключи и сохранённые бэкапы останутся. Предыдущий зашифрованный набор будет сохранён.")
-                .setNegativeButton("Отмена",null).setPositiveButton("Сбросить") { _, _ ->
-                    if(!activity.active() && !activity.working()) {
+                .setMessage(scope.description+removal+"\n\nТекущее состояние будет сохранено в зашифрованной истории для отката.")
+                .setNegativeButton("Отмена",null).setPositiveButton(if(scope==SettingsResetPlan.Choice.CONNECTION_DATA)"Удалить"else"Сбросить") { _, _ ->
+                    if(!activity.active() && !activity.working()&&ProbeCoordinator.measurements==null) {
                         var done = false
-                        activity.run(MainActivity.Operation { BackupDefaults.reset(activity,scope); done = true; "Настройки сброшены." },false,Runnable { if(done) activity.recreate() })
+                        activity.run(MainActivity.Operation { BackupDefaults.reset(activity,scope); done = true; "Выбранная область сброшена." },false,Runnable { if(done&&!activity.isDestroyed&&!activity.isFinishing) {
+                            if(scope in setOf(SettingsResetPlan.Choice.ALL_SETTINGS,SettingsResetPlan.Choice.ALL_WITH_ENGINES,SettingsResetPlan.Choice.CONNECTION_DATA))ChangePreviewPolicy.disable(activity)
+                            if(engines.isEmpty())activity.recreate()else activity.startBulkEngineRemoval(engines){activity.recreate()}
+                        } })
                     }
                 }.show().also(dialogShown)
-        }.setNegativeButton("Отмена",null).show().also(dialogShown)
-    }
-    private fun password() = activity.editor("Пароль бэкапа").apply {
-        setSingleLine(true); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        transformationMethod = PasswordTransformationMethod.getInstance()
-    }
-    fun export() {
-        val first = password(); val second = password()
-        val form = activity.card().apply {
-            addView(activity.text("Серверы, подписки, маршруты и настройки в одном зашифрованном файле. Пароль потребуется на другом устройстве. HWID и системные разрешения не переносятся.", 12, Loft.MUTED), activity.space(0, 12))
-            addView(activity.field("Пароль · минимум 8 символов", first)); addView(activity.field("Повтор пароля", second))
         }
-        val dialog = ThemedDialogBuilder(activity).setTitle("Создать бэкап").setView(form).setNegativeButton("Отмена", null).setPositiveButton("Создать", null).create()
-        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (activity.working()) return@setOnClickListener
-            if (first.text.length !in 8..1024 || first.text.toString() != second.text.toString()) { activity.alert("Бэкап", "Пароль от 8 символов, повтор должен совпадать."); return@setOnClickListener }
-            val secret = CharArray(first.text.length) { first.text[it] }; first.text.clear(); second.text.clear()
-            var exported: File? = null
-            // Confirmation ends this dialog; cancelling a visible dialog must never
-            // suggest that an already-started export/restore was cancelled.
-            dialog.dismiss()
-            activity.run(MainActivity.Operation {
-                try { val bytes = AndroidBackup.export(activity.applicationContext, secret)
-                    val file = File(activity.cacheDir, "mcrf-backup-${UUID.randomUUID()}.enc"); check(file.createNewFile()); android.system.Os.chmod(file.absolutePath, 0x180)
-                    try { file.outputStream().use { it.write(bytes) }; exported = file } catch (error: Exception) { file.delete(); throw error } finally { bytes.fill(0) }
-                    "Бэкап зашифрован. Выберите место сохранения."
-                } finally { secret.fill('\u0000') }
-            }, false, Runnable { if (exported != null) { dialog.dismiss(); activity.saveBackupDocument(exported!!) } })
-        } }; dialog.show(); dialogShown(dialog)
+        val list=LinearLayout(activity).apply {orientation=LinearLayout.VERTICAL;setPadding(activity.dp(16),activity.dp(8),activity.dp(16),activity.dp(8));tag="reset-options"}
+        scopes.forEachIndexed {index,choice->
+            val row=LinearLayout(activity).apply {isBaselineAligned=false;gravity=android.view.Gravity.CENTER_VERTICAL}
+            row.addView(activity.button(choice.title,false).apply {
+                tag="reset-option-${choice.name}";setSingleLine(false);maxLines=3;minimumHeight=activity.dp(48)
+                setOnClickListener {picker?.dismiss();choose(index)}
+            },LinearLayout.LayoutParams(0,-2,1f))
+            row.addView(activity.iconButton("info","Что сбросит вариант «${choice.title}»").apply {
+                tag="reset-option-info-${choice.name}"
+                setOnClickListener {ThemedDialogBuilder(activity).setTitle(choice.title).setMessage(SettingsResetPlan.information(choice)).setPositiveButton("Понятно",null).show().also(dialogShown)}
+            },LinearLayout.LayoutParams(activity.dp(48),activity.dp(48)).apply {marginStart=activity.dp(8)})
+            list.addView(row,activity.space(0,8))
+        }
+        val scroll=android.widget.ScrollView(activity).apply {defaultFocusHighlightEnabled=false;addView(list)}
+        val created=ThemedDialogBuilder(activity).setTitle("Что сбросить?").setView(scroll).setNegativeButton("Отмена",null).create()
+        picker=created;created.show();dialogShown(created)
+    }
+    private fun progress(message:String):AlertDialog=ThemedDialogBuilder(activity).setTitle("Бэкап")
+        .setMessage(message).setView(android.widget.ProgressBar(activity)).create().apply {setCancelable(false);show();dialogShown(this)}
+    fun export() {
+        val dialog=ThemedDialogBuilder(activity,compactActions=true,singleRowActions=true).setTitle("Создать бэкап")
+            .setMessage("Сохраните серверы, подписки, маршруты и настройки в файле или скопируйте ключ. Храните бэкап как пароль.")
+            .setNeutralButton("Ключ",null)
+            .setNegativeButton("Отмена",null).setPositiveButton("Файл",null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if(activity.working())return@setOnClickListener
+                dialog.dismiss()
+                var link:String?=null
+                activity.runAfterSuccess(MainActivity.Operation {
+                    val bytes=AndroidBackup.export(activity.applicationContext,charArrayOf())
+                    try {link=BackupRestoreLink.encode(bytes)} finally {bytes.fill(0)}
+                    ""
+                },false,Runnable {link?.let {ConfigShareUi.copyKey(activity,it)}},Runnable {link=null})
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if(activity.working())return@setOnClickListener
+                dialog.dismiss()
+                val pending=progress("Подготавливаем бэкап…")
+                var exported:File?=null
+                activity.run(MainActivity.Operation {
+                    val bytes=AndroidBackup.export(activity.applicationContext,charArrayOf())
+                    try {
+                        val file=File(activity.cacheDir,"mcrf-backup-${UUID.randomUUID()}.enc")
+                        check(file.createNewFile())
+                        try {
+                            android.system.Os.chmod(file.absolutePath,0x180)
+                            file.outputStream().use {it.write(bytes)}
+                            exported=file
+                        } catch(error:Exception) {
+                            file.delete()
+                            throw error
+                        }
+                        "Бэкап подготовлен. Выберите место сохранения."
+                    } finally {bytes.fill(0)}
+                },false,Runnable {pending.dismiss();exported?.let {activity.saveBackupDocument(it)}})
+            }
+        }
+        dialog.show();dialogShown(dialog)
     }
     fun chooseRestore() {
         if (activity.active()) { activity.alert("Бэкап", "Сначала отключите соединение MCRF. Восстановление заменит текущие подключения и маршруты."); return }
-        activity.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 8)
+        ThemedDialogBuilder(activity,compactActions=true,singleRowActions=true).setTitle("Восстановить бэкап")
+            .setMessage("Откройте файл резервной копии или вставьте ключ.")
+            .setNeutralButton("Ключ") {_,_->ConfigShareUi.input(activity,backupOnly=true)}
+            .setNegativeButton("Отмена",null)
+            .setPositiveButton("Файл") {_,_->activity.startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE),8)}
+            .show().also(dialogShown)
     }
-    fun restore(uri: Uri) {
-        val password = password()
-        val form = activity.card().apply { addView(activity.text("После проверки файла текущие настройки будут заменены данными бэкапа. Предыдущий зашифрованный набор останется во внутреннем хранилище для восстановления.", 12, Loft.MUTED), activity.space(0, 12)); addView(activity.field("Пароль бэкапа", password)) }
-        val dialog = ThemedDialogBuilder(activity).setTitle("Восстановить бэкап?").setView(form).setNegativeButton("Отмена", null).setPositiveButton("Восстановить", null).create()
-        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if (activity.working() || activity.active()) return@setOnClickListener
-            if (password.text.length !in 8..1024) { activity.alert("Бэкап", "Введите пароль бэкапа от 8 символов."); return@setOnClickListener }
-            val secret = CharArray(password.text.length) { password.text[it] }; password.text.clear(); var restored = false
-            dialog.dismiss()
+    fun restore(uri:Uri)=restoreFrom {
+        activity.contentResolver.openInputStream(uri)?.use(BackupCodec::read)?:error("Не удалось открыть бэкап.")
+    }
+    fun restoreLink(link:String) {
+        if (activity.active() || activity.probing()) {
+            activity.alert("Бэкап", "Сначала отключите соединение MCRF и остановите замеры.")
+            return
+        }
+        restoreFrom {BackupRestoreLink.decode(link)}
+    }
+    private fun restoreFrom(read:()->ByteArray) {
+        if(activity.working()||activity.active())return
+        val pending=progress("Читаем и проверяем бэкап…")
+        var preview:ChangePreview?=null;var legacy=false
+        activity.run(MainActivity.Operation {
+            val bytes=read()
+            try {legacy=!BackupCodec.isPortable(bytes);if(!legacy)preview=AndroidBackup.prepareRestore(activity.applicationContext,bytes,charArrayOf())}
+            finally {bytes.fill(0)}
+            if(legacy)"Старый защищённый бэкап не применён."else"Бэкап проверен. Просмотрите изменения."
+        },false,Runnable {pending.dismiss();if(legacy)activity.alert("Старый бэкап","Этот файл зашифрован паролем. Создайте новый бэкап без пароля в версии приложения, где он был сохранён. Текущие данные не изменены.")else preview?.let(::showPreview)})
+    }
+    private fun showPreview(preview:ChangePreview) {
+        if(activity.isFinishing||activity.isDestroyed)return
+        ChangePreviewUi.show(activity,"Изменения из бэкапа",preview) {
+            if(activity.active()){activity.alert("Бэкап","Сначала отключите соединение MCRF.");return@show}
+            val pending=progress("Применяем бэкап…");var restored=false
             activity.run(MainActivity.Operation {
-                try { val file = activity.contentResolver.openInputStream(uri)?.use(BackupCodec::read) ?: throw IllegalArgumentException("Не удалось открыть файл.")
-                    try { AndroidBackup.restore(activity.applicationContext, file, secret); restored = true } finally { file.fill(0) }
-                    "Бэкап восстановлен"
-                } finally { secret.fill('\u0000') }
-            }, false, Runnable { if (restored) { dialog.dismiss(); activity.recreate() } })
-        } }; dialog.show(); dialogShown(dialog)
+                check(!activity.active())
+                AndroidBackup.applyRestore(activity.applicationContext,preview);restored=true;"Бэкап восстановлен"
+            },false,Runnable {pending.dismiss();if(restored)activity.recreate()})
+        }.also(dialogShown)
     }
     companion object {
         @JvmStatic fun cached(context: android.content.Context, path: String?): File? {

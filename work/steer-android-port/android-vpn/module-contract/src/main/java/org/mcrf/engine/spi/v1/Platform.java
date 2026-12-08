@@ -21,6 +21,7 @@ public interface Platform {
     /** Same semantics as Engine.Host.prepareSocket, with worker-local borrowed fd only. */
     boolean protectAndBind(long generation, int borrowedSocketFd);
     Features features(long generation);
+    default boolean requiresVpnOwnerIsolation(long generation) { return false; }
     WifiState wifiState(long generation) throws IOException;
     void clearDnsCache(long generation) throws IOException;
     void notification(long generation, Notice notice) throws IOException;

@@ -11,7 +11,7 @@ internal object RouteServerAddressFamily {
     fun apply(source:JSONObject,mainOutbound:String,mainIpv4:Boolean,additionalIpv4:Set<String>):JSONObject {
         if(!mainIpv4&&additionalIpv4.isEmpty())return source
         val config=JSONObject(source.toString());val dns=config.optJSONObject("dns")?:return config
-        val restricted=additionalIpv4.mapTo(linkedSetOf()) {RouteServerPlan.tag(it)}
+        val restricted=additionalIpv4.flatMapTo(linkedSetOf()) {listOf(RouteServerPlan.tag(it),RouteServerPlan.viaTag(it))}
         if(mainIpv4)restricted.add(mainOutbound)
         val resolvers=linkedSetOf<String>()
         val servers=dns.optJSONArray("servers")?:JSONArray()
@@ -21,6 +21,9 @@ internal object RouteServerAddressFamily {
                 additionalIpv4.any {tag=="mcrf-dns-route-$it"})resolvers.add(tag)
         }
         fun scoped(rule:JSONObject):Boolean {
+            // Negating a selector can match every name outside its scope.
+            // A positive sibling can still scope an enclosing AND.
+            if(rule.optBoolean("invert"))return false
             val children=rule.optJSONArray("rules")
             if(rule.optString("type")=="logical"||children!=null) {
                 if(children==null||children.length()==0)return false
@@ -31,7 +34,7 @@ internal object RouteServerAddressFamily {
                 // OR is scoped only if EVERY branch is scoped. A query-type
                 // branch otherwise turns this into a session-wide filter.
                 return when(rule.optString("mode")) {
-                    "and"->if(rule.optBoolean("invert"))proofs.all {it} else proofs.any {it}
+                    "and"->proofs.any {it}
                     "or"->proofs.all {it}
                     else->false
                 }
@@ -48,7 +51,7 @@ internal object RouteServerAddressFamily {
                 // an IP-conditioned route. Preserve both families in that case.
                 if(scoped(rule)&&rule.optString("action","route")=="route"&&rule.optString("server") in resolvers) {
                     val strategy=rule.optString("strategy",dns.optString("strategy"))
-                    require(strategy !in setOf("ipv6_only","prefer_ipv6")) {"Для сервера этого правила нужен IPv4, но для его DNS явно выбран IPv6. Остальные серверы и сохранённые настройки не изменены."}
+                    require(strategy!="ipv6_only") {"Для сервера этого правила нужен IPv4, но для его DNS явно выбран IPv6. Остальные серверы и сохранённые настройки не изменены."}
                     rule.put("strategy","ipv4_only")
                 }
                 // Nested logical members are MATCHES, not independent DNS

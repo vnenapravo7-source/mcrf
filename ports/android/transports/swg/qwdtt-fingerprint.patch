@@ -34,8 +34,8 @@ diff --git a/qwdtt/creds_vkcalls.go b/qwdtt/creds_vkcalls.go
 +		tlsclient.WithClientProfile(mcrfQwdttTLSProfile()),
  		tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
 @@ -150,2 +149,2 @@
--	log.Printf("[STREAM %d] [VKCalls] Identity - Name: %s | device_id=%s | TLS=Chrome_146 | UA: %s", streamID, name, deviceID, profile.UserAgent)
-+	log.Printf("[STREAM %d] [VKCalls] Identity - Name: %s | device_id=%s | TLS=%s | UA: %s", streamID, name, deviceID, mcrfQwdttFingerprintLabel(), profile.UserAgent)
+-	log.Printf("[STREAM %d] [VKCalls] Client initialized (TLS=Chrome_146)", streamID)
++	log.Printf("[STREAM %d] [VKCalls] Client initialized (TLS=%s)", streamID, mcrfQwdttFingerprintLabel())
  
 diff --git a/qwdtt/profiles.go b/qwdtt/profiles.go
 --- a/qwdtt/profiles.go

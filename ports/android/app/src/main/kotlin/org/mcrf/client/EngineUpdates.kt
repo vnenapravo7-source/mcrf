@@ -15,10 +15,11 @@ import javax.net.ssl.HttpsURLConnection
 /** Durable single-module queue. Background work never opens an Android installer. */
 object EngineUpdates {
     private class EngineUpdateUnavailable(message: String) : IllegalArgumentException(message)
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadScheduledExecutor()
     private val busy = AtomicBoolean(false)
     @Volatile private var currentRun:EngineUpdateRun?=null
-    private val installerResults=java.util.concurrent.ConcurrentLinkedQueue<Pair<Int,Int>>()
+    private val installerDrainScheduled = AtomicBoolean(false)
+    private val liveInstallerResults = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<Int, Int>>()
     private val consentLock=Any()
     private var livePreparedToken:String?=null // Only under consentLock, never restored from preferences.
     private fun prefs(context: Context) = context.getSharedPreferences("engine-updates", Context.MODE_PRIVATE)
@@ -48,18 +49,24 @@ object EngineUpdates {
         check(context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE).edit().putBoolean(AUTOMATIC_PREFERENCE, enabled).commit())
         EngineUpdateSchedule.schedule(context)
     }
-    fun isBusy() = busy.get()
+    fun isBusy() = busy.get()||EngineUpdateOpenFluxScripts.isBusy()
+    internal fun scriptSnapshot()=EngineUpdateOpenFluxScripts.snapshot()
+    internal fun inspectScripts(context:Context)=EngineUpdateOpenFluxScripts.inspect(context)
+    internal fun checkScript(context:Context,id:String)=EngineUpdateOpenFluxScripts.check(context,id)
+    internal fun applyScript(context:Context,id:String,sha:String)=EngineUpdateOpenFluxScripts.mutate(context,id,"apply",sha)
+    internal fun rollbackScript(context:Context,id:String,sha:String)=EngineUpdateOpenFluxScripts.mutate(context,id,"rollback",sha)
+    internal fun recoverScripts(context:Context)=runCatching{EngineUpdateOpenFluxScripts.recover(context)}.getOrNull()
     /** Coordinator must also reject connection/probe starts while the installer is outstanding. */
-    fun installationPending(context: Context) = EngineUpdateGate.blocksUsage(context) || snapshot(context).phase == EngineUpdatePolicy.Phase.INSTALLING
+    fun installationPending(context: Context) = EngineUpdateGate.blocksUsage(context)
     private fun gateReceipt(context:Context,pending:EngineUpdateGate.Pending):Boolean {
-        if(pending.kind !in EngineModules.allKinds)return false
+        if(!pending.supportsReceiptKind(EngineModules.allKinds))return false
         if(pending.action=="remove")return try {
-            context.packageManager.getApplicationInfo(EngineModules.packageName(pending.kind),0);false
+            context.packageManager.getApplicationInfo(EngineStorage.removalPackageId(pending.kind),0);false
         }catch(_:PackageManager.NameNotFoundException){true}
         if(pending.action!="apk")return false
         val abi=EnginePackage.abi(Build.SUPPORTED_ABIS.toList(),Process.is64Bit())
         val expected=EnginePackage(abi,"gate-receipt",URI("https://github.com/${EnginePackage.REPOSITORY}/"),pending.bytes,pending.digest,pending.kind)
-        return EnginePackages.installed(context,expected)
+        return EnginePackages.exactInstalledReceipt(context,expected)
     }
     fun confirmPendingReceipt(context:Context):Boolean {
         val pending=EngineUpdateGate.pending(context)?:return true
@@ -67,27 +74,100 @@ object EngineUpdates {
         if(confirmed)synchronized(consentLock){forgetConsent(context,pending.token)}
         return confirmed
     }
-    /** Called with actual Android onActivityResult, never inferred from focus or a timeout. */
-    fun installerReturned(context:Context,request:Int,resultCode:Int) {
-        if(!EngineUpdateGate.isInstallerRequest(request))return
-        installerResults.add(request to resultCode)
-        val app=context.applicationContext
-        worker.execute {drainInstallerResults(app)}
+    /** Called off the UI thread. A foreground return only prompts an exact APK check. */
+    internal fun recoverImportedApk(context: Context, request: Int, expected: EnginePackage): Boolean {
+        require(EngineUpdateGate.isInstallerRequest(request))
+        val pending = EngineUpdateGate.pending(context)
+        if (pending != null) {
+            if (!pending.matchesImport(request, expected)) return false
+            if (EngineUpdateGate.complete(context, pending.token) {
+                    EnginePackages.exactInstalledReceipt(context, expected)
+                }) return true
+        }
+        // Startup recovery may already have consumed the same installed receipt.
+        return EngineUpdateGate.pending(context) == null &&
+            EnginePackages.exactInstalledReceipt(context, expected) &&
+            EngineUpdateGate.pending(context) == null
     }
-    private fun drainInstallerResults(app:Context) {
-        while(true){val result=installerResults.poll()?:return
-        try{applyInstallerResult(app,result.first,result.second)}
-        catch(_:Exception){save(app,EngineUpdatePolicy.Phase.ERROR,"Квитанция установщика пока не подтверждена; проверь очередь обновления.")}}
+    /** Called with actual Android onActivityResult, never inferred from focus or a timeout. */
+    fun installerReturned(context: Context, request: Int, resultCode: Int) {
+        if (!EngineUpdateGate.isInstallerRequest(request)) return
+        val app = context.applicationContext
+        val result = request to resultCode
+        liveInstallerResults.add(result)
+        runCatching { EngineInstallerResults.add(app.noBackupFilesDir, result) }
+            .onFailure { ClientEvents.record(app, "Ошибка", "Результат установщика сохранён в памяти; запись на диск пока недоступна.") }
+        scheduleInstallerResults(app)
+    }
+    private fun scheduleInstallerResults(app: Context, attempt: Int = 0) {
+        if (!installerDrainScheduled.compareAndSet(false, true)) return
+        val delay = if (attempt == 0) 0L else minOf(5000L, 200L shl (attempt - 1))
+        try {
+            worker.schedule({
+                var retry = false
+                try {
+                    val saved = try {
+                        EngineInstallerResults.read(app.noBackupFilesDir)
+                    } catch (_: Exception) {
+                        retry = true
+                        emptyList()
+                    }
+                    val results = (saved + liveInstallerResults.toList()).distinct()
+                    for (result in results) {
+                        try {
+                            // Try persistence again before applying an in-memory-only callback.
+                            runCatching { EngineInstallerResults.add(app.noBackupFilesDir, result) }
+                            if (!applyInstallerResult(app, result.first, result.second)) {
+                                retry = true
+                                continue
+                            }
+                            EngineInstallerResults.remove(app.noBackupFilesDir, result)
+                            liveInstallerResults.remove(result)
+                        } catch (_: Exception) {
+                            // Keep the exact result in memory and on disk where available.
+                            retry = true
+                        }
+                    }
+                } catch (_: Exception) {
+                    retry = true
+                } finally {
+                    installerDrainScheduled.set(false)
+                }
+                if (retry) {
+                    runCatching {
+                        if (snapshot(app).phase != EngineUpdatePolicy.Phase.INSTALLING) {
+                            save(app, EngineUpdatePolicy.Phase.ERROR,
+                                "Результат установщика сохранён и ожидает обработки.")
+                        }
+                    }
+                    if (attempt < 6) scheduleInstallerResults(app, attempt + 1)
+                } else if (liveInstallerResults.isNotEmpty()) {
+                    scheduleInstallerResults(app)
+                }
+            }, delay, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            installerDrainScheduled.set(false)
+            // The saved/live result remains available for the next recovery attempt.
+        }
     }
     /** Same handler for queued Android callbacks and isolated negative fixtures.
      * RESULT_OK alone is not an APK receipt; late request codes cannot clear a new token. */
-    internal fun applyInstallerResult(app:Context,request:Int,resultCode:Int) {
-        val pending=EngineUpdateGate.pending(app)
-        if(pending!=null&&pending.action in setOf("apk","remove")&&pending.requestCode==request){
-            if(EngineUpdateGate.complete(app,pending.token){gateReceipt(app,it)||resultCode==android.app.Activity.RESULT_CANCELED})
-                synchronized(consentLock){forgetConsent(app,pending.token)}
+    internal fun applyInstallerResult(app:Context,request:Int,resultCode:Int): Boolean {
+        val terminalCode = EngineImportPresentation.terminalResult(resultCode)
+        val awaitingReceipt = terminalCode == android.app.Activity.RESULT_OK
+        val terminalFailure = terminalCode == android.app.Activity.RESULT_FIRST_USER
+        val completed = EngineUpdateGate.completeInstaller(app, request) {
+            !awaitingReceipt || gateReceipt(app, it)
+        }
+        if (completed != null) {
+            synchronized(consentLock) { forgetConsent(app, completed.token) }
+            if (terminalFailure) ClientEvents.record(app,"Установка движка",
+                "${completed.kind} · Повторная установка доступна · запрос=$request")
         }
         recoverNow(app)
+        CsqttMigrationRuntime.request(app)
+        // RESULT_OK can precede visibility of the exact package to PackageManager.
+        return !awaitingReceipt || EngineUpdateGate.pending(app)?.requestCode != request
     }
     fun abortPreparedConsent(context:Context,expectedToken:String?=null) = synchronized(consentLock) {
         val pending=EngineUpdateGate.pending(context)?.takeIf{it.owner=="openflux_update"&&it.action=="apk"}?:return@synchronized
@@ -152,12 +232,15 @@ object EngineUpdates {
     fun installedSource(context: Context): String = try { metadata(context).let { "${it.version} · ${it.commit.take(12)}" } }
         catch (_: Exception) { "Источник установленного отдельного модуля не подтверждён" }
     private fun assetJson(asset: EnginePackage) = JSONObject().put("abi", asset.abi).put("version", asset.version)
-        .put("url", asset.url.toString()).put("bytes", asset.bytes).put("sha256", asset.sha256)
+        .put("url", asset.url.toString()).put("bytes", asset.bytes).put("sha256", asset.sha256).put("versionCode", asset.versionCode)
     private fun asset(context: Context): EnginePackage {
         val j = JSONObject(requireNotNull(prefs(context).getString("asset", null)))
-        val abi = EnginePackage.abi(Build.SUPPORTED_ABIS.toList(), Process.is64Bit())
-        require(j.getString("abi") == abi)
-        val a = EnginePackage(abi, j.getString("version"), URI(j.getString("url")), j.getLong("bytes"), j.getString("sha256"), "openflux")
+        val deviceAbi = EnginePackage.abi(Build.SUPPORTED_ABIS.toList(), Process.is64Bit())
+        val abi = j.getString("abi")
+        // Read legacy receipts to reconcile a system installer already launched before upgrade.
+        require(abi == deviceAbi || abi == "universal")
+        val versionCode = if (j.has("versionCode")) j.getLong("versionCode").also { require(it > 0) } else null
+        val a = EnginePackage(abi, j.getString("version"), URI(j.getString("url")), j.getLong("bytes"), j.getString("sha256"), "openflux", versionCode)
         require(a.bytes in 1..EnginePackage.MAX_BYTES && a.sha256.matches(Regex("[0-9a-f]{64}")) &&
             a.url.toString() == "https://github.com/${EnginePackage.REPOSITORY}/releases/download/${a.version}/${EngineModules.assetName("openflux", abi)}")
         return a
@@ -176,8 +259,12 @@ object EngineUpdates {
     }
     private fun verify(context: Context, file: File) {
         val expected = asset(context)
+        MobileBetaUpdates.requireAllowed(context,expected)
+        require(expected.abi!="universal" && EngineArchivePolicy.nativeAbis(file)==setOf(expected.abi)) {
+            "Нужен APK OpenFlux для архитектуры устройства. Повтори проверку обновления."
+        }
         require(expected.matchesInstalled(file.length()) { file.inputStream() }) { "Сохранённый APK изменён или удалён. Скачай его заново." }
-        EnginePackages.verifyArchive(context, file, "openflux"); EnginePackages.verifyRequirements(context, file, setOf("openflux"))
+        EnginePackages.verifyArchive(context, file, "openflux", expected.versionCode); EnginePackages.verifyRequirements(context, file, setOf("openflux"))
         if (metadata(context, file) != revision(context)) throw EngineUpdateUnavailable("Этот APK не собран из обнаруженного стабильного commit OpenFlux. Ожидаем публикацию совместимого модуля MCRF.")
     }
     fun check(context: Context, fetchAutomatically: Boolean = false): Boolean = run(context) {checkNow(it,fetchAutomatically)}
@@ -196,7 +283,8 @@ object EngineUpdates {
             save(app, EngineUpdatePolicy.Phase.CURRENT, "Установлен стабильный OpenFlux ${installed.version} · ${installed.commit.take(12)}."); return
         }
         if(cancelled())throw InterruptedException("Проверка обновления движка отменена.")
-        val candidate = try { EnginePackages.published("openflux") } catch (e: EnginePackage.Unpublished) {
+        val beta=app.getSharedPreferences("MainActivity",Context.MODE_PRIVATE).getBoolean(MobileBetaUpdates.KEY,false)
+        val candidate = try { EnginePackages.published("openflux",beta) } catch (e: EnginePackage.Unpublished) {
             save(app, EngineUpdatePolicy.Phase.UNPUBLISHED, "Оригинальный OpenFlux: $tag · ${latest.commit.take(12)}. Совместимый отдельный APK MCRF ещё не опубликован."); return
         }
         if (prefs(app).getString("rejectedDigest", null) == candidate.sha256 && prefs(app).getString("rejectedCommit", null) == latest.commit) {
@@ -241,6 +329,7 @@ object EngineUpdates {
     }
     fun rollbackFile(context: Context): File? = File(context.noBackupFilesDir, "engine-update-rollback/openflux.apk").takeIf { it.isFile }
     private fun recoverNow(app: Context) {
+        recoverScripts(app)
         val heldPreparation=synchronized(consentLock) {
             val pending=EngineUpdateGate.pending(app)
             if(pending?.owner=="openflux_update"&&pending.action=="apk") {
@@ -260,6 +349,11 @@ object EngineUpdates {
         }
         if(heldPreparation)return
         val mutation=EngineUpdateGate.pending(app)
+        if(mutation?.let { it.owner=="engine_import" && it.action=="apk" && !confirmPendingReceipt(app) &&
+                EngineUpdateGate.skipEngineImport(app,it.token,60_000L) }==true){
+            save(app,EngineUpdatePolicy.Phase.IDLE,"Ожидание установщика истекло. Совместимый движок установлен.")
+            return
+        }
         if(mutation?.action in setOf("apk","remove")&&!confirmPendingReceipt(app)){
             synchronized(consentLock) {
                 val current=EngineUpdateGate.pending(app)
@@ -280,9 +374,14 @@ object EngineUpdates {
             EngineUpdateSchedule.schedule(app)
             if(file==null){save(app,EngineUpdatePolicy.Phase.IDLE,"Удаление отдельного модуля подтверждено. Сохранённые подключения остаются в каталоге.");return}
         }
-        if (file != null && EnginePackages.installed(app, asset(app))) {
+        if (file != null && EnginePackages.exactInstalledReceipt(app, asset(app))) {
             file.delete();cleanupInstallerCopy(app);check(prefs(app).edit().remove("file").remove("fileStore").commit())
             save(app, EngineUpdatePolicy.Phase.INSTALLED, "Установка подтверждена точным SHA-256 APK. Работоспособность соединения проверяется отдельным подключением.")
+        } else if (file != null && asset(app).let {it.abi=="universal"||!MobileBetaUpdates.allows(app,it)}) {
+            require(file.delete()||!file.exists())
+            cleanupInstallerCopy(app)
+            check(prefs(app).edit().remove("file").remove("fileStore").remove("asset").commit())
+            save(app,EngineUpdatePolicy.Phase.IDLE,"Повтори проверку обновления OpenFlux для архитектуры устройства.")
         } else if (file != null) {
             verify(app, file)
             save(app, EngineUpdatePolicy.Phase.QUEUED, "Проверенный APK ожидает подтверждения. Отмена установщика сохраняет очередь.")
@@ -290,7 +389,10 @@ object EngineUpdates {
             save(app, EngineUpdatePolicy.Phase.ERROR, "Операция прервана. Повтори проверку или загрузку; установленный движок не заменён автоматически.")
         }
     }
-    fun recover(context: Context): Boolean = run(context) { recoverNow(it) }
+    fun recover(context: Context): Boolean {
+        scheduleInstallerResults(context.applicationContext)
+        return run(context) { recoverNow(it) }
+    }
     /** Must run off the UI thread; caller checks its active/foreground state again before launch. */
     data class PreparedConsent(val file:File,val token:String)
     fun consentFile(context: Context, active: Boolean): PreparedConsent? {
@@ -332,6 +434,7 @@ object EngineUpdates {
     fun installing(context: Context,expectedToken:String):Int = synchronized(consentLock) {
         val pending=requireNotNull(EngineUpdateGate.pending(context));require(pending.owner=="openflux_update"&&pending.action=="apk"&&pending.token==expectedToken)
         require(EngineConsentJournal.mayAbort(expectedToken,consentJournal(context))&&livePreparedToken==expectedToken)
+        MobileBetaUpdates.requireAllowed(context,asset(context))
         // Commit BEFORE the external call; crashes after this point keep the durable barrier.
         check(prefs(context).edit().putString("consentJournal",EngineConsentJournal.Entry(expectedToken,EngineConsentJournal.Stage.LAUNCHING).encode()).commit())
         livePreparedToken=null

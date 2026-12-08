@@ -9,7 +9,8 @@ import java.util.UUID
 /** CSQTT wrapper establishes a dedicated group and waits for our ACK BEFORE it
  * can spawn the transport. Its signed module must explicitly declare contract1.
  * Children inherit that group; no worker may daemonize/escape it. Observing root
- * death is not group death. We never send a group signal: signal0 only probes.
+ * death is not group death. Forced retirement revalidates the live nonce-bound
+ * root before signalling its dedicated group, while the root still exists.
  * No /proc PID guessing, hidden Process fields, global kill or directory sweep. */
 internal class CarrierProcessGroup(private val executable:File,private val directory:File) {
     val nonce=UUID.randomUUID().toString().replace("-","")
@@ -24,6 +25,23 @@ internal class CarrierProcessGroup(private val executable:File,private val direc
         return "MCRF_OWNER_ACK|$nonce\n"
     }
     @Synchronized fun admitted():Boolean=root!=null
+    /** Revalidate the exact acknowledged root before accepting its private FD.
+     * A saved numeric PID alone cannot prove ownership after process retirement. */
+    @Synchronized fun verifiedRootPid():Int {
+        val original=checkNotNull(root){"CARRIER_GROUP_NOT_ADMITTED"}
+        val current=CarrierProcessGroupProof.stat(original.pid,File("/proc/${original.pid}/stat").readText())
+        check(CarrierProcessGroupProof.owned(current,original.birth,android.os.Process.myPid(),
+            Os.stat("/proc/${original.pid}").st_uid,android.os.Process.myUid(),
+            Os.readlink("/proc/${original.pid}/exe"),executable.canonicalPath,
+            Os.readlink("/proc/${original.pid}/cwd"),directory.canonicalPath)){"CARRIER_GROUP_IDENTITY_CHANGED"}
+        return original.pid
+    }
+    /** Killing only the wrapper can orphan its transport and leave awaitDeath
+     * pending forever. Never signal an unbound/dead/reused numeric group ID. */
+    fun terminateOwnedGroup() {
+        val pid=verifiedRootPid()
+        Os.kill(-pid,OsConstants.SIGKILL)
+    }
     /** Off-UI, retain exact owner/module lease until ESRCH confirms the ENTIRE
      * verified group vanished. Permission/IO failures or interrupts are NOT ACKs.
      * Without a bound root no ACK could be sent, hence no child could be spawned. */

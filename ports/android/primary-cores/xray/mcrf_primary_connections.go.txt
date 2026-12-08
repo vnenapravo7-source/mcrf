@@ -1,0 +1,76 @@
+package tun
+
+import (
+	"sort"
+	"sync"
+
+	"github.com/xtls/xray-core/common/net"
+)
+
+const primaryConnectionLimit = 64
+
+type primaryConnection struct {
+	row string
+}
+
+var primaryConnections = struct {
+	sync.Mutex
+	rows   map[*primaryConnection]struct{}
+	excess int
+}{rows: make(map[*primaryConnection]struct{})}
+
+// Capture the TUN destination only. The established handler owns its lifetime.
+func trackPrimaryConnection(destination net.Destination) func() {
+	var network string
+	switch destination.Network {
+	case net.Network_TCP:
+		network = "tcp"
+	case net.Network_UDP:
+		network = "udp"
+	default:
+		return func() {}
+	}
+	if destination.Address == nil || !destination.Address.Family().IsIP() || destination.Port == 0 {
+		return func() {}
+	}
+	endpoint := destination.RawNetAddr()
+	if endpoint == nil {
+		return func() {}
+	}
+
+	primaryConnections.Lock()
+	if len(primaryConnections.rows) >= primaryConnectionLimit {
+		primaryConnections.excess++
+		primaryConnections.Unlock()
+		return func() {
+			primaryConnections.Lock()
+			primaryConnections.excess--
+			primaryConnections.Unlock()
+		}
+	}
+	record := &primaryConnection{row: network + "\t" + endpoint.String() + "\t-\t-"}
+	primaryConnections.rows[record] = struct{}{}
+	primaryConnections.Unlock()
+	return func() {
+		primaryConnections.Lock()
+		delete(primaryConnections.rows, record)
+		primaryConnections.Unlock()
+	}
+}
+
+// PrimaryConnectionRows is bounded and omits owner information and payload.
+func PrimaryConnectionRows() []string {
+	primaryConnections.Lock()
+	state := "complete"
+	if primaryConnections.excess > 0 {
+		state = "truncated"
+	}
+	rows := make([]string, 1, len(primaryConnections.rows)+1)
+	rows[0] = state
+	for record := range primaryConnections.rows {
+		rows = append(rows, record.row)
+	}
+	primaryConnections.Unlock()
+	sort.Strings(rows[1:])
+	return rows
+}

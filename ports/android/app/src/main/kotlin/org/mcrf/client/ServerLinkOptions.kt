@@ -17,6 +17,30 @@ internal object ServerLinkOptions {
         else -> throw IllegalArgumentException("Транспорт ссылки не поддерживается установленным форматом профиля.")
     }
 
+    /** Update a runtime copy of the old Android HTTPUpgrade shape. */
+    fun normalizeHttpUpgradeHost(transport: org.json.JSONObject) {
+        if (transport.optString("type") != "httpupgrade") return
+        val headers=transport.optJSONObject("headers") ?: return
+        val hostKeys=headers.keys().asSequence().filter {it.equals("host",ignoreCase=true)}.toList()
+        if(hostKeys.isEmpty())return
+        val values=hostKeys.map {key->
+            val value=headers.get(key)
+            when(value) {
+                is String -> value
+                is org.json.JSONArray -> {
+                    require(value.length() == 1) { "HTTPUpgrade требует один Host." }
+                    value.getString(0)
+                }
+                else -> throw IllegalArgumentException("Некорректный Host HTTPUpgrade.")
+            }
+        }+listOfNotNull(transport.optString("host").takeIf(String::isNotEmpty))
+        val host=values.distinct().singleOrNull()
+        require(!host.isNullOrBlank()&&host.none {it.isISOControl()}){"В конфигурации HTTPUpgrade задан неоднозначный Host."}
+        transport.put("host",host)
+        hostKeys.forEach(headers::remove)
+        if(headers.length()==0)transport.remove("headers")
+    }
+
     fun insecure(query: Map<String, String>): Boolean {
         val values = listOfNotNull(query["insecure"], query["allowInsecure"]).map {
             when (it.lowercase(java.util.Locale.ROOT)) {

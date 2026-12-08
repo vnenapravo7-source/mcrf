@@ -8,16 +8,23 @@ import java.io.IOException
  * children can only protect/bind their endpoint sockets. They cannot create a
  * TUN, DNS query, default monitor, notification or original-owner lookup, and
  * closing one must never close the parent or another server's platform. */
-internal class NativeRoutePlatforms(private val parent:Platform,private val generation:Long,
-                                    private val stopping:()->Boolean):AutoCloseable {
+internal class NativeRoutePlatforms private constructor(
+    private val generation:Long, private val stopping:()->Boolean, private val bind:(Long,Int)->Boolean,
+):AutoCloseable {
+    constructor(parent:Platform,generation:Long,stopping:()->Boolean):
+        this(generation,stopping,parent::protectAndBind) {
+        require(parent is ClientPrimaryPlatformLifetime){"NATIVE_ROUTE_PARENT_LIFETIME"}
+        parent.onClose {close()}
+    }
+    companion object {
+        /** Protocol-only owner prepared before retiring the running dispatcher. */
+        fun independentlyPinned(generation:Long,stopping:()->Boolean,bind:(Long,Int)->Boolean) =
+            NativeRoutePlatforms(generation,stopping,bind)
+    }
     private val lock=Any();private var closed=false
     private val children=linkedMapOf<Int,Child>()
     private var retirement:OptionalCoreRetirement?=null
-    init {
-        require(generation>0&&parent is ClientPrimaryPlatformLifetime){"NATIVE_ROUTE_PARENT_LIFETIME"}
-        // One parent hook for the whole bounded set, not one per worker.
-        (parent as ClientPrimaryPlatformLifetime).onClose {close()}
-    }
+    init { require(generation>0){"NATIVE_ROUTE_PARENT_LIFETIME"} }
     fun child(slot:Int):Child=synchronized(lock){
         require(slot in 0..7){"NATIVE_ROUTE_SLOT"}
         check(!closed&&!stopping()&&slot !in children){"NATIVE_ROUTE_PLATFORM_RETIRED"}
@@ -46,7 +53,7 @@ internal class NativeRoutePlatforms(private val parent:Platform,private val gene
         }
         override fun protectAndBind(generation:Long,borrowedSocketFd:Int):Boolean=synchronized(childLock){
             if(borrowedSocketFd<0||!live(generation))false
-            else parent.protectAndBind(generation,borrowedSocketFd)&&live(generation)
+            else bind(generation,borrowedSocketFd)&&live(generation)
         }
         override fun features(generation:Long):Platform.Features=synchronized(childLock){
             if(!live(generation))throw IOException("NATIVE_ROUTE_PLATFORM_RETIRED")

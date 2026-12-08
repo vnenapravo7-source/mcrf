@@ -26,6 +26,7 @@ object ProfileConfig {
         if (finalTag.isEmpty()) route.put("final", first) else require(finalTag in tags) { "Выход route.final не найден." }
         validateAndroidRules(route, tun)
         repeat(outputs.length()) { i -> val output = outputs.getJSONObject(i)
+            output.optJSONObject("transport")?.let(ServerLinkOptions::normalizeHttpUpgradeHost)
             if (isLoopback(output.optString("server", ""))) {
                 if (!output.has("inet4_bind_address")) output.put("inet4_bind_address", "127.0.0.1")
                 if (!output.has("inet6_bind_address")) output.put("inet6_bind_address", "::1")

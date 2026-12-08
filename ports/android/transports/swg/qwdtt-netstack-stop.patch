@@ -1,0 +1,67 @@
+diff --git a/qwdtt/internal/mcrfnetstack/tun.go b/qwdtt/internal/mcrfnetstack/tun.go
+--- a/qwdtt/internal/mcrfnetstack/tun.go
++++ b/qwdtt/internal/mcrfnetstack/tun.go
+@@ -45,6 +45,7 @@
+ 	events         chan tun.Event
+ 	notifyHandle   *channel.NotificationHandle
+ 	incomingPacket chan *buffer.View
++	done           chan struct{}
+ 	mtu            int
+ 	dnsServers     []netip.Addr
+ 	hasV4, hasV6   bool
+@@ -63,6 +64,7 @@
+ 		stack:          stack.New(opts),
+ 		events:         make(chan tun.Event, 10),
+ 		incomingPacket: make(chan *buffer.View),
++		done:           make(chan struct{}),
+ 		dnsServers:     dnsServers,
+ 		mtu:            mtu,
+ 	}
+@@ -121,12 +123,15 @@
+ }
+ 
+ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+-	view, ok := <-tun.incomingPacket
+-	if !ok {
++	var view *buffer.View
++	select {
++	case <-tun.done:
+ 		return 0, os.ErrClosed
++	case view = <-tun.incomingPacket:
+ 	}
+ 
+ 	n, err := view.Read(buf[0][offset:])
++	view.Release()
+ 	if err != nil {
+ 		return 0, err
+ 	}
+@@ -163,10 +168,17 @@
+ 	view := pkt.ToView()
+ 	pkt.DecRef()
+ 
+-	tun.incomingPacket <- view
++	select {
++	case tun.incomingPacket <- view:
++	case <-tun.done:
++		view.Release()
++	}
+ }
+ 
+ func (tun *netTun) Close() error {
++	// A TCP endpoint may be waiting in WriteNotify while holding its lock.
++	// Release the notifier and readers before waiting for endpoints to close.
++	close(tun.done)
+ 	tun.stack.RemoveNIC(1)
+ 	tun.stack.Close()
+ 	tun.ep.RemoveNotify(tun.notifyHandle)
+@@ -174,10 +186,6 @@
+ 
+ 	if tun.events != nil {
+ 		close(tun.events)
+-	}
+-
+-	if tun.incomingPacket != nil {
+-		close(tun.incomingPacket)
+ 	}
+ 
+ 	return nil

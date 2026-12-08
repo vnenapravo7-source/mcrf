@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -85,6 +86,25 @@ func readConfig(reader io.Reader) (client.Config, error) {
 			if err != nil || port < 1 || port > 65535 {
 				return client.Config{}, rejected
 			}
+		}
+	}
+	if c.Provider == "dion" {
+		room := strings.TrimSpace(c.Room)
+		if strings.HasPrefix(room, "dion://") {
+			room = "https://dion.vc/event/" + strings.TrimPrefix(room, "dion://")
+		} else if !strings.Contains(room, "://") {
+			room = "https://dion.vc/event/" + strings.TrimLeft(room, "/")
+		}
+		uri, err := url.Parse(room)
+		slug := ""
+		if uri != nil {
+			slug = strings.TrimPrefix(uri.Path, "/event/")
+		}
+		if err != nil || uri == nil || uri.Scheme != "https" || uri.Host != "dion.vc" || uri.User != nil || uri.RawQuery != "" || uri.Fragment != "" || !strings.HasPrefix(uri.Path, "/event/") || !regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`).MatchString(slug) {
+			return client.Config{}, rejected
+		}
+		if c.Transport != "vp8channel" {
+			return client.Config{}, rejected
 		}
 	}
 	cfg, err := makeClient(c)

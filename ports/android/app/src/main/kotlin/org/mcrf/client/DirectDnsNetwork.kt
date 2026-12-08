@@ -3,8 +3,9 @@ package org.mcrf.client
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import java.net.Inet6Address
+import android.net.LinkProperties
+import android.net.RouteInfo
+import android.os.Build
 
 /** Unknown network state never pretends that IPv6 is unavailable. */
 object DirectDnsNetwork {
@@ -13,7 +14,11 @@ object DirectDnsNetwork {
         val network=physical?:DirectAccessCheck.physical(context)
         val caps=network?.let(manager::getNetworkCapabilities)
         val properties=network?.let(manager::getLinkProperties)
-        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)==true&&properties!=null&&
-            properties.routes.none {it.isDefaultRoute&&it.destination.address is Inet6Address}
+        PhysicalNetworkSelection.isPhysical(caps)&&properties!=null&&ipv4Only(properties)
     }catch(_:Exception){false}
+
+    internal fun ipv4Only(properties: LinkProperties): Boolean = properties.routes.none { route ->
+        (Build.VERSION.SDK_INT < 33 || route.type == RouteInfo.RTN_UNICAST) &&
+            DirectDnsFamily.canRouteGlobalIpv6(route.destination.address, route.destination.prefixLength)
+    }
 }

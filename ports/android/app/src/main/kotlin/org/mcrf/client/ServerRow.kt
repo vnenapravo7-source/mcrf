@@ -14,8 +14,11 @@ import java.util.function.Consumer
 /** One shared list row, not a card and toolbar for every connection. */
 class ServerRow @JvmOverloads constructor(
     activity: MainActivity, private val entry: ServerImport.Server, private var chosen: Boolean, marked: Boolean,
-    delay: Long?, onSelect: Runnable, onAuto: Consumer<Boolean>, onEdit: Runnable, autoEnabled: Boolean = true, autoPolicy: String = AutoSelection.LATENCY, goodLimit: Long = PingStatus.GOOD_LIMIT_MS
+    delay: Long?, onSelect: Runnable, onAuto: Consumer<Boolean>, private val onEdit: Runnable, autoEnabled: Boolean = true, autoPolicy: String = AutoSelection.LATENCY, goodLimit: Long = PingStatus.GOOD_LIMIT_MS,
+    private val expressive:Boolean=false
 ) : LinearLayout(activity) {
+    internal val server get()=entry
+    internal fun edit()=onEdit.run()
     private lateinit var ping: TextView
     private lateinit var check: CheckBox
     private lateinit var title:TextView
@@ -25,7 +28,7 @@ class ServerRow @JvmOverloads constructor(
         val wrapped=parent?.parent is ServerSwipeRow
         ((background as? RippleDrawable)?.getDrawable(0) as? android.graphics.drawable.ColorDrawable)?.color=
             if(value&&!wrapped)Loft.translucent(Loft.selection())else Color.TRANSPARENT
-        title.setTextColor(if(value)Loft.ACCENT else Loft.INK)
+        title.setTextColor(if(value&&!expressive)Loft.ACCENT else Loft.INK)
         updateDescription()
     }
     private fun updateDescription() {
@@ -57,7 +60,7 @@ class ServerRow @JvmOverloads constructor(
         tag="server-row-${entry.id}"
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = activity.dp(72)
-        setPadding(activity.dp(4), activity.dp(8), activity.dp(4), activity.dp(8))
+        setPaddingRelative(activity.dp(if(expressive)12 else 4),activity.dp(8),activity.dp(4),activity.dp(8))
         // Rows share the group's outer rounded card. A second rounded rectangle on
         // the selected row clashes with the straight dividers and looks like a crooked frame.
         // Selection changes tint/text only, never row geometry or its padding.
@@ -76,11 +79,17 @@ class ServerRow @JvmOverloads constructor(
         }
         addView(check, LayoutParams(activity.dp(48), activity.dp(48)))
         setOnClickListener {onSelect.run()}
+        if(expressive)addView(DashboardUi.icon(activity,R.drawable.melodico_public,Loft.INK,20).apply {
+            background=DashboardUi.surface(activity,Loft.selection(),12)
+            setPadding(activity.dp(10),activity.dp(10),activity.dp(10),activity.dp(10))
+        },LayoutParams(activity.dp(40),activity.dp(40)).apply {marginEnd=activity.dp(8)})
         val labels = LinearLayout(activity).apply {
             orientation = VERTICAL
             setPadding(activity.dp(4), 0, activity.dp(8), 0)
-            title=activity.text(entry.name, 15, if(chosen)Loft.ACCENT else Loft.INK).apply {
-                setSingleLine(true); ellipsize = TextUtils.TruncateAt.END
+            val displayName=ServerDisplay.name(entry)
+            title=activity.text(displayName, if(expressive)16 else 15, if(chosen&&!expressive)Loft.ACCENT else Loft.INK).apply {
+                if(HomeUiTheme.concept!=null){setSingleLine(false);maxLines=3}else setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
             }
             addView(title)
             val engine = if (entry.needsEngine()) " · доп. движок" else ""
@@ -90,16 +99,20 @@ class ServerRow @JvmOverloads constructor(
                     val transports=entry.carrier.optJSONArray("transports")
                     (0 until (transports?.length()?:0)).mapNotNull {transports?.optJSONObject(it)?.optString("type")?.takeIf(String::isNotBlank)}.distinct().joinToString("/")
                 }
-                else->""
+                else->if(expressive)entry.host else ""
             }
-            val listLabel=entry.label()+(if(endpoint.isNotBlank())" · $endpoint"else "")
-            addView(activity.text("$listLabel$engine", 11, Loft.MUTED).apply {
+            val protocol=ServerDisplay.protocol(entry)
+            val listLabel=listOf(protocol.takeUnless {it.equals(displayName,true)}.orEmpty(),endpoint)
+                .filter(String::isNotBlank).joinToString(" · ")
+            addView(activity.text("$listLabel$engine", if(expressive)12 else 11, Loft.MUTED).apply {
+                if(text.isBlank())visibility=View.GONE
                 setSingleLine(true); ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, activity.dp(5), 0, 0)
             })
         }
         addView(labels, LayoutParams(0, -2, 1f))
         ping=TextView(activity).apply {
+            tag="server-ping"
             text = PingStatus.label(delay); textSize = 12f; setTextColor(Loft.pingColor(delay,goodLimit)); includeFontPadding = false
             contentDescription = PingStatus.description(delay,goodLimit)
             gravity = Gravity.CENTER; maxLines=Int.MAX_VALUE; ellipsize = null
@@ -109,11 +122,13 @@ class ServerRow @JvmOverloads constructor(
             // Colour the value itself, not the row or a coloured badge.
             background = null
         }
-        // The pencil stays visible; ping and deletion are in the swipe action tray.
+        addView(activity.iconButton("edit", "Редактировать ${entry.name}").apply {
+            tag="server-edit-${entry.id}"
+            setOnClickListener { edit() }
+        }, LayoutParams(activity.dp(48), activity.dp(48)))
+        // The persistent pencil and long press share the same editor callback.
         labels.addView(ping,LayoutParams(-1,-2))
         ping.gravity=Gravity.LEFT or Gravity.CENTER_VERTICAL;ping.minimumHeight=0;ping.textSize=11f;ping.setPadding(0,activity.dp(3),0,0)
-        addView(activity.iconButton("edit", "Редактировать ${entry.name}",18).apply {
-            tag="server-edit-${entry.id}";setOnClickListener {onEdit.run()}
-        }, LayoutParams(activity.dp(48), activity.dp(48)))
+        setOnLongClickListener {edit();true}
     }
 }

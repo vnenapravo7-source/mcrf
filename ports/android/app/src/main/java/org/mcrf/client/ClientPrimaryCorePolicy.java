@@ -9,10 +9,24 @@ public final class ClientPrimaryCorePolicy {
     private ClientPrimaryCorePolicy() {}
     public enum Core {
         SINGBOX("singbox", "sing-box", "sing-box", "org.mcrf.engines.singbox", "org.mcrf.engines.singbox.SingBoxEngine"),
-        STEER("steer", "steer", "Steer", "org.mcrf.engines.steer", "org.mcrf.engines.steer.SteerEngine");
+        STEER("steer", "steer", "Steer", "org.mcrf.engines.steer", "org.mcrf.engines.steer.SteerEngine"),
+        XRAY("xray-primary", "xray-primary", "Xray", "org.mcrf.engines.xrayprimary", "org.mcrf.engines.xrayprimary.XrayEngine"),
+        XRAY_RUST("xray-rust", "xray-rust", "Xray Rust", "org.mcrf.engines.xrayrust", "org.mcrf.engines.xrayrust.PrimaryEngine"),
+        CHIMERA("chimera", "chimera", "Chimera", "org.mcrf.engines.chimera", "org.mcrf.engines.chimera.PrimaryEngine"),
+        SHOES("shoes", "shoes", "Shoes", "org.mcrf.engines.shoes", "org.mcrf.engines.shoes.PrimaryEngine");
         public final String id, kind, label, packageName, entryClass;
         Core(String id, String kind, String label, String packageName, String entryClass) {
             this.id=id;this.kind=kind;this.label=label;this.packageName=packageName;this.entryClass=entryClass;
+        }
+        public boolean usesConfigEnvelope() {
+            return this == SINGBOX || isAlternative();
+        }
+        public boolean isAlternative() {
+            return this == XRAY_RUST || this == CHIMERA || this == SHOES;
+        }
+        public static boolean acceptsConfigEnvelope(String id) {
+            for (Core core : values()) if (core.id.equals(id)) return core.usesConfigEnvelope();
+            return false;
         }
         public static Core parse(String id) {
             for(Core core:values()) if(core.id.equals(id)) return core;

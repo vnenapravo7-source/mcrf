@@ -10,6 +10,28 @@ import java.security.SecureRandom
  * IPv6 website targets remain independent of this endpoint limitation. */
 internal class ServerBootstrapPolicy private constructor(val endpoint:PacketManagedDnsPlan.Endpoint,private val nativeDns:JSONObject?=null) {
     val requiresCore:Boolean get()=nativeDns!=null
+    /** Translate only a single final resolver with no native-only rules or options. */
+    fun independentEndpoint(requireExplicitDetour:Boolean=false):PacketManagedDnsPlan.Endpoint {
+        val dns=nativeDns?:return endpoint
+        val unavailable="Автономный DNS адреса сервера поддерживает системный DNS, UDP, TCP, DoT и DoH без правил DNS-JSON. Выбранные настройки сохранены."
+        require(dns.keys().asSequence().all {it in setOf("servers","final")}&&
+            dns.optJSONArray("servers")?.length()==1) {unavailable}
+        val selected=dns.getJSONArray("servers").getJSONObject(0)
+        if(requireExplicitDetour)require(selected.optString("type")=="local"||selected.optString("detour")=="direct") {
+            "Автономный DNS требует системный резолвер или явно заданный detour=direct."
+        }
+        val value=try { optionalContext().getJSONObject("endpoint") }
+            catch (_:Exception) {throw IllegalArgumentException(unavailable)}
+        val type=value.getString("type")
+        val server=value.optString("server")
+        val port=value.optInt("server_port",when(type){"tls"->853;"https"->443;else->53})
+        val path=value.optString("path",if(type=="https")"/dns-query" else "")
+        val tlsName=if(type in setOf("tls","https"))value.optJSONObject("tls")?.optString("server_name")
+            ?.ifEmpty {server}?:server else ""
+        return PacketManagedDnsPlan.endpoint(
+            JSONObject().put("type",if(type=="local")"system" else type).put("server",server)
+                .put("port",port).put("path",path).put("tlsName",tlsName))
+    }
     /** Exact server-address context for a child transport. Unsupported custom
      * detours/DoQ/H3 are refused by OptionalServerDns, never replaced by system. */
     fun optionalContext(outbound:JSONObject=JSONObject()):JSONObject {

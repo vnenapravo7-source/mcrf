@@ -1,0 +1,27 @@
+diff --git a/qwdtt/csqtt_bridge.go b/qwdtt/csqtt_bridge.go
+--- a/qwdtt/csqtt_bridge.go
++++ b/qwdtt/csqtt_bridge.go
+@@ -141,6 +141,10 @@
+             if processOwner.accept(line) { continue }
+             if line == "STOP" { cancel(); return }
+             if runtime.GOOS == "android" && strings.HasPrefix(line, "CAPTCHA_RESULT|") { send(line) }
++            if runtime.GOOS == "android" && os.Getenv("MCRF_CSQTT_VK_ACCOUNT_BRIDGE_1") == "1" &&
++                strings.HasPrefix(line, "TURN_CREDS|") && len(line) < 16384 {
++                send(line)
++            }
+         }
+     }()
+ 	configs := make(chan string, 1)
+@@ -323,6 +327,12 @@
+ 				forwardReadyConfig()
+ 			}
+ 		}
++		if strings.HasPrefix(line, "VK_AUTH_REQUIRED|") {
++			if runtime.GOOS == "android" && os.Getenv("MCRF_CSQTT_VK_ACCOUNT_BRIDGE_1") == "1" && len(line) <= 1024 {
++				fmt.Println(line)
++			}
++			continue
++		}
+ 		if i := strings.Index(line, "CAPTCHA_SOLVE|"); i >= 0 {
+ 			parts := strings.SplitN(line[i:], "|", 4)
+ 			if len(parts) != 4 {

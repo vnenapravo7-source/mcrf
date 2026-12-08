@@ -9,7 +9,9 @@ import java.util.UUID
 object VkRelayProtocol {
     const val LOGIN_URL = "https://vk.ru/"
     enum class HashSource { MANUAL, AUTOMATIC }
-    data class Authorization(val token: String, val user: String, val expiresIn: Long)
+    data class Authorization(val token: String, val user: String, val expiresIn: Long) {
+        override fun toString() = "VkAuthorization(redacted)"
+    }
     fun trusted(url: String): Boolean = runCatching {
         val u = URI(url); val h = u.host.orEmpty().lowercase()
         u.scheme == "https" && u.userInfo == null && u.port in listOf(-1,443) &&
@@ -20,10 +22,24 @@ object VkRelayProtocol {
         val u=URI(url)
         trusted(url) && u.host in listOf("oauth.vk.com","oauth.vk.ru") && u.path=="/blank.html"
     }.getOrDefault(false)
-    fun authorizeUrl(state: String): String {
+    fun authorizeUrl(state: String,longLived:Boolean=true): String {
         require(Regex("[a-zA-Z0-9-]{16,128}").matches(state))
-        return "https://oauth.vk.com/authorize?client_id=6287487&display=mobile&redirect_uri=https%3A%2F%2Foauth.vk.com%2Fblank.html&response_type=token&scope=messages&v=5.199&state=$state"
+        val scope=if(longLived)"messages,offline"else"messages"
+        return "https://oauth.vk.com/authorize?client_id=6287487&display=mobile&redirect_uri=https%3A%2F%2Foauth.vk.com%2Fblank.html&response_type=token&scope=$scope&v=5.199&state=$state"
     }
+    /** A provider rejecting only the duration scope may retry the ordinary grant.
+     * A denied grant, untrusted callback or mismatched state never triggers a retry. */
+    internal fun longAccessUnavailable(url:String,state:String):Boolean=runCatching {
+        if(!isCallback(url))return@runCatching false
+        val uri=URI(url)
+        val pairs=(uri.rawFragment?.takeIf {it.isNotEmpty()}?:uri.rawQuery.orEmpty()).split('&').map {part->
+            val pair=part.split('=',limit=2)
+            java.net.URLDecoder.decode(pair[0],"UTF-8") to java.net.URLDecoder.decode(pair.getOrElse(1){""},"UTF-8")
+        }
+        if(pairs.map {it.first}.distinct().size!=pairs.size)return@runCatching false
+        val values=pairs.toMap()
+        values["state"]==state&&!values.containsKey("access_token")&&values["error"] in setOf("invalid_scope","unsupported_scope")
+    }.getOrDefault(false)
     fun authorization(url: String, state: String): Authorization? = runCatching {
         val u = URI(url)
         if(!isCallback(url)) return null

@@ -1,0 +1,61 @@
+package internet
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/xtls/xray-core/common/net"
+)
+
+func TestMcrfPrimaryDefaultDialerRequiresProtection(t *testing.T) {
+	previous := mcrfPrimarySocketGuard.Swap(nil)
+	t.Cleanup(func() { mcrfPrimarySocketGuard.Store(previous) })
+	dialer := &DefaultSystemDialer{}
+	ctx := context.Background()
+
+	checkBlocked := func(destination net.Destination, reason string) {
+		t.Helper()
+		conn, err := dialer.Dial(ctx, nil, destination, nil)
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatal("guard returned a usable socket")
+		}
+		if err == nil || !strings.Contains(err.Error(), reason) {
+			t.Fatalf("expected %q, got %v", reason, err)
+		}
+	}
+	tcp := net.TCPDestination(net.LocalHostIP, 1)
+	udp := net.UDPDestination(net.LocalHostIP, 1)
+	checkBlocked(tcp, "guard unavailable")
+	checkBlocked(udp, "guard unavailable")
+
+	calls := 0
+	if err := InstallMcrfPrimarySocketGuard(func(int) bool {
+		calls++
+		return false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallMcrfPrimarySocketGuard(func(int) bool { return true }); err == nil {
+		t.Fatal("guard can be replaced")
+	}
+	checkBlocked(net.TCPDestination(net.DomainAddress("localhost"), 1), "requires a resolved destination")
+	checkBlocked(net.UDPDestination(net.DomainAddress("localhost"), 1), "requires a resolved destination")
+	srv := net.TCPDestination(net.DomainAddress("_owned._tcp.localhost"), 1)
+	conn, err := DialSystem(ctx, srv, &SocketConfig{AddressPortStrategy: AddressPortStrategy_SrvAddressOnly})
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "requires a resolved destination") {
+		t.Fatalf("SRV lookup did not stop at the dispatcher: %v", err)
+	}
+	if calls != 0 {
+		t.Fatal("unresolved destination reached socket creation")
+	}
+	checkBlocked(tcp, "protection or network binding rejected")
+	checkBlocked(udp, "protection or network binding rejected")
+	if calls != 2 {
+		t.Fatalf("expected the guard on both socket types, got %d calls", calls)
+	}
+}

@@ -41,6 +41,7 @@ internal object CompactProtocolPolicy {
         }
         require(!out.has("domain_resolver")||serverDns!=null){"DNS адреса сервера нужно передать модулю вместе с профилем."}
         require(RouteRules.literal(entry.host)!=null||serverDns!=null){"Для доменного адреса протокольного сервера нужен выбранный DNS; системная подмена не выполняется."}
+        if(entry.protocol=="naive")CoreTuningConfig.useNativeNaiveTls(out)
         out.remove("tag");out.remove("domain_resolver")
         return OptionalCoreConfig.Request(KIND,out,serverDns=serverDns?.let {JSONObject(it.toString())})
     }
@@ -53,6 +54,6 @@ internal object CompactProtocolPolicy {
         val out=JSONObject().put("type","socks").put("server","127.0.0.1").put("server_port",port).put("version","5")
             .put("username",user).put("password",password)
         return ServerImport.Server(original=entry.original,name=entry.name,protocol="socks",host="127.0.0.1",port=port,
-            outbound=out,endpoint=null,configuration=null,carrier=null,profileDns=entry.profileDns.toList())
+            outbound=out,endpoint=null,configuration=null,carrier=null,profileDns=entry.profileDns.toList(),whitelists=entry.whitelists)
     }
 }

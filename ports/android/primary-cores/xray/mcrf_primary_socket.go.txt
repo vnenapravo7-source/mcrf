@@ -1,0 +1,40 @@
+package internet
+
+import (
+	"errors"
+	"sync/atomic"
+	"syscall"
+)
+
+type primarySocketGuard struct {
+	protectAndBind func(fd int) bool
+}
+
+var mcrfPrimarySocketGuard atomic.Pointer[primarySocketGuard]
+
+// InstallMcrfPrimarySocketGuard installs the Android worker's combined protect
+// and network-bind callback once, before starting any Xray instance in this
+// process. The fd is borrowed for this synchronous call and must stay open.
+func InstallMcrfPrimarySocketGuard(protectAndBind func(fd int) bool) error {
+	if protectAndBind == nil ||
+		!mcrfPrimarySocketGuard.CompareAndSwap(nil, &primarySocketGuard{protectAndBind: protectAndBind}) {
+		return errors.New("invalid primary socket guard registration")
+	}
+	return nil
+}
+
+func (g *primarySocketGuard) control(raw syscall.RawConn, options func(fd uintptr) error) error {
+	var result error
+	if err := raw.Control(func(fd uintptr) {
+		// Protection and binding are last, so configured socket options cannot
+		// change the selected Android network after the guard approves the fd.
+		if options(fd) != nil {
+			result = errors.New("primary socket options rejected")
+		} else if !g.protectAndBind(int(fd)) {
+			result = errors.New("primary socket protection or network binding rejected")
+		}
+	}); err != nil {
+		return errors.New("primary socket descriptor unavailable")
+	}
+	return result
+}

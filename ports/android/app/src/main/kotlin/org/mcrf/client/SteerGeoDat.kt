@@ -73,8 +73,8 @@ internal object SteerGeoDat {
         private val selected=hashMapOf<String,Pair<Int,Int>>()
         init {
             require(bytes.size in 1..64*1024*1024&&codes.size in 1..64&&maxFields in 1..2_000_000&&maxOutputBytes in 1..8*1024*1024)
-            require(codes.all {it.matches(Regex("[a-zA-Z0-9_-]{1,64}"))})
-            val wanted=codes.map {it.lowercase(Locale.ROOT)}.toSet();val root=Cursor(bytes,0,bytes.size,budget);var categories=0
+            require(codes.all {org.mcrf.steerprep.GeoSiteSelector.valid("geosite",it)})
+            val wanted=codes.map {org.mcrf.steerprep.GeoSiteSelector.base(it).lowercase(Locale.ROOT)}.toSet();val root=Cursor(bytes,0,bytes.size,budget);var categories=0
             while(root.next())if(root.field==1){
                 require(++categories<=16384);val row=root.nested();var seen=false;var code:String?=null
                 while(row.next())if(row.field==1){require(!seen);seen=true;code=row.category()}
@@ -86,10 +86,11 @@ internal object SteerGeoDat {
         fun convert(kind:String,code:String):JSONObject {
             require(kind in setOf("geoip","geosite"))
             budget.category()
-            val slice=selected[code.lowercase(Locale.ROOT)]?:error("Категория не выбрана в снимке.")
+            require(org.mcrf.steerprep.GeoSiteSelector.valid(kind,code))
+            val slice=selected[org.mcrf.steerprep.GeoSiteSelector.base(code).lowercase(Locale.ROOT)]?:error("Категория не выбрана в снимке.")
             val source=Cursor(bytes,slice.first,slice.second,budget)
-            val rule=if(kind=="geoip")ip(source) else site(source)
-            return JSONObject().put("version",3).put("rules",JSONArray().put(rule))
+            val rule=if(kind=="geoip")ip(source) else site(source,org.mcrf.steerprep.GeoSiteSelector.attributes(code))
+            return JSONObject().put("version",3).put("rules",JSONArray().apply {if(rule.length()>0)put(rule)})
         }
         private fun ip(source:Cursor):JSONObject {
             val cidrs=JSONArray();var invert=false;var inversionSeen=false
@@ -113,16 +114,20 @@ internal object SteerGeoDat {
             }
             require(cidrs.length()>0);return JSONObject().put("ip_cidr",cidrs).apply {if(invert)put("invert",true)}
         }
-        private fun site(source:Cursor):JSONObject {
+        private fun site(source:Cursor,attributes:Set<String>):JSONObject {
             val groups=linkedMapOf("domain_keyword" to JSONArray(),"domain_regex" to JSONArray(),"domain_suffix" to JSONArray(),"domain" to JSONArray())
             var count=0;var names=0;var keywords=0;var regexes=0;var textBytes=0
             while(source.next())if(source.field==2){
-                require(++count<=250000);val row=source.nested();var type=0L;var typeSeen=false;var value:String?=null
+                require(++count<=250000);val row=source.nested();var type=0L;var typeSeen=false;var value:String?=null;val keys=hashSetOf<String>()
                 while(row.next())when(row.field){
                     1->{require(!typeSeen&&row.wire==0);typeSeen=true;type=row.scalar}
                     2->{require(value==null);value=row.text(1024)}
+                    3->{val attr=row.nested();var key:String?=null
+                        while(attr.next())if(attr.field==1){require(key==null);key=attr.text(64).lowercase(Locale.ROOT)}
+                        keys.add(requireNotNull(key))}
                 }
                 require(type in 0..3);val text=value?:error("В категории отсутствует домен.")
+                if(!keys.containsAll(attributes))continue
                 when(type.toInt()){
                     0->{require(++keywords<=4096);textBytes+=text.toByteArray(Charsets.UTF_8).size}
                     1->{require(++regexes<=128);textBytes+=text.toByteArray(Charsets.UTF_8).size}

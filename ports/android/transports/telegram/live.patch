@@ -1,0 +1,33 @@
+--- a/internal/proxy/proxy.go
++++ b/internal/proxy/proxy.go
+@@ -172,4 +172,5 @@
+ // Server represents the TG WS Proxy server.
+ type Server struct {
++	mcrfLive        mcrfLiveRegistry
+ 	config          *config.Config
+ 	dcOpt           map[int]string
+@@ -703,5 +703,6 @@
+ func (s *Server) bridgeWS(clientConn net.Conn, ws *websocket.WebSocket, label string,
+ 	dcKey pool.DCKey, dst string, port uint16, splitter *mtproto.MsgSplitter) {
+ 
++	defer s.trackMcrfLive(ws.RemoteAddr())()
+ 	mediaTag := s.mediaTag(dcKey.IsMedia)
+ 	dcTag := fmt.Sprintf("DC%d%s", dcKey.DC, mediaTag)
+@@ -809,4 +810,5 @@
+ func (s *Server) bridgeTCP(conn, remoteConn net.Conn, label string) {
++	defer s.trackMcrfLive(remoteConn.RemoteAddr())()
+ 	done := make(chan struct{}, 2)
+ 
+ 	copyFunc := func(dst, src net.Conn, isUp bool) {
+--- a/internal/websocket/websocket.go
++++ b/internal/websocket/websocket.go
+@@ -47,6 +47,9 @@
+ // Connect establishes a WebSocket connection to the given domain via IP.
+ func Connect(ip, domain, path string, timeout time.Duration) (*WebSocket, error) {
+ 	return ConnectWithDialer(ip, domain, path, timeout, nil)
+ }
++
++// RemoteAddr describes the already-established socket without a DNS lookup.
++func (ws *WebSocket) RemoteAddr() net.Addr { return ws.conn.RemoteAddr() }
+ 
+ // ConnectWithDialer establishes a WebSocket connection using a custom dialer.

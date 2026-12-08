@@ -184,16 +184,18 @@ class CarrierSocksSwitch internal constructor(initialId:String,initial:Endpoint)
         }}finally{
             synchronized(lock){closed.set(true)}
             runCatching {server.close()}
-            flows.toList().forEach(::closeFlow)
-            accepted.toList().forEach {runCatching {it.close()}}
+            flows.forEach(::closeFlow)
+            accepted.forEach {runCatching {it.close()}}
             runCatching {selector.close()}
         }
     }
     override fun close(){
         synchronized(lock){closed.set(true)}
         runCatching {server.close()};runCatching {selector.wakeup()}
-        accepted.toList().forEach {runCatching {it.close()}}
-        flows.toList().forEach(::closeFlow)
+        // The relay can remove the last connection between a size check and iteration.
+        // The concurrent sets' iterators handle that removal during shutdown.
+        accepted.forEach {runCatching {it.close()}}
+        flows.forEach(::closeFlow)
         handshakes.shutdown();relay.shutdown()
         check(handshakes.awaitTermination(1,TimeUnit.SECONDS)&&relay.awaitTermination(1,TimeUnit.SECONDS)) {"SOCKS-переключатель ещё завершает операции."}
         val owned=synchronized(lock){leases.toList()}
@@ -204,51 +206,118 @@ class CarrierSocksSwitch internal constructor(initialId:String,initial:Endpoint)
         private val probeClock=java.util.concurrent.ScheduledThreadPoolExecutor(1) {task->
             Thread(task,"mcrf-carrier-probe-deadline").apply {isDaemon=true}
         }.apply {removeOnCancelPolicy=true}
+        internal fun connectRequest(host:String,port:Int):ByteArray {
+            require(port in 1..65535)
+            val literal=RouteRules.literal(host.removeSurrounding("[","]"))?.address
+            val address=if(literal==null) {
+                val name=host.toByteArray(Charsets.US_ASCII)
+                require(name.size in 1..255)
+                byteArrayOf(3,name.size.toByte())+name
+            }else byteArrayOf(if(literal.size==4)1 else 4)+literal
+            return byteArrayOf(5,1,0)+address+byteArrayOf((port ushr 8).toByte(),port.toByte())
+        }
+
         /** Candidate preflight goes through that carrier's authenticated SOCKS, never directly. */
-        fun probe(carrier:NativeCarrier,url:String,timeout:Int):Long=try{
-            val uri=java.net.URI(url);require(uri.scheme=="https"&&uri.host!=null&&uri.userInfo==null&&url.length<=4096)
+        fun probe(carrier:NativeCarrier,url:String,timeout:Int,requireSuccessfulHttp:Boolean=false,onStages:((String)->Unit)?=null):Long =
+            probe(Endpoint.native(carrier),url,timeout,requireSuccessfulHttp,onStages=onStages)
+
+        internal fun probe(carrier:Endpoint,url:String,timeout:Int,requireSuccessfulHttp:Boolean=false,
+                           socketFactory:javax.net.ssl.SSLSocketFactory?=null,onStages:((String)->Unit)?=null):Long {
             val began=System.nanoTime()
-            java.net.Socket().use {raw->
-                val expiry=probeClock.schedule({runCatching {raw.close()};Unit},timeout.toLong(),TimeUnit.MILLISECONDS)
-                try{
-                raw.connect(InetSocketAddress("127.0.0.1",carrier.port),timeout);raw.soTimeout=timeout
-                val input=DataInputStream(raw.getInputStream());val output=raw.getOutputStream()
-                authenticate(input,output,carrier.username,carrier.password)
-                val host=uri.host.toByteArray(Charsets.US_ASCII);require(host.size in 1..255)
-                val remotePort=if(uri.port<0)443 else uri.port;require(remotePort in 1..65535)
-                output.write(byteArrayOf(5,1,0,3,host.size.toByte())+host+byteArrayOf((remotePort ushr 8).toByte(),remotePort.toByte()))
-                val reply=ByteArray(4).also(input::readFully)
-                require(reply[0].toInt()==5&&reply[1].toInt()==0&&reply[2].toInt()==0)
-                address(input,reply[3].toInt());input.readUnsignedShort()
-                val ssl=(javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory)
-                    .createSocket(raw,uri.host,remotePort,true) as javax.net.ssl.SSLSocket
-                ssl.use {
-                    it.soTimeout=timeout
-                    it.sslParameters=it.sslParameters.apply {endpointIdentificationAlgorithm="HTTPS"}
-                    it.startHandshake()
-                    val path=uri.rawPath.orEmpty().ifBlank {"/"}+(uri.rawQuery?.let {query->"?"+query}?:"")
-                    require(path.none {c->c=='\r'||c=='\n'})
-                    it.outputStream.write(("HEAD "+path+" HTTP/1.1\r\nHost: "+uri.host+"\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
-                    val line=StringBuilder()
-                    var ended=false
-                    while(line.length<512){
-                        val next=it.inputStream.read();require(next>=0)
-                        if(next==10){ended=true;break}
-                        line.append(next.toChar())
-                    }
-                    require(ended)
-                    val code=Regex("^HTTP/[0-9.]+ ([0-9]{3})(?: |\\r|$)").find(line.toString())?.groupValues?.get(1)?.toIntOrNull()
-                    require(code!=null&&code in 100..599)
+            var stage="адрес проверки"
+            return try {
+                val uri=java.net.URI(url);require(uri.scheme=="https"&&uri.host!=null&&uri.userInfo==null&&url.length<=4096)
+                stage="локальный SOCKS"
+                java.net.Socket().use {raw->
+                    val expiry=probeClock.schedule({runCatching {raw.close()};Unit},timeout.toLong(),TimeUnit.MILLISECONDS)
+                    try{
+                        raw.tcpNoDelay=true
+                        raw.connect(InetSocketAddress("127.0.0.1",carrier.port),timeout);raw.soTimeout=timeout
+                        val input=DataInputStream(raw.getInputStream());val output=raw.getOutputStream()
+                        stage="авторизация SOCKS"
+                        authenticate(input,output,carrier.username,carrier.password)
+                        stage="SOCKS CONNECT"
+                        val remotePort=if(uri.port<0)443 else uri.port
+                        output.write(connectRequest(uri.host,remotePort))
+                        val reply=ByteArray(4).also(input::readFully)
+                        require(reply[0].toInt()==5&&reply[1].toInt()==0&&reply[2].toInt()==0)
+                        address(input,reply[3].toInt());input.readUnsignedShort()
+                        val socksReady=System.nanoTime()
+                        stage="TLS после SOCKS CONNECT"
+                        val ssl=(socketFactory?:javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory)
+                            .createSocket(raw,uri.host,remotePort,true) as javax.net.ssl.SSLSocket
+                        ssl.use {
+                            it.soTimeout=timeout
+                            it.sslParameters=it.sslParameters.apply {endpointIdentificationAlgorithm="HTTPS"}
+                            it.startHandshake()
+                            val tlsReady=System.nanoTime()
+                            stage="HTTP после TLS"
+                            val path=uri.rawPath.orEmpty().ifBlank {"/"}+(uri.rawQuery?.let {query->"?"+query}?:"")
+                            require(path.none {c->c=='\r'||c=='\n'})
+                            val authority=if(remotePort==443)uri.host else "${uri.host}:$remotePort"
+                            it.outputStream.write(("HEAD "+path+" HTTP/1.1\r\nHost: "+authority+"\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
+                            val code=readFinalHttpStatus(it.inputStream)
+                            val responseReady=System.nanoTime()
+                            onStages?.invoke("SOCKS CONNECT: ${TimeUnit.NANOSECONDS.toMillis(socksReady-began)} мс · TLS: ${TimeUnit.NANOSECONDS.toMillis(tlsReady-socksReady)} мс · HTTP $code: ${TimeUnit.NANOSECONDS.toMillis(responseReady-tlsReady)} мс")
+                            if (requireSuccessfulHttp && code !in 200..399) return -1L
+                        }
+                    }finally{expiry.cancel(false)}
                 }
-                }finally{expiry.cancel(false)}
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began)
+            } catch (_:Exception) {
+                onStages?.invoke("Сбой проверки на этапе «$stage» · ${TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began)} мс")
+                -1L
             }
-            TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-began)
-        }catch(_:Exception){-1L}
+        }
+        private val probeHttpStatus = Regex("^HTTP/[0-9.]+ ([0-9]{3})(?: |$)")
+
+        internal fun readFinalHttpStatus(input: java.io.InputStream): Int {
+            var remaining=8192
+            fun readLine():String {
+                val line=StringBuilder()
+                while(line.length<512 && remaining>0){
+                    remaining--
+                    val next=input.read()
+                    require(next>=0)
+                    if(next==10)return line.toString().removeSuffix("\r")
+                    line.append(next.toChar())
+                }
+                throw IOException("Invalid HTTP response headers")
+            }
+            repeat(9){
+                val code=probeHttpStatus.find(readLine())?.groupValues?.get(1)?.toIntOrNull()
+                require(code!=null&&code in 100..599&&code!=101)
+                if(code>=200)return code
+                // Expect the final status after interim headers such as 103 Early Hints.
+                while(readLine().isNotEmpty())Unit
+            }
+            throw IOException("Missing final HTTP status")
+        }
+
         private fun address(input:DataInputStream,type:Int):ByteArray=when(type){
             1->ByteArray(4).also(input::readFully)
             4->ByteArray(16).also(input::readFully)
             3->{val count=input.readUnsignedByte();require(count>0);byteArrayOf(count.toByte())+ByteArray(count).also(input::readFully)}
             else->throw IOException("SOCKS_ADDRESS")
+        }
+        /** Exercise only the loopback association. No user or upstream datagram is sent. */
+        internal fun requireOwnedUdpAssociation(port:Int,user:String,password:String) {
+            val loopback=InetAddress.getByAddress(byteArrayOf(127,0,0,1))
+            val supported=runCatching {
+                java.net.DatagramSocket(InetSocketAddress(loopback,0)).use {datagram->
+                    java.net.Socket().use {control->
+                        control.connect(InetSocketAddress(loopback,port),1000)
+                        control.soTimeout=1000
+                        val input=DataInputStream(control.getInputStream());val output=control.getOutputStream()
+                        authenticate(input,output,user,password)
+                        val source=datagram.localPort
+                        output.write(byteArrayOf(5,3,0,1)+loopback.address+byteArrayOf((source ushr 8).toByte(),source.toByte()))
+                        require(input.readUnsignedByte()==5&&input.readUnsignedByte()==0&&input.readUnsignedByte()==0&&input.readUnsignedByte()==1)
+                        require(address(input,1).contentEquals(loopback.address)&&input.readUnsignedShort() in 1..65535)
+                    }
+                }
+            }.isSuccess
+            require(supported) {"Сервер входа не открыл локальный UDP-канал для цепочки WG/AWG."}
         }
         private fun authenticate(input:DataInputStream,output:java.io.OutputStream,user:String,password:String){
             output.write(byteArrayOf(5,1,2));require(input.readUnsignedByte()==5&&input.readUnsignedByte()==2)

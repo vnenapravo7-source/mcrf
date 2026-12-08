@@ -20,7 +20,7 @@ class RoutingDefaultsForm(private val activity: MainActivity, private val body: 
         body.addView(text(hint, 12, Loft.MUTED), space(0, 8))
     }
     fun input(key: String, title: String, hint: String, number: Boolean = false) = with(activity) {
-        val edit = editor(hint).apply { setText(state.optString(key)); if (number) inputType = android.text.InputType.TYPE_CLASS_NUMBER }
+        val edit = editor(hint).apply { tag="routing-setting.$key"; setText(state.optString(key)); if (number) inputType = android.text.InputType.TYPE_CLASS_NUMBER }
         body.addView(field(title, edit)); body.addView(text(hint, 12, Loft.MUTED), space(0, 8))
         edit.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -29,6 +29,6 @@ class RoutingDefaultsForm(private val activity: MainActivity, private val body: 
         })
     }
     fun choice(key: String, title: String, values: Array<String>, labels: Array<String>) = with(activity) {
-        body.addView(field(title, picker(labels, values.indexOf(state.optString(key))).apply { onItemSelectedListener = selectedListener { i -> if (state.optString(key) != values[i]) { state.put(key, values[i]); schedule() } } }))
+        body.addView(field(title, picker(labels, values.indexOf(state.optString(key))).apply { tag="routing-setting.$key"; onItemSelectedListener = selectedListener { i -> if (state.optString(key) != values[i]) { state.put(key, values[i]); schedule() } } }))
     }
 }

@@ -17,6 +17,7 @@ internal object WdttMasqueUi {
     }
     fun view(activity:MainActivity):View=with(activity) {
         card().apply {
+            tag="wdtt-masque-settings"
             addView(text("Резерв MASQUE · WDTT",18,Loft.INK),space(0,12))
             val enabled=Switch(this@with).apply {text="Разрешить Cloudflare MASQUE";setTextColor(Loft.INK);isChecked=WdttMasqueStore.accepted(this@with)}
             addView(enabled,space(0,8))

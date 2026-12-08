@@ -1,7 +1,7 @@
 package org.mcrf.client
 
 /** A fresh private nonce plus OS-verified root, not an arbitrary PID from logs.
- * This proof NEVER authorizes signalling/killing a process group. */
+ * Destructive retirement must repeat owned() against the still-live root. */
 internal object CarrierProcessGroupProof {
     const val PREFIX="MCRF_PROCESS_GROUP_V1|"
     data class Root(val pid:Int,val parent:Int,val group:Int,val birth:String)

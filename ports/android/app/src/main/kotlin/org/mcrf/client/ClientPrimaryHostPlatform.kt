@@ -14,7 +14,6 @@ import android.os.SystemClock
 import android.system.OsConstants
 import java.io.IOException
 import java.net.InetSocketAddress
-import java.net.Inet6Address
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -44,7 +43,17 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
     private val dnsCallbacks = DrainingCallbackExecutor(dnsWorker)
     private val retirementWorker = Executors.newSingleThreadScheduledExecutor()
 
-    protected open fun onUnderlyingNetworkChanged(network: Network?) = Unit
+    protected open fun onUnderlyingNetworkChanged(network: Network?, identityChanged: Boolean, directIpv4: Boolean?) = Unit
+    /** Owner lookup is metadata, not confirmation of a chosen route or successful transfer. */
+    protected open fun onConnectionObserved(generation:Long, query:Platform.ConnectionQuery,
+                                              owner:Platform.ConnectionOwner?) = Unit
+    protected open fun admitsConnectionOwner(owner:Platform.ConnectionOwner):Boolean = true
+    protected open fun vpnOwnerIsolationRequired():Boolean = false
+    protected open fun vpnOwnerIsolationFor(descriptor:ParcelFileDescriptor):Boolean = vpnOwnerIsolationRequired()
+    protected open fun onDnsObserved(generation:Long,uid:Int,domain:String,ip:String,ttlMs:Long) = Unit
+    protected open fun onRouteObserved(generation:Long,query:Platform.ConnectionQuery,owner:Platform.ConnectionOwner,domain:String?,tunneled:Boolean)=Unit
+    /** Raw bytes stay on the resolver callback stack. Subscribers retain only validated DNS metadata. */
+    protected open fun onDnsExchangeObserved(generation:Long,query:ByteArray,reply:ByteArray) = Unit
 
     override fun onCreate() {
         super.onCreate()
@@ -68,6 +77,26 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
             closeFd(old)
             if (vpnMode) try { setUnderlyingNetworks(null) } catch (_: SecurityException) { }
         }
+    }
+
+    /** Borrow only an exactly matching retained capture plan. The service must
+     * separately admit its Builder policy (UID bypass, metering and network).
+     * HostRun remains the sole publisher/owner of this descriptor. */
+    protected fun matchingRetainedTun(plan:Platform.TunPlan):ParcelFileDescriptor? = synchronized(stateLock) {
+        val old=tunnel?:return@synchronized null
+        val saved=retainedTunPlan?.takeIf {it.first===old}?.second?:return@synchronized null
+        old.takeIf {it.fd>=0&&ClientPrimaryRuntimeWire.encodeTunPlan(saved)==ClientPrimaryRuntimeWire.encodeTunPlan(plan)}
+    }
+
+    /** A bounded, synchronous DNS check can borrow this run's physical sockets
+     * without publishing a new generation or retiring the working VPN. */
+    internal fun <T> withLiveBootstrap(policy:ServerBootstrapPolicy,stopping:()->Boolean,
+                                      check:(ServerBootstrapResolver)->T):T? {
+        val run=active?.takeIf {it.live()}?:return null
+        val physical=underlying?:return null
+        return ServerBootstrapResolver(this,policy,run,run.generation,{underlying?.networkHandle},
+            allowAuxiliaryCore=false,observeParentClose=false,
+            stopping={stopping()||!run.live()||underlying!=physical}).use(check)
     }
 
     /** A carrier cannot bootstrap through the retired ordinary TUN that captures our UID.
@@ -129,9 +158,10 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
         private val createTun: (Platform.TunPlan) -> ParcelFileDescriptor,
         private val reportTraffic: (Long, Long) -> Unit,
         private val protectSockets:Boolean
-    ) : Platform, ClientPrimaryPlatformLifetime {
+    ) : Platform, ClientPrimaryPlatformLifetime, ObservedDnsMetadata, ObservedRouteMetadata {
         @Volatile private var closed = false
         private var tunClaimed = false
+        @Volatile private var establishedTun:ParcelFileDescriptor?=null
         private var defaultListener: Platform.DefaultListener? = null
         private val networks = linkedMapOf<Network, LinkProperties>()
         private var monitor: ConnectivityManager.NetworkCallback? = null
@@ -139,6 +169,7 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
         private val closeActions = ArrayList<() -> Unit>()
         private val dnsLock = Any()
         private val dnsGate = ClientPrimaryRuntimeDnsGate(generation)
+        private val dnsPath = PhysicalDnsPath<ResolverAttachment>()
         private val pendingDns = HashMap<Long, DnsJob>()
         // Read-only DEBUG evidence of this run's actual successful callback path.
         // Never increment at START or for a rejected/stale/partly bound socket.
@@ -174,9 +205,11 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
                 monitor = null
                 defaultListener = null
                 networks.clear()
+                dnsPath.select(null)
                 if (active === this) {
                     active = null
                     underlying = null
+                    underlyingDirectIpv4 = null
                 }
                 actions = closeActions.toList()
                 closeActions.clear()
@@ -221,11 +254,8 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
             publish(update)
         }
 
-        private fun physical(network: Network): Boolean {
-            val caps = connectivity.getNetworkCapabilities(network) ?: return false
-            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        }
+        private fun physical(network: Network): Boolean =
+            PhysicalNetworkSelection.isPhysical(connectivity.getNetworkCapabilities(network))
 
         private fun physicalNetwork(): Network = synchronized(stateLock) {
             checkLive(generation)
@@ -245,36 +275,38 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
 
         /** Called under stateLock, matching CorePlatform's active/validated/transport preference. */
         private fun selectUnderlying(): NetworkUpdate {
-            val selected = connectivity.activeNetwork?.takeIf { networks.containsKey(it) }
-                ?: networks.keys.maxByOrNull { network ->
-                    val caps = connectivity.getNetworkCapabilities(network)
-                    (if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) 100 else 0) + when {
-                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> 20
-                        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 10
-                        else -> 0
-                    }
-                }
-            val directIpv4=networks[selected]?.routes?.none {it.isDefaultRoute&&it.destination.address is Inet6Address}
-            // Same Wi-Fi identity can gain/lose its IPv6 default route. Treat that
-            // family change as a real network update, not a repeated initial callback.
-            val changed = underlying != selected || underlyingDirectIpv4 != directIpv4
+            val selected = PhysicalNetworkSelection.choose(connectivity,networks.keys)
+            val link=networks[selected]
+            val directIpv4=link?.let(DirectDnsNetwork::ipv4Only)
+            dnsPath.select(if (selected != null && link != null && directIpv4 != null)
+                ResolverAttachment(selected,link.dnsServers.toList(),link.isPrivateDnsActive,link.privateDnsServerName,directIpv4)
+                else null)
+            // The published snapshot includes family changes on the same Wi-Fi network.
             underlyingDirectIpv4=directIpv4
             underlying = selected
             if (vpnMode) try { setUnderlyingNetworks(selected?.let { arrayOf(it) }) } catch (_: SecurityException) { }
             val name = networks[selected]?.interfaceName.orEmpty()
             val index = try { java.net.NetworkInterface.getByName(name)?.index ?: 0 } catch (_: Exception) { 0 }
             val caps = selected?.let(connectivity::getNetworkCapabilities)
-            return NetworkUpdate(selected, changed, Platform.DefaultInterface(name, index.coerceAtLeast(0),
+            return NetworkUpdate(selected, directIpv4, Platform.DefaultInterface(name, index.coerceAtLeast(0),
                 caps != null && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), false), defaultListener)
         }
 
+        private var publishedNetwork: Network? = null
+        private var publishedDirectIpv4: Boolean? = null
+
         private fun publish(update: NetworkUpdate) {
-            synchronized(stateLock) {
-                if (!live() || underlying != update.network) return
+            val identityChanged = synchronized(stateLock) {
+                if (!live() || underlying != update.network || underlyingDirectIpv4 != update.directIpv4) return
                 // The transport listener only enqueues a bounded callback; it performs no IPC here.
                 if (defaultListener === update.listener) update.listener?.update(generation, update.value)
+                val changedNetwork = publishedNetwork != update.network
+                if (!changedNetwork && publishedDirectIpv4 == update.directIpv4) return
+                publishedNetwork = update.network
+                publishedDirectIpv4 = update.directIpv4
+                changedNetwork
             }
-            if (update.changed && live()) onUnderlyingNetworkChanged(update.network)
+            if (live()) onUnderlyingNetworkChanged(update.network, identityChanged, update.directIpv4)
         }
 
         override fun startDefaultMonitor(generation: Long, listener: Platform.DefaultListener) {
@@ -306,15 +338,21 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
                 tunClaimed = true
                 // Serialize Builder/establish with retirement and the next run: a late
                 // callback may not replace a VPN belonging to a newer generation.
+                val previous=tunnel
                 val candidate = createTun(plan)
                 val network = underlying
                 if (!live() || network == null || !physical(network)) {
-                    if (tunnel === candidate) tunnel = null
-                    closeFd(candidate)
+                    // A cancelled adoption must not consume the retained host
+                    // TUN while retirement still uses it to keep capture closed.
+                    if(candidate!==previous) {
+                        if (tunnel === candidate) tunnel = null
+                        closeFd(candidate)
+                    }
                     throw IOException("PLATFORM_RETIRED")
                 }
                 val old = tunnel?.takeUnless { it === candidate }
                 tunnel = candidate
+                establishedTun = candidate
                 retainedTunPlan = candidate to immutablePlan
                 closeFd(old)
                 candidate.fd
@@ -365,18 +403,55 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
             if (query.source.length > 128 || query.destination.length > 128) throw IOException("PLATFORM_OWNER_ADDRESS")
             val source = InetSocketAddress(InetAddresses.parseNumericAddress(query.source), query.sourcePort)
             val destination = InetSocketAddress(InetAddresses.parseNumericAddress(query.destination), query.destinationPort)
-            val uid = connectivity.getConnectionOwnerUid(query.protocol, source, destination)
-            if (uid < 0) throw IOException("PLATFORM_OWNER_MISSING")
+            val uid = try { connectivity.getConnectionOwnerUid(query.protocol, source, destination) }
+            catch (error: Exception) {
+                checkLive(generation)
+                runCatching { onConnectionObserved(generation,query,null) }
+                throw error
+            }
+            if (uid < 0) {
+                checkLive(generation)
+                runCatching { onConnectionObserved(generation,query,null) }
+                throw IOException("PLATFORM_OWNER_MISSING")
+            }
             val owner = Platform.ConnectionOwner(uid, packageManager.getPackagesForUid(uid)?.toList().orEmpty())
             if(connectivity.getConnectionOwnerUid(query.protocol,source,destination)!=uid||
                 packageManager.getPackagesForUid(uid)?.toSet().orEmpty()!=owner.packageNames.toSet())throw IOException("PLATFORM_OWNER_CHANGED")
             checkLive(generation)
+            if(!admitsConnectionOwner(owner)) {
+                runCatching { onConnectionObserved(generation,query,null) }
+                throw IOException("PLATFORM_OWNER_OUTSIDE_VPN_SCOPE")
+            }
+            runCatching { onConnectionObserved(generation,query,owner) }
             return owner
+        }
+
+        override fun observedDns(generation:Long,query:Platform.ConnectionQuery,uid:Int,domain:String,
+                                 ip:String,ttlMs:Long,observedElapsed:Long) {
+            checkLive(generation)
+            val age=SystemClock.elapsedRealtime()-observedElapsed
+            require(query.destinationPort==53&&uid>=0&&ttlMs in 1..5_000&&age in 0 until ttlMs)
+            // A worker's claimed UID is never accepted without a fresh Android owner lookup.
+            require(connectionOwner(generation,query).uid==uid)
+            checkLive(generation)
+            onDnsObserved(generation,uid,domain,ip,ttlMs-age)
+        }
+        override fun observedRoute(generation:Long,query:Platform.ConnectionQuery,uid:Int,domain:String?,tunneled:Boolean){
+            checkLive(generation)
+            require(query.protocol in setOf(6,17)&&query.sourcePort in 1..65535&&query.destinationPort in 1..65535)
+            val host=domain?.let {TrafficDomainAttribution.canonicalHost(it)?:throw IOException("PLATFORM_ROUTE_DOMAIN")}
+            val owner=connectionOwner(generation,query)
+            require(owner.uid==uid)
+            checkLive(generation)
+            onRouteObserved(generation,query,owner,host,tunneled)
         }
 
         override fun exchangeDns(generation: Long, query: Platform.DnsQuery): Platform.DnsReply {
             checkLive(generation)
-            val network = try { physicalNetwork() } catch (_: IOException) { null }
+            val path = synchronized(stateLock) {
+                checkLive(generation)
+                dnsPath.current?.takeIf { physical(it.value.network) }
+            }
             val job: DnsJob
             val expired = ArrayList<DnsJob>()
             try { synchronized(dnsLock) {
@@ -404,13 +479,13 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
                         else -> OsConstants.EAGAIN
                     })
                 }
-                job = DnsJob(admitted.ticket)
+                job = DnsJob(admitted.ticket, path)
                 pendingDns[query.requestId] = job
-                if (network == null) finishDns(job, dnsError(OsConstants.ENETUNREACH))
+                if (path == null || !dnsPath.isCurrent(path)) finishDns(job, dnsError(OsConstants.ENETUNREACH))
                 else try {
                     // Admission, cancellation tombstone and dispatch share this lock. In
                     // particular, cancel-before-exchange can never dispatch resolver work.
-                    DnsResolver.getInstance().rawQuery(network, query.packet(), DnsResolver.FLAG_NO_RETRY,
+                    DnsResolver.getInstance().rawQuery(path.value.network, query.packet(), DnsResolver.FLAG_NO_RETRY,
                         dnsCallbacks, job.cancel, object : DnsResolver.Callback<ByteArray> {
                             override fun onAnswer(answer: ByteArray, rcode: Int) {
                                 val reply = try { Platform.DnsReply(answer, 0, rcode) } catch (_: IllegalArgumentException) { dnsError(OsConstants.EIO) }
@@ -433,7 +508,13 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
                 terminateDns(job, OsConstants.EINTR)
                 Thread.currentThread().interrupt()
             }
-            return job.reply ?: dnsError(OsConstants.ECANCELED)
+            val reply = job.reply ?: dnsError(OsConstants.ECANCELED)
+            if (reply.errno == 0) {
+                if (!live()) return dnsError(OsConstants.ECANCELED)
+                if (!dnsPath.isCurrent(job.path)) return dnsError(OsConstants.ENETUNREACH)
+                runCatching { onDnsExchangeObserved(generation, query.packet(), reply.packet()) }
+            }
+            return reply
         }
 
         private fun finishDns(job: DnsJob, reply: Platform.DnsReply): Boolean = synchronized(dnsLock) {
@@ -441,10 +522,15 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
             val result = dnsGate.complete(job.ticket, SystemClock.elapsedRealtime())
             pendingDns.remove(job.ticket.requestId)
             val accepted = result == ClientPrimaryRuntimeDnsGate.CompletionResult.COMPLETED && live()
-            job.reply = if (accepted) reply else dnsError(if (result == ClientPrimaryRuntimeDnsGate.CompletionResult.TIMED_OUT)
-                OsConstants.ETIMEDOUT else OsConstants.ECANCELED)
+            val currentPath = dnsPath.isCurrent(job.path)
+            job.reply = when {
+                !accepted -> dnsError(if (result == ClientPrimaryRuntimeDnsGate.CompletionResult.TIMED_OUT)
+                    OsConstants.ETIMEDOUT else OsConstants.ECANCELED)
+                !currentPath -> dnsError(OsConstants.ENETUNREACH)
+                else -> reply
+            }
             job.done.countDown()
-            accepted
+            accepted && currentPath
         }
 
         private fun terminateDns(job: DnsJob, errno: Int) {
@@ -468,6 +554,10 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
         }
 
         override fun features(generation: Long): Platform.Features { checkLive(generation); return FEATURES }
+        override fun requiresVpnOwnerIsolation(generation:Long):Boolean {
+            checkLive(generation)
+            return establishedTun?.let(::vpnOwnerIsolationFor)?:vpnOwnerIsolationRequired()
+        }
         override fun wifiState(generation: Long): Platform.WifiState { checkLive(generation); return Platform.WifiState("", "") }
         override fun clearDnsCache(generation: Long) { checkLive(generation) }
         override fun notification(generation: Long, notice: Platform.Notice) { checkLive(generation) }
@@ -485,10 +575,18 @@ abstract class ClientPrimaryHostPlatform : VpnService() {
         }
     }
 
-    private data class NetworkUpdate(val network: Network?, val changed: Boolean,
+    private data class NetworkUpdate(val network: Network?, val directIpv4: Boolean?,
         val value: Platform.DefaultInterface, val listener: Platform.DefaultListener?)
 
-    private class DnsJob(val ticket: ClientPrimaryRuntimeDnsGate.Ticket) {
+    private data class ResolverAttachment(
+        val network: Network,
+        val servers: List<java.net.InetAddress>,
+        val privateDnsActive: Boolean,
+        val privateDnsName: String?,
+        val directIpv4: Boolean
+    )
+
+    private class DnsJob(val ticket: ClientPrimaryRuntimeDnsGate.Ticket, val path: PhysicalDnsPath.Stamp<ResolverAttachment>?) {
         val cancel = CancellationSignal()
         val done = CountDownLatch(1)
         @Volatile var reply: Platform.DnsReply? = null

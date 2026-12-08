@@ -8,16 +8,21 @@ import java.util.*;
  * Every emitted nativeMatch still needs full worker-side semantic validation.
  * Does not touch storage/network, mutate routing, or enable a module capability. */
 public final class SteerGeoProjection {
+    public static final int MAX_SELECTORS=2048;
+    private static final int MAX_MANUAL_SELECTORS=64;
     private SteerGeoProjection() {}
     public static final class Plan {
-        private final String rows, selectors;
+        private final String rows;
+        private final List<String> selectors;
         public final Set<Integer> neededSelectors;
-        private Plan(JSONArray rows, JSONArray selectors, Set<Integer> needed) {
-            this.rows=rows.toString();this.selectors=selectors.toString();
+        private Plan(JSONArray rows, JSONArray selectors, Set<Integer> needed) throws JSONException {
+            this.rows=rows.toString();
+            this.selectors=new ArrayList<>(selectors.length());
+            for(int i=0;i<selectors.length();i++)this.selectors.add(selectors.getJSONObject(i).toString());
             neededSelectors=Collections.unmodifiableSet(new LinkedHashSet<>(needed));
         }
         public JSONArray rules() throws JSONException { return new JSONArray(rows); }
-        public JSONObject selector(int index) throws JSONException { return new JSONArray(selectors).getJSONObject(index); }
+        public JSONObject selector(int index) throws JSONException { return new JSONObject(selectors.get(index)); }
     }
     private static void require(boolean ok,String message) {
         if(!ok)throw new IllegalArgumentException(message);
@@ -43,11 +48,15 @@ public final class SteerGeoProjection {
             require("https".equals(uri.getScheme())&&uri.getHost()!=null&&uri.getRawUserInfo()==null&&uri.getRawFragment()==null,"HTTPS Geo source required");
         }catch(java.net.URISyntaxException bad){throw new IllegalArgumentException("Invalid Geo URL",bad);}
     }
+    static int selectorIndex(String tag) {
+        if(!tag.matches("mcrf-geo-(?:0|[1-9][0-9]{0,3})"))return -1;
+        int index=Integer.parseInt(tag.substring(9));
+        return index<MAX_SELECTORS?index:-1;
+    }
     private static int reference(Object value,int count,boolean geoOnly) {
         require(value instanceof String,"Geo reference string required");String tag=(String)value;
         if(!geoOnly&&!tag.startsWith("mcrf-geo-"))return -1;
-        require(tag.matches("mcrf-geo-(?:0|[1-9][0-9]?)"),"Unbound Geo reference");
-        int id=Integer.parseInt(tag.substring(9));require(id<count,"Geo reference outside selector snapshot");return id;
+        int id=selectorIndex(tag);require(id>=0&&id<count,"Geo reference outside selector snapshot");return id;
     }
     // Used only to find dependencies. Preserving a key does NOT mean supporting
     // its matching semantics. The adapter/worker must reject unknown conditions.
@@ -55,7 +64,7 @@ public final class SteerGeoProjection {
         require(depth<=16&&++nodes[0]<=4096,"Geo reference tree bound");
         if(match.has("rule_set")){
             Object raw=match.get("rule_set");JSONArray tags=raw instanceof String?new JSONArray().put(raw):match.optJSONArray("rule_set");
-            require(tags!=null&&tags.length()>0&&tags.length()<=4096&&nodes[1]<=4096-tags.length(),"Geo reference list bound");nodes[1]+=tags.length();
+            require(tags!=null&&tags.length()>0&&tags.length()<=64&&nodes[1]<=4096-tags.length(),"Geo reference list bound");nodes[1]+=tags.length();
             for(int i=0;i<tags.length();i++){int id=reference(tags.get(i),count,geoOnly);if(id>=0)found.add(id);}
         }
         if(match.has("rules")){
@@ -74,16 +83,24 @@ public final class SteerGeoProjection {
         JSONObject state=new JSONObject(original.toString());JSONArray user=state.getJSONArray("rules");
         require(user.length()<=1024,"Geo user rule bound");JSONObject geo=state.optJSONObject("geoData");
         if(geo==null)return new Plan(user,new JSONArray(),Collections.emptySet());
-        fields(geo,"source","geoipUrl","geositeUrl","selectors","providerRules");source(geo);
+        fields(geo,"source","geoipUrl","geositeUrl","selectors","providerRules","cacheNamespace","happDomainStrategy");source(geo);
+        if(geo.has("happDomainStrategy"))require(Arrays.asList("AsIs","IPIfNonMatch","IPOnDemand").contains(text(geo,"happDomainStrategy")),
+            "Invalid Happ domain strategy");
+        if(geo.has("cacheNamespace"))require(text(geo,"cacheNamespace").matches("profile-[a-f0-9]{32}"),"Invalid Geo namespace");
         JSONArray selectors=geo.getJSONArray("selectors"),provider=geo.optJSONArray("providerRules");
-        require(selectors.length()<=64,"Geo selector bound");
+        require(selectors.length()<=MAX_SELECTORS,"Geo selector bound");
         require(!geo.has("providerRules")||provider!=null,"Geo provider rules must be an array");
         if(provider==null)provider=new JSONArray();require(provider.length()<=1024,"Geo provider rule bound");
+        int manualSelectors=0;
         for(int i=0;i<selectors.length();i++){
-            JSONObject s=selectors.getJSONObject(i);fields(s,"kind","code","target","managedRule","bound");
+            JSONObject s=selectors.getJSONObject(i);fields(s,"kind","code","target","managedRule","bound","sourceSettings");
             require(Arrays.asList("geoip","geosite").contains(text(s,"kind")),"Invalid Geo selector kind");
-            require(text(s,"code").matches("[a-zA-Z0-9_-]{1,64}"),"Invalid Geo selector code");
-            target(s);flag(s,"managedRule",false);flag(s,"bound",false);
+            require(GeoSiteSelector.valid(text(s,"kind"),text(s,"code")),"Invalid Geo selector code");
+            if(s.has("sourceSettings")) { JSONObject origin=s.getJSONObject("sourceSettings");fields(origin,"source","geoipUrl","geositeUrl","cacheNamespace");source(origin);
+                if(origin.has("cacheNamespace"))require(text(origin,"cacheNamespace").matches("profile-[a-f0-9]{32}"),"Invalid Geo namespace"); }
+            target(s);
+            boolean managed=flag(s,"managedRule",false),bound=flag(s,"bound",false);
+            if(!managed&&!bound)require(++manualSelectors<=MAX_MANUAL_SELECTORS,"Manual Geo selector bound");
         }
         Set<Integer> userRefs=new LinkedHashSet<>(),allRefs=new LinkedHashSet<>(),providerRefs=new HashSet<>();
         Set<String> ids=new HashSet<>();JSONArray checkedUser=new JSONArray(),checkedProvider=new JSONArray();int[] nodes={0,0};

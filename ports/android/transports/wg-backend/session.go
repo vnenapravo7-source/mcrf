@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sagernet/wireguard-go/conn"
 	"github.com/sagernet/wireguard-go/device"
@@ -22,6 +23,22 @@ type Session struct {
 	mu   sync.Mutex
 	core *device.Device
 	dns *dnsNat
+	live *liveTCP
+}
+
+// The bounded snapshot contains only remote endpoints, never DNS answers,
+// payload, configuration or local socket identity. Empty means unavailable.
+func (s *Session) LiveConnectionRows() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	live := s.live
+	s.mu.Unlock()
+	if live == nil {
+		return ""
+	}
+	return live.snapshot(time.Now())
 }
 
 func protectedBind(protector Protector) (conn.Bind, error) {
@@ -45,6 +62,10 @@ func protectedBind(protector Protector) (conn.Bind, error) {
 // Takes ownership of only the supplied private TUN duplicate and bind, even on failure.
 // Does not expose IpcGet, which includes private keys, nor any control socket.
 func startDevice(tunnel tun.Device, bind conn.Bind, configuration string) (*Session, error) {
+	return startDeviceLogged(tunnel, bind, configuration, nil)
+}
+
+func startDeviceLogged(tunnel tun.Device, bind conn.Bind, configuration string, events NativeEvents) (*Session, error) {
 	if tunnel == nil || bind == nil {
 		if tunnel != nil {
 			_ = tunnel.Close()
@@ -59,7 +80,7 @@ func startDevice(tunnel tun.Device, bind conn.Bind, configuration string) (*Sess
 		_ = bind.Close()
 		return nil, errors.New("WG_CONFIG_REJECTED")
 	}
-	core := device.NewDevice(context.Background(), tunnel, bind, device.NewLogger(device.LogLevelSilent, ""), 1)
+	core := device.NewDevice(context.Background(), tunnel, bind, nativeLogger(events), 1)
 	if err := core.IpcSet(configuration); err != nil {
 		core.Close()
 		return nil, errors.New("WG_CONFIG_REJECTED")
@@ -81,6 +102,7 @@ func (s *Session) Close() {
 	core := s.core
 	s.core = nil
 	dns:=s.dns;s.dns=nil
+	s.live = nil
 	s.mu.Unlock()
 	if dns!=nil{dns.close()}
 	if core != nil {

@@ -55,6 +55,33 @@ try {
         & git apply --recount (Join-Path $PSScriptRoot "$taskKind-mobile.patch")
         if($LASTEXITCODE -ne 0){throw "SWG patch failed: $taskKind"}
         if($taskKind -eq 'qwdtt'){
+            # Keep the shutdown change on the verified WireGuard dependency
+            # in this independent source snapshot.
+            $taskWireGuard='golang.zx2c4.com/wireguard@v0.0.0-20260522210424-ecfc5a8d5446'
+            $taskNetstackInput=Join-Path $env:GOPATH "pkg/mod/$taskWireGuard/tun/netstack/tun.go"
+            if(!(Test-Path -LiteralPath $taskNetstackInput) -and !($PrepareP2 -or $PrepareExpansion)){
+                Push-Location (Join-Path $taskSource 'qwdtt')
+                try {
+                    & $taskGo mod download $taskWireGuard
+                    if($LASTEXITCODE -ne 0){throw 'QWDTT WireGuard dependency download failed'}
+                }finally {Pop-Location}
+            }
+            if((Get-FileHash -LiteralPath $taskNetstackInput).Hash -ne '593BFB8DF9BE328926E2BF245EE8A48290A8A5480100C80002A380FFE7F08453'){
+                throw 'Reviewed QWDTT WireGuard netstack input changed'
+            }
+            $taskNetstackSource=Join-Path $taskSource 'qwdtt/internal/mcrfnetstack'
+            New-Item -ItemType Directory -Path $taskNetstackSource | Out-Null
+            Copy-Item -LiteralPath $taskNetstackInput -Destination (Join-Path $taskNetstackSource 'tun.go')
+            & git apply --recount (Join-Path $PSScriptRoot 'qwdtt-netstack-stop.patch')
+            if($LASTEXITCODE -ne 0){throw 'QWDTT netstack shutdown patch failed'}
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_netstack_stop_test.go') -Destination $taskNetstackSource
+            foreach($taskNetstackCaller in @('raw_netstack.go','socks_wg.go','socks5.go','bridge_test.go')){
+                $taskCaller=Join-Path $taskSource "qwdtt/$taskNetstackCaller"
+                $taskCode=[IO.File]::ReadAllText($taskCaller)
+                $taskNetstackImport='"golang.zx2c4.com/wireguard/tun/netstack"'
+                if(!$taskCode.Contains($taskNetstackImport)){throw 'QWDTT netstack caller changed'}
+                [IO.File]::WriteAllText($taskCaller,$taskCode.Replace($taskNetstackImport,'"wg-turn-client/internal/mcrfnetstack"'))
+            }
             & python $taskCaptchaAdapter (Join-Path $taskSource 'qwdtt')
             if($LASTEXITCODE -ne 0){throw 'SWG captcha adaptation failed'}
             & git apply --recount (Join-Path $PSScriptRoot 'qwdtt-captcha.patch')
@@ -71,6 +98,7 @@ try {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_captcha_test.go') -Destination (Join-Path $taskSource 'qwdtt/mcrf_captcha_test.go') -Force
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_probe_test.go') -Destination (Join-Path $taskSource 'qwdtt/mcrf_probe_test.go') -Force
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_qwdtt_test.go') -Destination (Join-Path $taskSource 'qwdtt/mcrf_qwdtt_test.go') -Force
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_qwdtt_bootstrap_test.go') -Destination (Join-Path $taskSource 'qwdtt/mcrf_qwdtt_bootstrap_test.go') -Force
             if($Csqtt25HostTest -or ($PrepareP2 -and $P2SourceKind -ceq 'csqtt25') -or ($PrepareExpansion -and $ExpansionKind -ceq 'csqtt25')){
                 & git apply --recount (Join-Path $PSScriptRoot 'csqtt25-bridge.patch')
                 if($LASTEXITCODE -ne 0){throw 'Separate CSQTT 2.5 bridge patch failed'}
@@ -82,6 +110,8 @@ try {
             }
             & git apply --recount (Join-Path $PSScriptRoot 'csqtt-process-group.patch')
             if($LASTEXITCODE -ne 0){throw 'CSQTT exact-owned process-group handshake patch failed'}
+            & git apply --recount (Join-Path $PSScriptRoot 'csqtt-existing-call.patch')
+            if($LASTEXITCODE -ne 0){throw 'CSQTT private VK account bridge patch failed'}
             & git apply --recount (Join-Path $PSScriptRoot 'csqtt-failure-detail.patch')
             if($LASTEXITCODE -ne 0){throw 'CSQTT sanitized child failure forwarding patch failed'}
             & git apply --recount (Join-Path $PSScriptRoot 'csqtt-tunnel-frame.patch')
@@ -97,11 +127,19 @@ try {
         }else{
             & git apply --recount (Join-Path $PSScriptRoot 'wdtt-address-family.patch')
             if($LASTEXITCODE -ne 0){throw 'WDTT dual-family SOCKS patch failed'}
+            & git apply --recount (Join-Path $PSScriptRoot 'wdtt-keepalive-compat.patch')
+            if($LASTEXITCODE -ne 0){throw 'WDTT keepalive compatibility patch failed'}
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_wdtt.go') -Destination (Join-Path $taskSource 'go_client/mcrf_wdtt.go') -Force
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_wdtt_test.go') -Destination (Join-Path $taskSource 'go_client/mcrf_wdtt_test.go') -Force
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_wdtt_family_test.go') -Destination (Join-Path $taskSource 'go_client/mcrf_wdtt_family_test.go')
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'mcrf_wdtt_keepalive_test.go') -Destination (Join-Path $taskSource 'go_client/mcrf_wdtt_keepalive_test.go')
         }
     }finally{Pop-Location}
+    # Canonical producer inputs include P3; retained snapshots are immutable.
+    # This executes only while creating this run's independent source module.
+    $taskPerformanceModule=Join-Path $taskSource $(if($taskKind -ceq 'wdtt'){'go_client'}else{'qwdtt'})
+    $taskPerformanceKind=if($PrepareExpansion){$ExpansionKind}elseif($PrepareP2){$P2SourceKind}elseif($Csqtt25HostTest){'csqtt25'}elseif($CaptchaHostTest){'csqtt'}else{$taskKind}
+    & (Join-Path $PSScriptRoot 'performance/Apply-PerformanceSource.ps1') -ModuleSource $taskPerformanceModule -Kind $taskPerformanceKind -CanonicalProducer
     if($PrepareP2 -or $PrepareExpansion){
         $taskPreparedModule=Join-Path $taskSource $(if($taskKind -ceq 'wdtt'){'go_client'}else{'qwdtt'})
         $taskPreparedInputs=@(Get-ChildItem -LiteralPath $taskPreparedModule -Recurse -File|Where-Object {$_.Extension -eq '.go' -or $_.Name -in @('go.mod','go.sum')}|Sort-Object FullName|ForEach-Object {
