@@ -51,7 +51,7 @@ VPN и прокси для Android с гибкой маршрутизацией 
 
 | Запуск и серверы | Российские приложения и маршруты | Оформление |
 | --- | --- | --- |
-| <img src="docs/screenshots/android-startup-full.gif" alt="Запуск приложения и выбор сервера" width="260"> | <img src="docs/screenshots/android-ruapp-full.gif" alt="Предупреждение о российских приложениях и настройка маршрутов" width="260"> | <img src="docs/screenshots/android-appearance-full.gif" alt="Настройки оформления" width="260"> |
+| <img src="docs/screenshots/android-ruapp-full.gif" alt="Предупреждение о российских приложениях и настройка маршрутов" width="260"> | <img src="docs/screenshots/android-appearance-full.gif" alt="Настройки оформления" width="260"> |
 
 ## Версия для ПК
 
