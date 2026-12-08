@@ -29,6 +29,22 @@ class BackupProductionSectionsTest {
             source.keys().forEach { key -> assertEquals(source.getJSONObject(key).toString(),restored.getJSONObject(key).toString()) }
         } finally { plain.fill(0); encrypted.fill(0); password.fill('\u0000') }
     }
+    @Test fun productionSchemaValidatesPersistedSettingsWithoutApplicationStartup() {
+        val source = settings()
+            .put("anubisNetworkScope", JSONObject().put("mode", "wifi"))
+            .put("sectionNavigationPosition", "top")
+            .put("appearanceGlitchSpeedPercent", GlitchAnimationSpeed.DEFAULT)
+            .put("experienceFirstChoicePending", true)
+
+        AndroidBackup.validatePreferences(source)
+        assertTrue(AndroidBackup.sectionKeys(BackupDefaults.Group.GENERAL).contains("anubisNetworkScope"))
+        assertTrue(AndroidBackup.sectionKeys(BackupDefaults.Group.PRESERVE).contains("behaviorSchedule"))
+        assertTrue(AndroidBackup.preferenceKeys().contains("sectionNavigationPosition"))
+
+        source.put("anubisNetworkScope", JSONObject().put("mode", "invalid"))
+        assertThrows(IllegalArgumentException::class.java) { AndroidBackup.validatePreferences(source) }
+    }
+
     @Test fun actualRegistryGroupsResetGeneralAndNetworkButRetainVkAndTrust() {
         ClientSettingsRegistry.register()
         val source = settings()

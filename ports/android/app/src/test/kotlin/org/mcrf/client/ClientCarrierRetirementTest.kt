@@ -11,6 +11,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ClientCarrierRetirementTest {
+    @Test fun forcedTreeRetiresBeforeWrapperAndRejectedProofRetainsOwner() {
+        val child=Child()
+        var verified=false
+        var treeStopped=false
+        val retirement=ClientCarrierRetirement(child,3,forceOwnedTree={
+            if(!verified)throw IOException("ownership not verified")
+            treeStopped=true;child.alive=false
+        })
+        try {retirement.close();fail("Expected proof failure")}catch(_:IOException){}
+        assertTrue(child.alive);assertFalse(retirement.complete)
+        assertEquals(0,child.destroys+child.kills)
+        verified=true;retirement.close()
+        assertTrue(treeStopped);assertTrue(retirement.complete);assertFalse(retirement.normalExit)
+    }
     private class Child : Process() {
         @Volatile var alive = true
         var code = 0
@@ -94,9 +108,9 @@ class ClientCarrierRetirementTest {
         }
         retirement.close()
         assertEquals(listOf(100L, 200L, 400L, 800L, 1600L, 3200L, 3200L, 3200L, 3200L), delays)
-        assertEquals(1, child.destroys)
+        assertEquals(0, child.destroys)
         assertEquals(9, child.kills)
-        assertEquals(listOf(3L, 1L) + List(9) { 3L }, child.waits)
+        assertEquals(listOf(3L) + List(9) { 3L }, child.waits)
         assertTrue(retirement.complete)
         assertFalse(retirement.normalExit)
         retirement.close()
@@ -111,7 +125,7 @@ class ClientCarrierRetirementTest {
         assertEquals(0, child.destroys + child.kills)
     }
 
-    @Test fun failedDestroyAndRepeatedKillIoExceptionsRetainChildUntilDeath() {
+    @Test fun repeatedKillIoExceptionsRetainChildUntilDeath() {
         val child = Child()
         child.onDestroy = { throw IOException("destroy failed") }
         child.onKill = {
@@ -143,7 +157,7 @@ class ClientCarrierRetirementTest {
         val retirement = ClientCarrierRetirement(child, 22)
         retirement.close()
         // A broken/full stdin must not skip native/grandchild cleanup grace.
-        assertEquals(listOf(22L, 1L, 3L), child.waits)
+        assertEquals(listOf(22L, 3L), child.waits)
         assertTrue(retirement.complete)
         assertTrue(retirement.forced)
         assertFalse(retirement.normalExit)
@@ -201,8 +215,8 @@ class ClientCarrierRetirementTest {
         } finally { Thread.interrupted() }
     }
 
-    @Test fun destroyFollowedByExitZeroStillPermanentlyMarksForced() {
-        val child = Child().apply { onDestroy = { alive = false } }
+    @Test fun forcedExitZeroStillPermanentlyMarksForced() {
+        val child = Child().apply { onKill = { alive = false;this } }
         val retirement = ClientCarrierRetirement(child, 3)
         retirement.close()
         assertTrue(retirement.complete)
@@ -210,8 +224,19 @@ class ClientCarrierRetirementTest {
         assertFalse(retirement.normalExit)
         retirement.close()
         assertTrue(retirement.forced)
-        assertEquals(1, child.destroys)
-        assertEquals(0, child.kills)
+        assertEquals(0, child.destroys)
+        assertEquals(1, child.kills)
+    }
+    @Test fun ignoresTermCannotBlockForcedRetirementBehindTheStdinWriter() {
+        val child=Child().apply {
+            onDestroy={fail("SIGTERM followed by blocking pipe close must not be used after STOP grace")}
+            onKill={alive=false;this}
+        }
+        val retirement=ClientCarrierRetirement(child,3)
+        retirement.close()
+        assertTrue(retirement.complete);assertTrue(retirement.forced)
+        assertEquals(0,child.destroys);assertEquals(1,child.kills)
+        assertEquals(listOf(3L,3L),child.waits)
     }
 
     @Test fun unexpectedNormalExitCodeCannotReportProviderSuccess() {

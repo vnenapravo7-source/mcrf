@@ -33,4 +33,28 @@ class TrafficCapabilityTest {
             assertEquals(50L,TrafficState.current.sent)
         } finally {TrafficState.reset("");TrafficState.current=before}
     }
+
+    @Test fun rateHistoryCoversOnlyTheCurrentSessionAndItsLastFifteenMinutes() {
+        val before=TrafficState.current
+        try {
+            TrafficState.reset("first")
+            TrafficState.update(0,0,1_000)
+            TrafficState.update(10,10,2_000)
+            TrafficState.update(20,30,3_000)
+            assertEquals(listOf(1_000L,3_000L),TrafficState.rateHistory().map {it.at})
+
+            TrafficState.handover("second")
+            TrafficState.update(1,2,5_000)
+            assertEquals(listOf(1_000L,3_000L,5_000L),TrafficState.rateHistory().map {it.at})
+
+            val latest=3_000+TrafficState.RATE_WINDOW_MS
+            TrafficState.update(1,2,latest)
+            val remaining=listOf(3_000L,5_000L,latest)
+            assertEquals(remaining,TrafficState.rateHistory().map {it.at})
+            TrafficState.stop()
+            assertEquals(remaining,TrafficState.rateHistory().map {it.at})
+            TrafficState.reset("next session")
+            assertTrue(TrafficState.rateHistory().isEmpty())
+        } finally {TrafficState.reset("");TrafficState.current=before}
+    }
 }

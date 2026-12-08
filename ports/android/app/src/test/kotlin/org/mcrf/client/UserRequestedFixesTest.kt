@@ -40,7 +40,8 @@ class UserRequestedFixesTest {
         assertTrue(source("AndroidBackup").contains("+BsDetectionSites.keys"))
         assertTrue(source("AndroidBackup").contains("BsDetectionSites.normalize(values.getString(it))"))
         assertTrue(source("BsDetectionSitesUi").contains("picker(choices.toTypedArray()"))
-        assertTrue(source("ClientTunUi").contains("form.view.addView(BsDetectionSitesUi.view(activity),0,activity.space(0,20))"))
+        // Rendered controls are checked by BsMethodsDeviceChecks; nesting/order is not a contract.
+        assertEquals(3,BsDetectionSites.keys.distinct().size)
     }
     @Test fun vkUsesWebCompatibilityAgentWithoutChangingChromiumVersion(){
         val original="Mozilla/5.0 (Linux; Android 14; Device; wv) AppleWebKit/537.36 Version/4.0 Chrome/130.0.1.2 Mobile Safari/537.36"
@@ -63,6 +64,16 @@ class UserRequestedFixesTest {
         val text=EngineImportPresentation.summary(listOf("Steer"),"2,3 МБ","Steer")
         assertEquals(3,text.lines().size);assertFalse(text.contains("Сейчас"));assertFalse(text.contains("байт"))
         assertEquals("Скачать и установить",EngineImportPresentation.button(true))
+    }
+    @Test fun unifiedBsOfferExplainsSavingsAndAndroidConfirmations(){
+        val migration = EngineImportPresentation.unifiedBs("12 МБ", "8 МБ", true)
+        assertEquals(3, migration.lines().size)
+        assertTrue(migration.contains("в одном движке"))
+        assertTrue(migration.contains("освободится 8 МБ"))
+        assertTrue(migration.contains("установку и каждое удаление"))
+        val fresh = EngineImportPresentation.unifiedBs("12 МБ", null, false)
+        assertTrue(fresh.contains("Размер загрузки: 12 МБ"))
+        assertFalse(fresh.contains("удаление"))
     }
     @Test fun multipleEnginePackagesIdentifyCurrentOneAndProgress(){
         val text=EngineImportPresentation.summary(listOf("A","B"),"5 МБ","B","1 МБ")

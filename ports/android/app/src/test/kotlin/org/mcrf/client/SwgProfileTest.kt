@@ -31,6 +31,22 @@ class SwgProfileTest {
     private fun json(type: String) = JSONObject().put("type",type).put("server","fixture.invalid").put("server_port",if(type=="csqtt") 46000 else 56000)
         .put("password","secret +&:ёж").put("hashes",JSONArray(calls)).put("workers",18)
     private fun reject(block: () -> Unit) { try { block(); fail("must reject") } catch (_: Exception) { } }
+    @Test fun base64WdttEnvelopeUsesQwdttAndPreservesPorts() {
+        val data=JSONObject().put("vpn","FixtureVPN").put("name","Fixture")
+            .put("ip","fixture.invalid").put("dtls",56123).put("raw",56126)
+            .put("pass","fixture +:пароль").put("hash",calls[0])
+            .put("sub","https://fixture.invalid/private-subscription")
+        fun link()="wdtt://"+java.util.Base64.getEncoder().encodeToString(data.toString().toByteArray(Charsets.UTF_8))
+        val entry=ServerImport.read(link()).single()
+        assertEquals("qwdtt",entry.protocol);assertEquals("Fixture",entry.name)
+        assertEquals(56123,entry.port);assertEquals(56126,entry.carrier!!.getInt("raw_port"))
+        assertEquals("wg",entry.carrier.getString("mode"))
+        assertEquals("fixture +:пароль",entry.carrier.getString("password"))
+        assertEquals(calls[0],entry.carrier.getJSONArray("hashes").getString(0))
+        data.put("dtls",0);assertThrows(IllegalArgumentException::class.java){ServerImport.read(link())}
+        data.put("dtls",56123).put("unknown_transport_option",true)
+        assertThrows(IllegalArgumentException::class.java){ServerImport.read(link())}
+    }
     @Test fun sixCallsAreNotTruncatedAndShareRoundTrips() {
         for(type in SwgProfile.TYPES) {
             val data=json(type);val shared=SwgProfile.share(data);val imported=ServerImport.read(shared).single()
@@ -52,6 +68,54 @@ class SwgProfileTest {
         assertEquals("p+&",config.getString("password"))
         assertEquals("wg",ServerImport.read(SwgProfile.share(json("qwdtt"))).single().carrier!!.getString("mode"))
     }
+    @Test fun qwdttImportAndNativeConfigMatrix() {
+        val hosts = listOf("fixture.invalid", "192.0.2.10", "[2001:db8::10]")
+        val passwords = listOf("fixture-pass", "test+pass &=:#", "пароль")
+        val portOverrides = listOf("dtls_port", "server_port")
+        var checked = 0
+        for (host in hosts) for (password in passwords) for (mode in listOf("wg", "raw")) {
+            for (transport in listOf("audio", "video")) for (tcp in listOf(false, true)) for (override in portOverrides) {
+                val fields = linkedMapOf(
+                    "peer" to "$host:55100", override to "55101", "raw_port" to "55103",
+                    "password" to password, "hashes" to calls.joinToString("\n"),
+                    "mode" to mode, "obfs" to transport, "turn_tcp" to tcp.toString()
+                )
+                val link = "qwdtt://config?" + fields.entries.joinToString("&") { (key, value) -> "$key=${enc(value)}" }
+                val json = JSONObject(fields as Map<*, *>).put("type", "qwdtt")
+                val variants = listOf(ServerImport.read(link).single(), ServerImport.read(json.toString()).single())
+                for (entry in variants) {
+                    assertEquals(55101, entry.port)
+                    val config = SwgProfile.privateConfig(requireNotNull(entry.carrier), 22300, 22301, "user", "pass", "fixture")
+                    assertEquals("$host:${if (mode == "raw") 55103 else 55101}", config.getString("peer"))
+                    assertEquals(password, config.getString("password"))
+                    assertEquals(tcp, config.getBoolean("turn_tcp"))
+                    assertEquals(transport, config.getString("obfs"))
+                    assertEquals(calls.size, config.getJSONArray("hashes").length())
+                    checked++
+                }
+            }
+        }
+        assertEquals(288, checked)
+    }
+
+    @Test fun qwdttRejectsInvalidExplicitPortsEvenIfPeerContainsAPort() {
+        var checked = 0
+        for (host in listOf("fixture.invalid", "192.0.2.10", "[2001:db8::10]")) {
+            for (field in listOf("dtls_port", "server_port", "raw_port")) {
+                for (invalid in listOf("", "-1", "0", "65536", "65537", "invalid")) {
+                    val fields = mapOf("peer" to "$host:55100", "password" to "fixture", "hashes" to calls.first(), field to invalid)
+                    val link = "qwdtt://config?" + fields.entries.joinToString("&") { (key, value) -> "$key=${enc(value)}" }
+                    val json = JSONObject(fields as Map<*, *>).put("type", "qwdtt")
+                    for (candidate in listOf(link, json.toString())) {
+                        assertTrue("Accepted malformed $field port", runCatching { ServerImport.read(candidate) }.isFailure)
+                        checked++
+                    }
+                }
+            }
+        }
+        assertEquals(108, checked)
+    }
+
     @Test fun normalizesUserCallLinksWithoutVkLogin() {
         val value=json("csqtt").put("hashes",JSONArray(calls.map { "https://vk.ru/call/join/$it?fixture=1" }))
         val profile=SwgProfile.fromJson(value.toString(),value).carrier!!
@@ -63,11 +127,15 @@ class SwgProfileTest {
         assertEquals(first.getString("device_id"),second.getString("device_id"));assertNotEquals(first.getString("socks_pass"),second.getString("socks_pass"))
         profile.put("device_id","existing-binding");assertEquals("existing-binding",SwgProfile.privateConfig(profile,23400,23401,"one","first","installation").getString("device_id"))
     }
-    @Test fun rejectsSevenCallsInvalidHostsMissingParametersAndInjection() {
+    @Test fun expandedCallPoolsRoundTripButInvalidHostsMissingParametersAndInjectionAreRejected() {
         for(type in SwgProfile.TYPES) {
-            listOf(json(type).put("hashes",JSONArray(calls+"fixture-call-7-0123456789abcdef")), json(type).put("server","bad/path"),
+            // The call-count cap was intentionally removed; byte/worker bounds remain enforced.
+            val expanded=json(type).put("hashes",JSONArray(calls+"fixture-call-7-0123456789abcdef"))
+            assertEquals(7,SwgProfile.fromJson("fixture",expanded).carrier!!.getJSONArray("hashes").length())
+            assertEquals(7,ServerImport.read(SwgProfile.share(expanded)).single().carrier!!.getJSONArray("hashes").length())
+            listOf(json(type).put("server","bad/path"),
                 json(type).put("password","secret|injection"), json(type).put("hashes",JSONArray()),json(type).put("workers",100),
-                json(type).put("device_id","x\ncommand")).filterNot { type == "qwdtt" && it.getJSONArray("hashes").length() == 7 }.forEach { candidate -> reject { SwgProfile.fromJson(candidate.toString(),candidate) } }
+                json(type).put("device_id","x\ncommand")).forEach { candidate -> reject { SwgProfile.fromJson(candidate.toString(),candidate) } }
         }
         reject { ServerImport.read("qwdtt://config?peer=fixture.invalid:56000&peer=other:1234&pass=secret&hashes=${calls[0]}") }
         reject { ServerImport.read("csqtt://connect?v=1&host=fixture.invalid&peer=46000&password=secret&hashes=${calls[0]}") }

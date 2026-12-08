@@ -90,7 +90,10 @@ object BackupDeviceChecks {
                 verify(!captured.getBoolean("tun") && captured.getString("theme") == "dark" && captured.getInt("port") == 18180,
                     "Export captures one coherent preference batch while fixture preferences change")
             } finally { changingPlain.fill(0); changingBackup.fill(0) }
-            check(sourcePrefs.edit().putBoolean("tun",false).putString("theme","dark").putInt("port",18180).commit())
+            check(sourcePrefs.edit().putBoolean("tun",false).putString("theme","dark").putInt("port",18180)
+                .putBoolean(VpnOwnerIsolation.KEY,true).commit())
+            val targetPrefs = destination.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+            VpnOwnerIsolation.migrateDefaultOff(targetPrefs)
             val existing = ProfileStore(destination, "connections.enc"); existing.write(ConnectionCatalogue("").serialize())
             val oldFile = File(destination.filesDir, "connections.enc"); val oldCiphertext = oldFile.readBytes()
             val encrypted = AndroidBackup.export(source, password)
@@ -103,8 +106,8 @@ object BackupDeviceChecks {
             val restored = Connections(destination); restored.load()
             verify(restored.entries().single().name == "Edited fixture" && restored.autoIds() == setOf(id), "Local connection edits and explicit auto pool survive portable restore")
             verify(AndroidBackup.applyRestoredPreferences(destination), "Preferences apply after durable restore commit")
-            val targetPrefs = destination.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
             verify(targetPrefs.getString("theme", "") == "dark" && !targetPrefs.getBoolean("tun", true) && !targetPrefs.contains("installationHwid"), "Theme and mode restored without copying HWID")
+            verify(!targetPrefs.getBoolean(VpnOwnerIsolation.KEY,true), "Old backups cannot turn on VPN owner isolation again")
             verify(!AndroidBackup.applyRestoredPreferences(destination), "Startup does not overwrite preferences twice")
             verify(targetPrefs.getBoolean("backupFixtureToggle",false), "Registered new preference survives restore")
             verify(JSONObject(ProfileStore(destination,"preferences.enc").read()).getJSONObject("backupFixtureSection").getString("secret") == "fixture-only-secret", "Registered extension settings and credentials survive encrypted restore")

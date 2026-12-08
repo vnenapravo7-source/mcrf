@@ -5,6 +5,22 @@ import org.junit.Test
 import kotlin.math.pow
 
 class HomeUiThemeTest {
+    @Test fun terminalMarkersStayOnTheGlobeWhenItsStageGetsWider() {
+        val height=190
+        val narrowWidth=320
+        val wideWidth=720
+        val radius=TerminalGlobeProjection.radius(wideWidth,height)
+        for(index in 0 until TerminalGlobeProjection.capacity) {
+            val (narrowX,narrowY)=TerminalGlobeProjection.markerCenter(narrowWidth,height,index)
+            val (wideX,wideY)=TerminalGlobeProjection.markerCenter(wideWidth,height,index)
+            assertEquals((wideWidth-narrowWidth)/2f,wideX-narrowX,.001f)
+            assertEquals(narrowY,wideY,.001f)
+            val dx=wideX-wideWidth/2f
+            val dy=wideY-height/2f
+            assertTrue("Marker $index must fall inside the globe",dx*dx+dy*dy<radius*radius)
+        }
+    }
+
     @Test fun backdropHasVisibleColorSeparationWithoutStrongerNeon() {
         for(dark in listOf(false,true)) {
             val p=HomeUiTheme.palette(dark)
@@ -23,6 +39,13 @@ class HomeUiThemeTest {
     private fun contrast(a:Int,b:Int):Double {
         val x=luminance(a);val y=luminance(b)
         return (maxOf(x,y)+.05)/(minOf(x,y)+.05)
+    }
+    @Test fun swissUsesReadableGreenForControlsAndRustForConnection() {
+        val p=HomeUiTheme.paletteForMode(HomeUiTheme.Mode.SWISS,null)
+        assertEquals(0xff163a2c.toInt(),p.accent)
+        assertTrue(contrast(p.accent,p.background)>=4.5)
+        assertTrue(contrast(p.onAccent,p.accent)>=4.5)
+        assertTrue(contrast(0xffffffff.toInt(),0xffa43a20.toInt())>=4.5)
     }
     @Test fun smallLabelsMeetReadableContrastInBothThemes() {
         for(dark in listOf(false,true)) {

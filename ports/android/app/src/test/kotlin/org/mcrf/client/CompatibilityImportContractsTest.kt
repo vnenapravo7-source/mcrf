@@ -67,10 +67,75 @@ class CompatibilityImportContractsTest {
         val changed = JSONObject(CompatibilityImportQwdtt.applyNew(raw.toString(), defaults))
         assertEquals("auto", changed.getString("hash_source")); assertFalse(changed.has("token")); assertEquals(1, calls)
         raw.put("hashes", JSONArray().put("synthetic_fixture_call_hash"))
-        assertEquals(JSONObject(raw.toString()).put("mode","raw").toString(), CompatibilityImportQwdtt.applyNew(raw.toString(), defaults)); assertEquals(1, calls)
+        assertEquals(raw.toString(), CompatibilityImportQwdtt.applyNew(raw.toString(), defaults)); assertEquals(1, calls)
         raw.remove("hashes"); raw.put("hash_source", "manual")
-        assertEquals(JSONObject(raw.toString()).put("mode","raw").toString(), CompatibilityImportQwdtt.applyNew(raw.toString(), defaults)); assertEquals(1, calls)
+        assertEquals(raw.toString(), CompatibilityImportQwdtt.applyNew(raw.toString(), defaults)); assertEquals(1, calls)
     }
+    @Test fun qwdttImportUsesLegacyCallsWhenCanonicalListIsEmpty() {
+        val oldCall = "synthetic_fixture_call_hash"
+        val explicitCall = "explicit_fixture_call_hash"
+        for (emptyHashes in listOf("", " , ", JSONArray(), JSONArray().put(" "))) {
+            val raw = JSONObject().put("type", "qwdtt").put("peer", "example.invalid:56000")
+                .put("password", "synthetic").put("hashes", emptyHashes).put("vkHashes", oldCall)
+            val profile = ServerImport.readNew(raw.toString()) { error("The link already contains manual calls") }
+                .single().carrier!!
+            assertEquals(oldCall, profile.getJSONArray("hashes").getString(0))
+            raw.put("hashes", explicitCall)
+            assertEquals(explicitCall, ServerImport.read(raw.toString()).single().carrier!!.getJSONArray("hashes").getString(0))
+        }
+        val link = "qwdtt://config?peer=example.invalid%3A56000&password=synthetic&hashes=&vkHashes=$oldCall"
+        val profile = ServerImport.readNew(link) { error("The link already contains manual calls") }.single().carrier!!
+        assertEquals(oldCall, profile.getJSONArray("hashes").getString(0))
+    }
+
+    @Test fun newQwdttDefaultsDoNotTurnSiblingSubscriptionsIntoProfiles() {
+        val url="https://example.invalid/sub"
+        val qwdtt="qwdtt://config?peer=example.invalid%3A56000&password=synthetic"
+        val requested=mutableListOf<String>()
+        val plan=ImportPlan.prepareNew("# Test list\n$url\n$qwdtt\n$link", { address->
+            requested.add(address)
+            SubscriptionClient.Downloaded(ServerImport.read(link.replace("#Fixture","#FromSubscription")),JSONObject())
+        }) {
+            it.put("hash_source","manual").put("hashes",JSONArray().put("synthetic_fixture_call_hash"))
+        }
+        assertEquals(listOf(url),requested)
+        assertEquals(2,ServerImport.read(plan.manual).size)
+        assertEquals(3,plan.entries.size)
+        assertEquals(56000,plan.entries.single {it.protocol=="qwdtt"}.port)
+    }
+
+    @Test fun qwdttDefaultsDoNotBypassLinkAuthorityValidation() {
+        for (authority in listOf("nonstandard@config", "config:443", "config/unexpected")) {
+            var called = false
+            reject {
+                CompatibilityImportQwdtt.applyNew("qwdtt://$authority?peer=example.invalid%3A56000&password=synthetic") {
+                    called = true
+                    it.put("hash_source", "auto")
+                }
+            }
+            assertFalse("Invalid link reached the defaults", called)
+        }
+    }
+
+    @Test fun qwdttAuthorityCasePreservesFormDecodedFieldsForBothImportPaths() {
+        for (authority in listOf("config", "CONFIG", "ConFig")) {
+            val link = "qwdtt://$authority?peer=example.invalid%3A55000&name=Fixture+QWDTT&pass=foo%2Bbar&mode=raw&raw_port=55003"
+            val profile = ServerImport.readNew(link) {
+                it.put("hash_source", "manual").put("hashes", JSONArray().put("synthetic_fixture_call_hash"))
+            }.single()
+            val direct = ServerImport.read("$link&hashes=synthetic_fixture_call_hash").single()
+            for (entry in listOf(profile,direct)) {
+                assertEquals("Fixture QWDTT", entry.name)
+                val parsed = requireNotNull(entry.carrier)
+                assertEquals("foo+bar", parsed.getString("password"))
+                assertEquals("raw", parsed.getString("mode"))
+                assertEquals(55000, parsed.getInt("server_port"))
+                val native = SwgProfile.privateConfig(parsed,22300,22301,"fixture","fixture","fixture")
+                assertEquals("example.invalid:55003", native.getString("peer"))
+            }
+        }
+    }
+
     @Test fun qwdttUriAndMixedListDefaultsRemainImportable() {
         val source = "qwdtt://config?peer=example.invalid%3A56000&password=synthetic"
         val manualDefaults: (JSONObject) -> JSONObject = { it.put("hash_source", "manual").put("hashes", JSONArray().put("synthetic_fixture_call_hash")) }
@@ -125,7 +190,7 @@ class CompatibilityImportContractsTest {
         val entry = ServerImport.read(CompatibilityImportCsqttLegacy.materialize(source, listOf("synthetic_fixture_call_hash"))).single()
         assertEquals("2001:db8::1", entry.host); assertEquals("synthetic:pass+word", entry.carrier!!.getString("password")); assertEquals("manual", entry.carrier!!.getString("hash_source"))
         reject { CompatibilityImportCsqttLegacy.materialize(source, emptyList()) }
-        try { ServerImport.read(source); fail() } catch (error: IllegalArgumentException) { assertTrue(error.message!!.contains("распознана")); assertFalse(error.message!!.contains("pass")) }
+        try { ServerImport.read(source); fail() } catch (error: IllegalArgumentException) { assertTrue(error.message!!.contains("строке 1")); assertTrue(error.cause?.message?.contains("распознана")==true); generateSequence<Throwable>(error){it.cause}.forEach {assertFalse(it.message.orEmpty().contains("pass"))} }
     }
     @Test fun legacyCsqttSuppliedCallsDelegateAndOverrideExternalDefaults() {
         val password = java.net.URLEncoder.encode("synthetic +:ёж", "UTF-8").replace("+", "%20")

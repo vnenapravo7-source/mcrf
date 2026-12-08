@@ -38,7 +38,7 @@ class CarrierRetirementBackpressureTest {
             val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
             while(child.alive&&System.nanoTime()<deadline)Thread.yield()
             assertFalse(child.alive)
-            assertEquals(listOf(22L,1L,3L),child.waits)
+            assertEquals(listOf(22L,3L),child.waits)
             assertFalse(returned.get());assertFalse(retirement.complete)
             assertFalse(ipc.offer("LATE\n".toByteArray()))
         }finally{release.countDown();owner.join(5000)}

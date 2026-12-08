@@ -7,6 +7,47 @@ import org.junit.Test
 
 class ServerBootstrapDnsTest {
     private fun node(type:String,host:String)=JSONObject().put("type",type).put("server",host)
+    private fun independentBootstrap(local:JSONObject?=null,custom:JSONObject?=null):ServerBootstrapPolicy {
+        val advanced=AdvancedDnsConfig.defaults().put("enabled",true)
+        if(local!=null)advanced.put("local",local)
+        if(custom!=null)advanced.put("custom",custom.toString())
+        return ServerBootstrapPolicy.capture(RouteRules.defaults().put("advancedDns",advanced))
+    }
+
+    @Test fun standaloneBootstrapPreservesSupportedDnsWithoutAuxiliaryEngine() {
+        val dot=independentBootstrap(local=JSONObject().put("provider","Google").put("protocol","DoT"))
+            .independentEndpoint()
+        assertEquals("tls",dot.type)
+        assertEquals(853,dot.port)
+        val custom=JSONObject().put("servers",JSONArray().put(node("https","192.0.2.1").put("tag","only")
+            .put("server_port",8443).put("path","/owned-dns").put("tls",JSONObject().put("server_name","dns.example.test"))))
+            .put("final","only")
+        val doh=independentBootstrap(custom=custom).independentEndpoint()
+        assertEquals("https",doh.type)
+        assertEquals("192.0.2.1",doh.server)
+        assertEquals(8443,doh.port)
+        assertEquals("/owned-dns",doh.path)
+        assertEquals("dns.example.test",doh.tlsName)
+        assertThrows(IllegalArgumentException::class.java) {
+            independentBootstrap(custom=custom).independentEndpoint(requireExplicitDetour=true)
+        }
+        custom.getJSONArray("servers").getJSONObject(0).put("detour","direct")
+        val explicit=independentBootstrap(custom=custom).independentEndpoint(requireExplicitDetour=true)
+        assertEquals(doh.json().toString(),explicit.json().toString())
+    }
+
+    @Test fun standaloneBootstrapRejectsNativeOnlySettingsWithoutReplacingThem() {
+        val doq=independentBootstrap(local=JSONObject().put("provider","Quad9").put("protocol","DoQ"))
+        assertTrue(doq.requiresCore)
+        assertThrows(IllegalArgumentException::class.java) { doq.independentEndpoint() }
+        val custom=JSONObject().put("servers",JSONArray().put(node("udp","192.0.2.1").put("tag","only")))
+            .put("rules",JSONArray().put(JSONObject().put("domain",JSONArray().put("owned.example.test")).put("server","only")))
+            .put("final","only")
+        val selected=independentBootstrap(custom=custom)
+        assertThrows(IllegalArgumentException::class.java) { selected.independentEndpoint() }
+        assertEquals("192.0.2.1",selected.coreConfig(1081,"fixture","fixture").getJSONObject("dns")
+            .getJSONArray("servers").getJSONObject(0).getString("server"))
+    }
     @Test fun domainServerUsesBootstrapButDirectDestinationAndDnsRoutingStayUnchanged() {
         val proxy=node("vless","vpn.example.test").put("tag","proxy")
         val direct=node("direct","destination.example.test").put("tag","direct")

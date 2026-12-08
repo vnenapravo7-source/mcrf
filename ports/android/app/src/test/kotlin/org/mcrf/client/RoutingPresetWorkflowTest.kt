@@ -63,4 +63,87 @@ class RoutingPresetWorkflowTest {
             assertEquals(1,s.getJSONArray("rules").length())
         }
     }
+
+    @Test fun inviteAndRuAppNoticeApplyTheSameThreeDirectRulesInOrder(){
+        for (notice in listOf(false,true)) {
+            val s=state()
+            repeat(2) { RussianDirectRoutes.apply(s,"example.ru",notice) }
+            RoutingStore.validate(s)
+            val rules=s.getJSONArray("rules")
+            assertEquals(3,rules.length())
+            assertEquals("RU-app · напрямую",rules.getJSONObject(0).getString("name"))
+            assertEquals(RouteRules.COUNTRY_NAME,rules.getJSONObject(1).getString("name"))
+            assertEquals(PresetRules.IP_CHECKERS_NAME,rules.getJSONObject(2).getString("name"))
+            assertEquals(listOf(PresetRules.IP_CHECKERS),PresetRules.ids(rules.getJSONObject(2)))
+            for (index in 0 until rules.length()) assertEquals("direct",rules.getJSONObject(index).getString("target"))
+            assertEquals(RoutingDefaultsRussianApps.byPackage.keys,RoutingDefaultsRussianAppsPolicy.systemPackages(s))
+        }
+    }
+
+    @Test fun upgradeAddsCheckersAfterTheExistingPairOnlyOnce() {
+        val s=state()
+        RussianDirectRoutes.apply(s,"example.ru",true)
+        val rows=s.getJSONArray("rules")
+        rows.remove(2)
+        val pair=listOf(rows.getJSONObject(0).toString(),rows.getJSONObject(1).toString())
+        assertTrue(RussianDirectRoutes.migrateCheckers(s))
+        val updated=s.getJSONArray("rules")
+        assertEquals(pair,listOf(updated.getJSONObject(0).toString(),updated.getJSONObject(1).toString()))
+        assertEquals(listOf(PresetRules.IP_CHECKERS),PresetRules.ids(updated.getJSONObject(2)))
+        assertEquals("direct",updated.getJSONObject(2).getString("target"))
+        RoutingStore.validate(s)
+        assertFalse(RoutingGroups.runtime(s).has(RussianDirectRoutes.CHECKERS_MIGRATION))
+        updated.remove(2)
+        assertFalse(RussianDirectRoutes.migrateCheckers(s))
+        assertEquals(2,s.getJSONArray("rules").length())
+    }
+
+    @Test fun upgradePreservesAnExistingCheckersRuleAndRequiresTwoEnabledDirectRules() {
+        for(existing in listOf(true,false)) {
+            val s=state()
+            RussianDirectRoutes.apply(s,"example.ru",true)
+            val rows=s.getJSONArray("rules")
+            if(existing)rows.getJSONObject(2).put("target","block")
+            else {
+                rows.remove(2)
+                rows.getJSONObject(0).put("enabled",false)
+            }
+            val before=rows.toString()
+            RussianDirectRoutes.migrateCheckers(s)
+            assertEquals(before,s.getJSONArray("rules").toString())
+        }
+    }
+
+    @Test fun upgradeFindsThePairInAnInactiveExperienceAndRoutingGroup() {
+        val s=state()
+        RoutingGroups.select(s,"bs")
+        RussianDirectRoutes.apply(s,"example.ru",true)
+        s.getJSONArray("rules").remove(2)
+        RoutingGroups.select(s,"vpn")
+        ExperienceRouting.select(s,ExperienceMode.SIMPLE)
+        assertTrue(RussianDirectRoutes.migrateCheckers(s))
+        assertEquals(0,s.getJSONArray("rules").length())
+        ExperienceRouting.select(s,ExperienceMode.EXPERT)
+        RoutingGroups.select(s,"bs")
+        val rows=s.getJSONArray("rules")
+        assertEquals(3,rows.length())
+        assertEquals(PresetRules.IP_CHECKERS,PresetRules.ids(rows.getJSONObject(2)).single())
+        RoutingStore.validate(s)
+    }
+
+    @Test fun inviteDoesNotOverwriteAnEditedLegacyRuleOrWidenTheVpnScope(){
+        val unrelated="org.example.local"
+        val legacy=JSONObject().put("id",RoutingDefaultsRussianAppsPolicy.INVITE_RULE_ID)
+            .put("name","RU-app · напрямую").put("text","app:$unrelated").put("mode","apps").put("target","direct")
+        val variants=listOf(state().put("rules",JSONArray().put(legacy)),
+            state().put("appMode","include").put("vpnApps",JSONArray().put(unrelated)))
+        for (s in variants) {
+            val before=s.toString()
+            assertThrows(IllegalArgumentException::class.java) {
+                RussianDirectRoutes.apply(s,"example.ru",false)
+            }
+            assertEquals(before,s.toString())
+        }
+    }
+
 }

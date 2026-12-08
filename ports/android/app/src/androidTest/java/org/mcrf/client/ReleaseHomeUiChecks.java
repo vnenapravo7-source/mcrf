@@ -80,7 +80,7 @@ final class ReleaseHomeUiChecks {
             onMain(test,()->{
                 tag(root,"settings-action").performClick();
                 check(views(root,TextView.class).stream().noneMatch(t->"Автообновление подписок".contentEquals(t.getText())||"Оформление".contentEquals(t.getText())||"JSON-конфигурация".contentEquals(t.getText())||"Логи и информация о системе".contentEquals(t.getText())),"Removed settings cards returned");
-                ViewGroup backup=(ViewGroup)tag(root,"backup-actions");check(backup.getChildCount()==2,"Backup actions need one row");
+                ViewGroup backup=(ViewGroup)tag(root,"backup-actions");check(backup.getChildCount()==4,"All backup actions belong to one row");
                 check(views(root,Button.class).stream().noneMatch(b->"Сохранить настройки".contentEquals(b.getText())),"DNS save button returned");
             });report.append("PASS no removed settings cards, shared backup row, automatic DNS saving retained\n");
             return report.toString();

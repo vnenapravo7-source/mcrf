@@ -14,6 +14,16 @@ class CsqttAccountOptionsTest {
     }
     private fun profile()=JSONObject().put("type","csqtt").put("server","192.0.2.1").put("server_port",46000)
         .put("password","fixture-password").put("hashes",JSONArray()).put("vk_anon_path","auto_js").put("workers",126)
+    @Test fun expiredLoginRequestsSignInAgainWithoutExposingToken() {
+        val store = Memory()
+        val account = VkRelayAccount(store)
+        assertEquals(VkRelayAccount.Status.SIGNED_OUT, account.status())
+        account.link(VkRelayProtocol.Authorization("fixture-token", "42", 3600))
+        assertEquals(VkRelayAccount.Status.LINKED, account.status())
+        store.update("vk") { it.put("expires", 1L) }
+        assertEquals(VkRelayAccount.Status.SIGN_IN_REQUIRED, account.status())
+        assertThrows(IllegalStateException::class.java) { account.runtimeToken() }
+    }
     @Test fun existingLoginIsPrivateAndSurvivesNeitherNormalizationNorShare() {
         var requests=0
         val account=VkRelayAccount(Memory(),{requests++;error("No host VK requests expected")},{})
@@ -40,6 +50,31 @@ class CsqttAccountOptionsTest {
         val clean=SwgProfile.fromJson("fixture",manual).carrier!!
         assertFalse(clean.has("vk_runtime_token"));assertEquals("manual",clean.getString("vk_hash_mode"))
         assertFalse(SwgProfile.privateConfig(clean,22001,22002,"user","pass","device").has("vk_runtime_token"))
+    }
+    @Test fun explicitGuestModeRequiresACallAndNeverReadsAccountCredentials() {
+        assertThrows(IllegalArgumentException::class.java) { ConnectionEdits.anonymousVkCarrier(profile()) }
+        val fixture = profile().put("workers", 18).put("hashes", JSONArray().put("A".repeat(43)))
+            .put("vk_runtime_token", "fixture-secret")
+        val account = VkRelayAccount(object : VkRelayPersistence {
+            override fun get(section: String): JSONObject =
+                if(section=="vkSettings")JSONObject()else error("Guest mode must not read account credentials")
+            override fun update(section: String, change: (JSONObject) -> Unit) = error("Guest mode must not write account data")
+            override fun remove(section: String) = error("Guest mode must not remove account data")
+        })
+        val guest = SwgProfile.fromJson("fixture",ConnectionEdits.anonymousVkCarrier(fixture)).carrier!!
+        val restored = ServerImport.read(SwgProfile.share(guest)).single().carrier!!
+        assertTrue(restored.getBoolean(VkRelayRuntime.EXPLICIT_GUEST))
+        val modern = CsqttGenerations.select(restored,"2.5")
+        assertTrue(modern.getBoolean(VkRelayRuntime.EXPLICIT_GUEST))
+        assertTrue(CsqttGenerations.select(modern,"2.0").getBoolean(VkRelayRuntime.EXPLICIT_GUEST))
+        val effective = VkRelayRuntime.prepare(VkRelayRuntime.withManualSupplements(restored, account), account)
+        assertTrue(VkRelayRuntime.prepareForProbe(restored,account).getBoolean(VkRelayRuntime.EXPLICIT_GUEST))
+        val privateConfig = SwgProfile.privateConfig(effective, 22001, 22002, "user", "pass", "device")
+        assertEquals("vkcalls", privateConfig.getString("vk_anon_path"))
+        assertEquals("manual", privateConfig.getString("vk_hash_mode"))
+        assertFalse(privateConfig.has("vk_runtime_token"))
+        assertFalse(privateConfig.has(VkRelayRuntime.EXPLICIT_GUEST))
+        assertEquals("auto_js", fixture.getString("vk_anon_path"))
     }
     @Test fun extraStreamLimitPreservesExistingProfilesAndSharesOnlyTheSwitch() {
         val old=SwgProfile.fromJson("fixture",profile()).carrier!!

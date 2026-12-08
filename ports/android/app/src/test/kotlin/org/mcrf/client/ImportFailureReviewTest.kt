@@ -14,6 +14,10 @@ class ImportFailureReviewTest {
         val detail=ImportFailure.describe(IllegalArgumentException("fixture-secret https://private.invalid/token"),"accepting")
         assertFalse(detail.contains("fixture-secret"));assertFalse(detail.contains("private.invalid"))
     }
+    @Test fun stalePreviewCanReportTheRequiredRetryBecauseNoWriteWasAttempted() {
+        val detail=ImportFailure.describe(ChangePreview.Stale(),"accepting")
+        assertEquals("Настройки изменились. Откройте предпросмотр заново.",detail)
+    }
     @Test fun confirmedCommitWithFailedPresentationRetainsItsOwnMessage() {
         val detail=ImportFailure.describe(IOException("private path"),"refreshing")
         assertTrue(detail.startsWith("Подключения сохранены"));assertFalse(detail.contains("private path"))

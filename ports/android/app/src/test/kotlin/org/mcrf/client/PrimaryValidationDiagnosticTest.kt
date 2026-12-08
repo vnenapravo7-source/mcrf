@@ -19,4 +19,10 @@ class PrimaryValidationDiagnosticTest {
         assertEquals(PrimaryValidationDiagnostic.Rejection("PRIMARY_CORE_CONFIG_REJECTED","config"),PrimaryValidationDiagnostic.reject("A".repeat(65),"saved/path"))
         assertEquals("NATIVE_LOAD",PrimaryValidationDiagnostic.reject("NATIVE_LOAD","engine").code)
     }
+    @Test fun onlySingBoxCanReportABoundedOutboundIndex(){
+        assertEquals("outbound_19",PrimaryValidationDiagnostic.reject("SINGBOX_CONFIG","outbound_19").field)
+        assertEquals("config",PrimaryValidationDiagnostic.reject("SINGBOX_CONFIG","outbound_019").field)
+        assertEquals("config",PrimaryValidationDiagnostic.reject("SINGBOX_CONFIG","outbound_19999").field)
+        assertEquals("config",PrimaryValidationDiagnostic.reject("NATIVE_LOAD","outbound_19").field)
+    }
 }

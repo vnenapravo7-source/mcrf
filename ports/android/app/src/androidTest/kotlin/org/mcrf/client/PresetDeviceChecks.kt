@@ -16,8 +16,9 @@ object PresetDeviceChecks {
         val before=ProfileStore.snapshot(context)
         val scoped=object:ContextWrapper(context){override fun getFilesDir()=temporary}
         val catalogue=PresetAssets.catalogue(context)
-        check(catalogue.size==68 && catalogue.first().name=="AdAway — реклама и трекеры")
-        passed.accept("All 68 Windows presets have readable UTF-8 names")
+        check(catalogue.size==PresetRules.CATALOGUE_SIZE && catalogue.first().name=="AdAway — реклама и трекеры")
+        check(catalogue[1].id==PresetRules.IP_CHECKERS)
+        passed.accept("All ${catalogue.size} packaged presets have readable UTF-8 names")
         val settings=RouteRules.defaults()
         val defaults=settings.getJSONArray("rules")
         val defaultIds=(0 until defaults.length()).map {defaults.getJSONObject(it).getString("id")}.toSet()

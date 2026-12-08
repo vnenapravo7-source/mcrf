@@ -52,6 +52,211 @@ class ClientPrimaryProbeTest {
         assertThrows(IllegalArgumentException::class.java) { ClientPrimaryProbeConfig.carrier(original, "missing", 10, "", "") }
     }
 
+    @Test fun admissionIsolatesRejectedTransportsAndRetainsTheUnchangedValidBatch() {
+        val source=config()
+        val nodes=source.getJSONArray("outbounds")
+        nodes.put(JSONObject().put("tag","bad-http").put("type","vless")
+            .put("transport",JSONObject().put("type","xhttp")))
+        nodes.put(JSONObject().put("tag","bad-reality").put("type","vless")
+            .put("tls",JSONObject().put("reality",JSONObject().put("enabled",true))))
+        nodes.put(JSONObject().put("tag","group").put("type","selector").put("default","bad-http")
+            .put("outbounds",JSONArray(listOf("ordinary","carrier","bad-http","bad-reality"))))
+        val original=source.toString()
+        val admission=ClientPrimaryProbeConfig.admit(source,listOf("ordinary","bad-http","bad-reality")){candidate->
+            val outbounds=candidate.getJSONArray("outbounds")
+            val byTag=(0 until outbounds.length()).map(outbounds::getJSONObject).associateBy {it.getString("tag")}
+            val members=byTag.getValue("group").getJSONArray("outbounds")
+            assertTrue((0 until members.length()).all {members.getString(it) in byTag})
+            byTag.keys.none {it.startsWith("bad-")}
+        }
+        assertEquals(setOf("ordinary"),admission.accepted)
+        assertEquals(mapOf("bad-http" to "CONFIG_XHTTP","bad-reality" to "CONFIG_REALITY"),admission.rejected)
+        val admitted=ClientPrimaryProbeConfig.subset(source,admission.rejected.keys).getJSONArray("outbounds")
+        assertEquals(nodes.getJSONObject(0).toString(),admitted.getJSONObject(0).toString())
+        assertEquals(nodes.getJSONObject(1).toString(),admitted.getJSONObject(1).toString())
+        assertFalse(admitted.getJSONObject(2).has("default"))
+        assertEquals(original,source.toString())
+    }
+
+    @Test fun xhttpExtraOptionsUseTheNativeSchemaWithoutLosingOriginalValues() {
+        val original=JSONObject("""{"type":"vless","transport":{"type":"xhttp","path":"/outer","extra":{"path":"/ignored","xPaddingBytes":"100-750","scMaxEachPostBytes":800,"noGRPCHeader":true,"xmux":{"maxConnections":"1-3","hKeepAlivePeriod":12},"headers":{"Example":"value"}}}}""")
+        val input=JSONObject().put("outbounds",JSONArray().put(original))
+        val runtime=JSONObject(ClientPrimarySelection.envelope(input,false,false)).getJSONObject("config")
+            .getJSONArray("outbounds").getJSONObject(0).getJSONObject("transport")
+        assertFalse(runtime.has("extra"))
+        assertEquals("/outer",runtime.getString("path"))
+        assertEquals("100-750",runtime.getString("x_padding_bytes"))
+        assertEquals("800",runtime.getString("sc_max_each_post_bytes"))
+        assertTrue(runtime.getBoolean("no_grpc_header"))
+        assertEquals("1-3",runtime.getJSONObject("xmux").getString("max_connections"))
+        assertEquals(12,runtime.getJSONObject("xmux").getInt("h_keep_alive_period"))
+        assertEquals("value",runtime.getJSONObject("headers").getString("Example"))
+        assertTrue(original.getJSONObject("transport").has("extra"))
+        val unsupported=JSONObject("""{"transport":{"type":"xhttp","extra":{"downloadSettings":{"address":"test.invalid"}}}}""")
+        val before=unsupported.toString()
+        SingBoxXhttpOptions.normalize(unsupported)
+        assertEquals(before,unsupported.toString())
+    }
+
+    @Test fun xrayVisionUdp443UsesNativeVisionWithoutRewritingTheProfile() {
+        val node=JSONObject().put("type","vless").put("flow","xtls-rprx-vision-udp443")
+        val source=JSONObject().put("outbounds",JSONArray().put(node))
+        val tuned=CoreTuningConfig.applyTransportOnly(source,CoreTuningSettings(muxDefault=true))
+        val runtime=JSONObject(ClientPrimarySelection.envelope(tuned,false,false)).getJSONObject("config")
+            .getJSONArray("outbounds").getJSONObject(0)
+        assertEquals("xtls-rprx-vision",runtime.getString("flow"))
+        assertFalse(runtime.has("multiplex"))
+        assertEquals("xtls-rprx-vision-udp443",node.getString("flow"))
+    }
+
+    @Test fun quicGetsAnEarlySlotWithoutChangingTheRequestedServers(){
+        val config=JSONObject("""{"outbounds":[{"tag":"a","type":"vless"},{"tag":"b","type":"hysteria2"},{"tag":"c","type":"trojan"},{"tag":"d","type":"tuic"}]}""")
+        val scope=listOf("1" to "a","2" to "b","3" to "c","4" to "d","5" to "endpoint")
+        assertEquals(listOf(scope[1],scope[3],scope[0],scope[2],scope[4]),
+            ClientPrimaryProbeConfig.prioritizeHandshakes(config,scope))
+    }
+
+    @Test fun coldChecksStartMultiStageTransportsBeforePlainTls() {
+        val config = JSONObject("""{"outbounds":[{"tag":"tls","type":"trojan"},{"tag":"xhttp","transport":{"type":"xhttp"}},{"tag":"reality","tls":{"reality":{"enabled":true}}},{"tag":"quic","type":"hysteria2"}]}""")
+        val scope = listOf("1" to "tls", "2" to "xhttp", "3" to "reality", "4" to "quic")
+        assertEquals(listOf(scope[1], scope[2], scope[3], scope[0]),
+            ClientPrimaryProbeConfig.prioritizeHandshakes(config, scope))
+    }
+
+    @Test fun exactXrayFingerprintAliasesApplyOnlyToTheSingBoxRuntime() {
+        val defaults = listOf("hellochrome_auto", "helloios_auto", "helloandroid_11_okhttp", "hellochrome_133")
+        val outbounds = JSONArray(defaults.map { name ->
+            JSONObject().put("type", "vless").put("tls", JSONObject().put("utls",
+                JSONObject().put("enabled", true).put("fingerprint", name)))
+        })
+        val config = JSONObject().put("outbounds", outbounds)
+        val runtime = JSONObject(ClientPrimarySelection.envelope(config, false, false))
+            .getJSONObject("config").getJSONArray("outbounds")
+        fun names(rows: JSONArray) = (0 until rows.length()).map { index ->
+            rows.getJSONObject(index).getJSONObject("tls").getJSONObject("utls").getString("fingerprint")
+        }
+        assertEquals(listOf("chrome", "ios", "android", "hellochrome_133"), names(runtime))
+        assertEquals(defaults, names(outbounds))
+    }
+
+    @Test fun indexedAdmissionUsesTheNewIndexAfterEachRemovalAndRejectsAmbiguousHints(){
+        val source=JSONObject("""{"outbounds":[{"tag":"base"},{"tag":"a","transport":{"type":"xhttp"}},{"tag":"b","tls":{"reality":{"enabled":true}}},{"tag":"c"}]}""")
+        val tags=listOf("a","b","c")
+        var checks=0
+        val rejected=ClientPrimaryProbeConfig.admitIndexed(source,tags,"outbound_1"){snapshot->
+            val nodes=snapshot.getJSONArray("outbounds")
+            if(++checks==1){
+                assertEquals("b",nodes.getJSONObject(1).getString("tag"))
+                "outbound_1"
+            }else{
+                assertEquals("c",nodes.getJSONObject(1).getString("tag"))
+                null
+            }
+        }
+        assertEquals(mapOf("a" to "CONFIG_XHTTP","b" to "CONFIG_REALITY"),rejected)
+        assertEquals(2,checks)
+        assertNull(ClientPrimaryProbeConfig.admitIndexed(source,tags,"outbound_0"){error("Unscoped node")})
+        assertNull(ClientPrimaryProbeConfig.admitIndexed(source,tags,"outbound_1"){"config"})
+    }
+
+    @Test fun shortFailureDoesNotHidePreviousSlowHandshake() {
+        val config = JSONObject("""{"outbounds":[]}""")
+        val scope = listOf("a" to "one", "b" to "two")
+        val hints = ClientPrimaryProbeConfig.mergeRecentDurations(mapOf("a" to 900L, "b" to 120L),
+            mapOf("b" to 10_000L, "removed" to 8_000L))
+        assertEquals(mapOf("a" to 900L, "b" to 10_000L), hints)
+        assertEquals(scope.reversed(), ClientPrimaryProbeConfig.prioritizeHandshakes(config, scope, hints))
+    }
+
+    @Test fun recentSlowChecksGetAnEarlySlotWithoutSkippingAnyServers(){
+        val config=JSONObject("""{"outbounds":[{"tag":"a","type":"vless"},{"tag":"b","type":"hysteria2"},{"tag":"c","type":"trojan"}]}""")
+        val scope=listOf("1" to "a","2" to "b","3" to "c")
+        assertEquals(listOf(scope[2],scope[1],scope[0]),
+            ClientPrimaryProbeConfig.prioritizeHandshakes(config,scope,mapOf("1" to 100L,"3" to 10_000L)))
+    }
+
+    @Test fun xhttpIgnoresOnlyTheUnsupportedIntegerKeepAliveExtension(){
+        val source=JSONObject("""{"keepAlivePeriod":19,"hKeepAlivePeriod":12,"maxConnections":"1-3"}""")
+        val mapped=requireNotNull(SingBoxXhttpOptions.rewriteLegacyXmux(source))
+        assertEquals(19,source.getInt("keepAlivePeriod"))
+        assertFalse(mapped.has("keepAlivePeriod"))
+        assertEquals(12,mapped.getInt("hKeepAlivePeriod"))
+        assertEquals("1-3",mapped.getString("maxConnections"))
+        val unknown=JSONObject("""{"keepAlivePeriod":"unexpected","otherOption":4}""")
+        assertEquals(unknown.toString(),SingBoxXhttpOptions.rewriteLegacyXmux(unknown).toString())
+    }
+
+    @Test fun rawXhttpAdmissionChecksTheCombinedConfigAndEachSuspectInIsolation() {
+        val source = JSONObject("""{"outbounds":[{"tag":"base"},
+            {"tag":"good","transport":{"type":"xhttp","extra":{"sessionKey":"example"}}},
+            {"tag":"bad1","transport":{"type":"xhttp","extra":{"unknownOption":1}}},
+            {"tag":"bad2","transport":{"type":"xhttp","extra":{"unknownOption":2}}},
+            {"tag":"ordinary"}]}""")
+        val tags = listOf("good","bad1","bad2","ordinary")
+        val normalized = JSONObject(ClientPrimarySelection.envelope(source,false,false)).getJSONObject("config")
+        val validated = mutableListOf<List<String>>()
+        val rejected = ClientPrimaryProbeConfig.admitRawXhttpExtra(source,normalized,tags) { snapshot ->
+            val outbounds = snapshot.getJSONArray("outbounds")
+            val selected = (0 until outbounds.length()).map { outbounds.getJSONObject(it).getString("tag") }
+            validated.add(selected)
+            selected.none { it.startsWith("bad") }
+        }
+        assertEquals(mapOf("bad1" to "CONFIG_XHTTP","bad2" to "CONFIG_XHTTP"),rejected)
+        assertEquals(listOf(listOf("base","good","ordinary"),listOf("base","bad1"),listOf("base","bad2")),validated)
+        assertEquals(5,source.getJSONArray("outbounds").length())
+    }
+
+    @Test fun rawXhttpAdmissionDefersWhenTheRetainedSetFailsOrASuspectIsNotProven() {
+        val source = JSONObject("""{"outbounds":[
+            {"tag":"suspect","transport":{"type":"xhttp","extra":{"unknownOption":1}}},
+            {"tag":"ordinary"}]}""")
+        val tags = listOf("suspect","ordinary")
+        val normalized = JSONObject(ClientPrimarySelection.envelope(source,false,false)).getJSONObject("config")
+        var checks = 0
+        assertNull(ClientPrimaryProbeConfig.admitRawXhttpExtra(source,normalized,tags) {
+            checks++
+            false
+        })
+        assertEquals(1,checks)
+        for (suspectResult in listOf(true,null)) {
+            checks = 0
+            assertNull(ClientPrimaryProbeConfig.admitRawXhttpExtra(source,normalized,tags) {
+                if (++checks == 1) true else suspectResult
+            })
+            assertEquals(2,checks)
+        }
+    }
+
+    @Test fun xhttpSessionAliasesKeepTheSamePlacementAndKeyInBothCores(){
+        val node=JSONObject("""{"type":"vless","server":"example.invalid","server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","transport":{"type":"xhttp","extra":{"sessionPlacement":"header","sessionKey":"Example"}}}""")
+        val native=JSONObject(node.toString()).also(SingBoxXhttpOptions::normalize).getJSONObject("transport")
+        assertEquals("header",native.getString("session_placement"))
+        assertEquals("Example",native.getString("session_key"))
+        val converted=XrayConfig.fromSingBox(node).getJSONObject("streamSettings")
+            .getJSONObject("xhttpSettings").getJSONObject("extra")
+        assertEquals("header",converted.getString("sessionIDPlacement"))
+        assertEquals("Example",converted.getString("sessionIDKey"))
+        assertFalse(converted.has("sessionPlacement"))
+        val conflicting=JSONObject(node.toString())
+        conflicting.getJSONObject("transport").getJSONObject("extra").put("sessionIDKey","Other")
+        assertThrows(IllegalArgumentException::class.java){XrayConfig.fromSingBox(conflicting)}
+        assertEquals("Example",node.getJSONObject("transport").getJSONObject("extra").getString("sessionKey"))
+    }
+
+
+    @Test fun xhttpLegacyXmuxLimitIsConvertedWithoutRoundingOrSilencingConflicts(){
+        val limit=JSONObject("""{"cMaxLifetimeMs":12000,"maxConnections":3}""")
+        val migrated=requireNotNull(SingBoxXhttpOptions.rewriteLegacyXmux(limit))
+        assertEquals(12,migrated.getInt("hMaxReusableSecs"))
+        assertEquals(3,migrated.getInt("maxConnections"))
+        assertFalse(migrated.has("cMaxLifetimeMs"))
+        assertTrue(limit.has("cMaxLifetimeMs"))
+        val zero=JSONObject("""{"cMaxLifetimeMs":0,"hMaxReusableSecs":"1800-3000"}""")
+        assertEquals("1800-3000",SingBoxXhttpOptions.rewriteLegacyXmux(zero)?.getString("hMaxReusableSecs"))
+        assertNull(SingBoxXhttpOptions.rewriteLegacyXmux(JSONObject("""{"cMaxLifetimeMs":12500}""")))
+        assertNull(SingBoxXhttpOptions.rewriteLegacyXmux(JSONObject("""{"cMaxLifetimeMs":12000,"hMaxReusableSecs":7}""")))
+    }
+
     @Test fun all256ParallelResultsAreCoveredAndProgressIsExactlyOnceAndOrdered() {
         val ids = (0 until 256).map(::id)
         val events = mutableListOf<Triple<Int, String, Long>>()
@@ -81,6 +286,15 @@ class ClientPrimaryProbeTest {
         results.finish(); results.record(id(0), -1)
         assertEquals(256, events.size)
         assertThrows(IllegalArgumentException::class.java) { results.record(id(256), 1) }
+    }
+
+    @Test fun incompleteBatchSnapshotNeverEmitsFakeFailedAttempts() {
+        val events = mutableListOf<String>()
+        val results = ClientPrimaryProbeResults(listOf(id(0), id(1), id(2))) { _, key, _ -> events.add(key) }
+        results.record(id(0), 15)
+        results.record(id(1), -1)
+        assertEquals(mapOf(id(0) to 15L, id(1) to -1L), results.completedValues())
+        assertEquals(listOf(id(0), id(1)), events)
     }
 
     @Test fun receiverFailureCannotInterruptFullCoverageAndInvalidRequestsFailClosed() {

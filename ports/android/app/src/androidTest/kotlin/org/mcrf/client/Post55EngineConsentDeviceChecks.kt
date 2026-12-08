@@ -14,6 +14,110 @@ import java.util.function.Consumer
  * Directly injects handler inputs, NOT real Android results/process death.
  * No package installation, provider calls, module hashing, VPN or UI launch. */
 object Post55EngineConsentDeviceChecks {
+    @JvmStatic fun disabledModuleReceipt(base: Context, temporary: File) {
+        check(base.packageName == "org.mcrf.client.onboardingfixture")
+        check(temporary.canonicalFile.parentFile == base.cacheDir.canonicalFile && temporary.mkdir())
+        val kind = "sing-box"
+        val manager = base.packageManager
+        val info = manager.getApplicationInfo(EngineModules.packageName(kind), android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS)
+        check(!info.enabled) { "This fixture requires an installed, disabled sing-box module" }
+        val apk = File(info.sourceDir)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        apk.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val bytes = input.read(buffer)
+                if (bytes < 0) break
+                digest.update(buffer, 0, bytes)
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+        val expected = EnginePackage("x86_64", "fixture", java.net.URI("https://github.com/"), apk.length(), hash, kind)
+        val isolated = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getNoBackupFilesDir() = temporary
+        }
+        val lease = checkNotNull(EngineUpdateGate.beginMutation(isolated, "engine_import", "apk", kind, expected.sha256, expected.bytes))
+        try {
+            val request = lease.pending.requestCode
+            check(!EnginePackages.installed(isolated, expected))
+            check(!EnginePackages.exactInstalledReceipt(isolated, expected.copy(sha256="0".repeat(64))))
+            check(EnginePackages.exactInstalledReceipt(isolated, expected))
+            check(!EngineUpdates.recoverImportedApk(isolated, request + 1, expected))
+            check(!EngineUpdates.recoverImportedApk(isolated, request, expected.copy(sha256 = "0".repeat(64))))
+            check(EngineUpdateGate.pending(isolated)?.token == lease.pending.token)
+            check(EngineUpdates.recoverImportedApk(isolated, request, expected))
+            check(EngineUpdateGate.pending(isolated) == null)
+            checkNotNull(EngineUpdateGate.acquireUsage(isolated)).close()
+        } finally {
+            EngineUpdateGate.complete(isolated, lease.pending.token) { true }
+            lease.close()
+        }
+    }
+
+    @JvmStatic fun installerRejection(base: Context, temporary: File) {
+        check(base.packageName == "org.mcrf.client.onboardingfixture")
+        check(temporary.canonicalFile.parentFile == base.cacheDir.canonicalFile && temporary.mkdir())
+        val preferencePrefix = "mcrf-installer-rejection-${UUID.randomUUID()}"
+        val names = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val isolated = object : ContextWrapper(base) {
+            override fun getApplicationContext(): Context = this
+            override fun getCacheDir() = temporary
+            override fun getFilesDir() = temporary
+            override fun getNoBackupFilesDir() = temporary
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+                val isolatedName = "$preferencePrefix-$name"
+                names.add(isolatedName)
+                return base.getSharedPreferences(isolatedName, mode)
+            }
+        }
+        val lease = checkNotNull(EngineUpdateGate.beginMutation(isolated, "engine_import", "apk", "fixture", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 17))
+        try {
+            val pending = lease.pending
+            val expected = EnginePackage("arm64-v8a", "fixture", java.net.URI("https://example.test/engine.apk"),
+                pending.bytes, pending.digest, pending.kind)
+            check(!EngineUpdates.recoverImportedApk(isolated, pending.requestCode, expected))
+            check(EngineUpdateGate.pending(isolated)?.token == pending.token)
+            check(EngineUpdates.applyInstallerResult(isolated, pending.requestCode + 1, Activity.RESULT_FIRST_USER))
+            check(EngineUpdateGate.pending(isolated)?.token == pending.token)
+            check(!EngineUpdates.applyInstallerResult(isolated, pending.requestCode, Activity.RESULT_OK))
+            check(EngineUpdateGate.pending(isolated)?.token == pending.token)
+
+            fun await(test: () -> Boolean) {
+                val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                while (!test()) {
+                    check(android.os.SystemClock.elapsedRealtime() < deadline)
+                    Thread.sleep(50)
+                }
+            }
+            val success = pending.requestCode to Activity.RESULT_OK
+            EngineUpdates.installerReturned(isolated, success.first, success.second)
+            // A success response cannot release the gate before the verified APK is visible.
+            EngineUpdates.installerReturned(isolated, pending.requestCode + 1, Activity.RESULT_CANCELED)
+            await { EngineInstallerResults.read(temporary) == listOf(success) }
+            check(EngineUpdateGate.pending(isolated)?.token == pending.token)
+            EngineUpdates.installerReturned(isolated, pending.requestCode, Activity.RESULT_FIRST_USER)
+            await { EngineUpdateGate.pending(isolated) == null && EngineInstallerResults.read(temporary).isEmpty() }
+            checkNotNull(EngineUpdateGate.acquireUsage(isolated)).close()
+            val retry = checkNotNull(EngineUpdateGate.beginMutation(isolated, "engine_import", "apk", "fixture", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 18))
+            try {
+                check(retry.pending.requestCode != pending.requestCode)
+                EngineUpdates.applyInstallerResult(isolated, pending.requestCode, 42)
+                check(EngineUpdateGate.pending(isolated)?.token == retry.pending.token)
+                EngineUpdates.applyInstallerResult(isolated, retry.pending.requestCode, 42)
+                check(EngineUpdateGate.pending(isolated) == null)
+                checkNotNull(EngineUpdateGate.acquireUsage(isolated)).close()
+            } finally {
+                EngineUpdateGate.complete(isolated, retry.pending.token) { true }
+                retry.close()
+            }
+        } finally {
+            EngineUpdateGate.complete(isolated, lease.pending.token) { true }
+            lease.close()
+            names.forEach(base::deleteSharedPreferences)
+        }
+    }
+
     @JvmStatic fun run(base:Context,temporary:File,passed:Consumer<String>) {
         check(base.packageName=="org.mcrf.p3test")
         check(base.packageManager.getPackageInfo(base.packageName,0).longVersionCode>=10056)
@@ -135,6 +239,15 @@ object Post55EngineConsentDeviceChecks {
                 EngineUpdates.applyInstallerResult(isolated,pending.requestCode,Activity.RESULT_CANCELED)
                 verify(EngineUpdateGate.pending(isolated)==null&&!prefs.contains("consentJournal")&&usable(),
                     "Injected matching system cancellation clears only its exact journal and mutation")
+            }
+            withMutation { pending ->
+                journal(pending,EngineConsentJournal.Stage.LAUNCHING)
+                EngineUpdates.applyInstallerResult(isolated,oldRequest,Activity.RESULT_FIRST_USER)
+                verify(EngineUpdateGate.pending(isolated)?.token==pending.token&&!usable(),
+                    "A late Android failure cannot clear a different installer")
+                EngineUpdates.applyInstallerResult(isolated,pending.requestCode,Activity.RESULT_FIRST_USER)
+                verify(EngineUpdateGate.pending(isolated)==null&&!prefs.contains("consentJournal")&&usable(),
+                    "A matching Android failure releases the barrier so installation can be retried")
             }
             withMutation { pending ->
                 journal(pending,EngineConsentJournal.Stage.LAUNCHING)

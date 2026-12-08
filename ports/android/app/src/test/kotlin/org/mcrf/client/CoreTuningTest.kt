@@ -36,6 +36,32 @@ class CoreTuningTest {
     @Test fun rejectsBadFingerprintAndWindow() { reject { CoreTuningSettings(fingerprint="imaginary").validate() }; reject { CoreTuningSettings(streamWindow="-1").validate() } }
     @Test fun durationIsBoundedAfterUnitConversion() { reject { CoreTuningSettings(ntpInterval="1000000h").validate() }; CoreTuningSettings(ntpInterval="365h").validate() }
     @Test fun tcpClientHelloDefaultsNotInjectedIntoQuicTls() { val c = CoreTuningConfig.apply(config(output("tuic")),CoreTuningSettings(fragmentDefault=true,fingerprint="chrome")); val tls = c.getJSONArray("outbounds").getJSONObject(0).getJSONObject("tls"); assertFalse(tls.has("fragment")); assertFalse(tls.has("utls")) }
+    @Test fun naiveUsesNativeTlsInConnectionAndProbe() {
+        val naive = output("naive").put("udp_over_tcp", true)
+        naive.getJSONObject("tls").put("server_name", "naive.example")
+            .put("certificate_path", "/test/ca.pem")
+            .put("utls", JSONObject().put("enabled", true).put("fingerprint", "firefox"))
+        val source = config(naive, output("vless"), output("naive"))
+        val original = source.toString()
+        val settings = CoreTuningSettings(fingerprint = "firefox", fragmentDefault = true, insecure = true)
+        for (prepared in listOf(CoreTuningConfig.apply(source, settings), CoreTuningConfig.applyTransportOnly(source, settings))) {
+            val outbounds = prepared.getJSONArray("outbounds")
+            for (index in listOf(0, 2)) {
+                val tls = outbounds.getJSONObject(index).getJSONObject("tls")
+                assertTrue(tls.getBoolean("enabled"))
+                assertFalse(tls.has("utls"))
+                assertFalse(tls.has("fragment"))
+                assertFalse(tls.has("insecure"))
+            }
+            val preparedNaive = outbounds.getJSONObject(0)
+            assertTrue(preparedNaive.getBoolean("udp_over_tcp"))
+            assertEquals("naive.example", preparedNaive.getJSONObject("tls").getString("server_name"))
+            assertEquals("/test/ca.pem", preparedNaive.getJSONObject("tls").getString("certificate_path"))
+            assertEquals("firefox", outbounds.getJSONObject(1).getJSONObject("tls").getJSONObject("utls").getString("fingerprint"))
+        }
+        assertEquals(original, source.toString())
+    }
+
     @Test fun rejectsStringBooleanAndUnknownCoreSetting() { reject { CoreTuningSettings.fromJson(JSONObject().put("insecure","true")) }; reject { CoreTuningSettings.fromJson(JSONObject().put("tls_tricks",true)) } }
     @Test fun disabledApiCannotBeReenabledByProfile() { val c = config().put("services",JSONArray().put(JSONObject().put("type","api").put("listen","0.0.0.0").put("listen_port",9999))); val applied = CoreTuningConfig.apply(c,CoreTuningSettings()); assertFalse(applied.has("services")) }
     @Test fun probeTransportDefaultsApplyWithoutAdminOrNtpListeners() {

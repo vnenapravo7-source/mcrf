@@ -28,10 +28,11 @@ final class ReleasePrimaryNativeChecks {
     }
     static String run(Instrumentation test)throws Exception{return run(test,false);}
     static String run(Instrumentation test,boolean steer)throws Exception{
-        return run(test,steer,false);
+        return run(test,steer,false,false);
     }
-    static String runPacket(Instrumentation test)throws Exception{return run(test,false,true);}
-    private static String run(Instrumentation test,boolean steer,boolean packet)throws Exception{
+    static String runPacket(Instrumentation test)throws Exception{return run(test,false,true,false);}
+    static String runNaive(Instrumentation test)throws Exception{return run(test,false,false,true);}
+    private static String run(Instrumentation test,boolean steer,boolean packet,boolean naive)throws Exception{
         final String choice=packet?"wg":steer?"steer":"singbox";
         Context context=test.getTargetContext();long generation=SystemClock.elapsedRealtimeNanos();
         Binder owner=new Binder();AtomicReference<IBinder> endpoint=new AtomicReference<>();CountDownLatch connected=new CountDownLatch(1),dead=new CountDownLatch(1);
@@ -91,6 +92,21 @@ final class ReleasePrimaryNativeChecks {
             check(!commands.validate(invalid),"Installed native validator accepted invalid private config");
             check(commands.validate(valid),"Rejected config poisoned subsequent valid preflight");
             report.append("PASS actual installed ").append(choice).append(" JNI validates valid/invalid/valid configs through minified host Binder path\n");
+            if (naive) {
+                JSONObject outbound = new JSONObject().put("type", "naive").put("tag", "proxy")
+                    .put("server", "192.0.2.1").put("server_port", 443)
+                    .put("username", "fixture").put("password", "fixture").put("udp_over_tcp", true)
+                    .put("tls", new JSONObject().put("enabled", true).put("server_name", "naive.example"));
+                JSONObject config = new JSONObject(valid.toString()).put("outbounds", new JSONArray().put(outbound))
+                    .put("route", new JSONObject().put("final", "proxy"));
+                check(commands.validate(config), "Installed native validator rejected Naive with its own TLS");
+                JSONObject tls = outbound.getJSONObject("tls");
+                tls.put("utls", new JSONObject().put("enabled", true).put("fingerprint", "firefox"));
+                check(!commands.validate(config), "Installed native validator did not reproduce the Firefox uTLS rejection");
+                tls.remove("utls");
+                check(commands.validate(config), "Native validator rejected Naive after removing uTLS");
+                report.append("PASS native Naive with UDP over TCP accepts stock TLS, rejects Firefox uTLS, then accepts stock TLS again\n");
+            }
             }else report.append("PASS optional packet SPI parent identity and Context factory/JNI initialization survive R8; no full core in base\n");
         }finally{
             IBinder worker=endpoint.get();

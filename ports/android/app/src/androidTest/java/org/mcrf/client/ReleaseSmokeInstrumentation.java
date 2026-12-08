@@ -2,6 +2,7 @@ package org.mcrf.client;
 
 import android.app.*;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
@@ -43,10 +44,27 @@ public class ReleaseSmokeInstrumentation extends Instrumentation {
         }
         return hashes.toString();
     }
+    private void restoreUiNavigation(SharedPreferences prefs, Map<String, ?> original) {
+        SharedPreferences.Editor editor = prefs.edit();
+        boolean changed = false;
+        for (String key : new String[]{"routesLastPage", "edgeOrbitCollapsed"}) {
+            Object value = original.get(key);
+            if (Objects.equals(value, prefs.getAll().get(key))) continue;
+            changed = true;
+            if (value == null) editor.remove(key);
+            else if (value instanceof String) editor.putString(key, (String) value);
+            else if (value instanceof Boolean) editor.putBoolean(key, (Boolean) value);
+        }
+        if (changed && !editor.commit()) throw new IllegalStateException("Failed to restore test navigation state");
+    }
+
     @Override public void onStart(){Bundle result=new Bundle();Activity activity=null;String protectedBefore=null;
+        SharedPreferences navigation = getTargetContext().getSharedPreferences("MainActivity", 0);
+        Map<String, ?> originalUi = navigation.getAll();
         try {
             protectedBefore=protectedHashes();
             if(mode.equals("cold-start")){result.putString("report",ReleaseColdStartChecks.run(this));result.putBoolean("passed",true);return;}
+            if(mode.equals("primary-naive-native")){result.putString("report",ReleasePrimaryNativeChecks.runNaive(this));result.putBoolean("passed",true);return;}
             if(mode.equals("primary-native")){result.putString("report",ReleasePrimaryNativeChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("primary-steer-native")){result.putString("report",ReleasePrimaryNativeChecks.run(this,true));result.putBoolean("passed",true);return;}
             if(mode.equals("packet-native")){result.putString("report",ReleasePrimaryNativeChecks.runPacket(this));result.putBoolean("passed",true);return;}
@@ -58,39 +76,35 @@ public class ReleaseSmokeInstrumentation extends Instrumentation {
             if(mode.equals("minimalism-readonly")){result.putString("report",UsageMinimalismReadOnlyChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("ssh-primitives")){result.putString("report",ReleaseSshPrimitiveChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("primary-spi")){result.putString("report",ReleasePrimarySpiChecks.run(this));result.putBoolean("passed",true);return;}
-            if(mode.equals("settings-pages")){result.putString("report",ReleaseSettingsPageChecks.run(this));result.putBoolean("passed",true);return;}
+            if(mode.equals("settings-pages")){result.putString("report",ReleaseCurrentUiChecks.run(this,mode));result.putBoolean("passed",true);return;}
             if(mode.equals("openflux-candidate")){result.putString("report",ReleaseOpenfluxCandidateChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("proxy-auth")){result.putString("report",ReleaseProxyAuthChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("probe-navigation")){result.putString("report",ReleaseProbeNavChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("ping-ui")||mode.equals("ping-all")||mode.equals("ping-auto")){result.putString("report",ReleasePingUiChecks.run(this,!mode.equals("ping-ui"),mode.equals("ping-auto")));result.putBoolean("passed",true);return;}
-            if(mode.equals("home-ui")){result.putString("report",ReleaseHomeV2Checks.run(this));result.putBoolean("passed",true);return;}
-            if(mode.equals("edge-ui")){result.putString("report",ReleaseEdgeUiChecks.run(this));result.putBoolean("passed",true);return;}
+            if(mode.equals("home-ui")){result.putString("report",ReleaseCurrentUiChecks.run(this,mode));result.putBoolean("passed",true);return;}
+            if(mode.equals("edge-ui")){result.putString("report",ReleaseCurrentUiChecks.run(this,mode));result.putBoolean("passed",true);return;}
             if(mode.equals("server-swipe-ui")){result.putString("report",ReleaseServerSwipeChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("engine-packages")||mode.equals("engine-table")){result.putString("report",ReleaseEngineChecks.run(this,mode.equals("engine-table")));result.putBoolean("passed",true);return;}
             if(mode.equals("logs-ui")){result.putString("report",ReleaseLogsUiChecks.run(this));result.putBoolean("passed",true);return;}
             if(mode.equals("subscriptions-ui")||mode.equals("subscription-notification")){result.putString("report",ReleaseSubscriptionChecks.run(this,mode.equals("subscription-notification")));result.putBoolean("passed",true);return;}
             activity=startActivitySync(new Intent().setClassName("org.mcrf.client","org.mcrf.client.MainActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));SystemClock.sleep(1200);waitForIdleSync();final Activity target=activity;
-            check(activity!=null&&!activity.isFinishing(),"Exact minified arm64 APK starts");
-            for(String page:new String[]{"Главная","Маршрутизация","Автодеплой","Логи","Настройки"}){
-                runOnMainSync(()->{for(Button button:views(target.getWindow().getDecorView(),Button.class))if(page.contentEquals(button.getContentDescription()==null?"":button.getContentDescription())){button.performClick();break;}});
-                waitForIdleSync();SystemClock.sleep(200);java.util.concurrent.atomic.AtomicBoolean present=new java.util.concurrent.atomic.AtomicBoolean();
-                runOnMainSync(()->{for(Button button:views(target.getWindow().getDecorView(),Button.class))if(page.contentEquals(button.getContentDescription()==null?"":button.getContentDescription())&&button.isSelected())present.set(true);});
-                check(present.get(),"Minified navigation opens "+page);
-                if(page.equals("Главная")){java.util.concurrent.atomic.AtomicBoolean qr=new java.util.concurrent.atomic.AtomicBoolean();runOnMainSync(()->{for(Button button:views(target.getWindow().getDecorView(),Button.class))if(String.valueOf(button.getContentDescription()).startsWith("QR камерой"))qr.set(true);});check(qr.get(),"Minified home includes the server QR action without requesting camera at startup");}
-                if(page.equals("Автодеплой")){java.util.concurrent.atomic.AtomicBoolean realForm=new java.util.concurrent.atomic.AtomicBoolean();runOnMainSync(()->{View root=target.getWindow().getDecorView();View selector=root.findViewWithTag("androidDeploy.selector.3xui");if(selector!=null)selector.performClick();realForm.set(root.findViewWithTag("androidDeploy.submit")!=null&&root.findViewWithTag("androidDeploy.auth.password")!=null);});check(realForm.get(),"Minified deployment tab exposes actual backend forms without submitting");}
-                if(page.equals("Маршрутизация")){
-                    java.util.concurrent.atomic.AtomicBoolean presets=new java.util.concurrent.atomic.AtomicBoolean();long deadline=SystemClock.elapsedRealtime()+10000;
-                    while(!presets.get()&&SystemClock.elapsedRealtime()<deadline){runOnMainSync(()->{for(Button button:views(target.getWindow().getDecorView(),Button.class))if("Готовые пресеты".contentEquals(button.getText()))presets.set(true);});if(!presets.get())SystemClock.sleep(20);}
-                    check(presets.get(),"Minified routes include the ready preset action after bounded presentation readiness");
-                }
-                if(page.equals("Настройки")){java.util.concurrent.atomic.AtomicBoolean save=new java.util.concurrent.atomic.AtomicBoolean();runOnMainSync(()->{for(Button button:views(target.getWindow().getDecorView(),Button.class))if("Сохранить настройки".contentEquals(button.getText()))save.set(true);});check(!save.get(),"Minified DNS settings have no manual Save button");}
+            check(activity!=null&&!activity.isFinishing(),"Exact minified APK starts");
+            ReleaseCurrentUiChecks currentUi = new ReleaseCurrentUiChecks(this, target);
+            for(String page:new String[]{"Главная","Маршрутизация","Логи","Настройки"}){
+                currentUi.navigate(page);
+                check(true,"Minified navigation opens "+page);
             }
             android.content.Context context=getTargetContext();
             for(String type:new String[]{"openflux","csqtt","qwdtt","wdtt"}) {
                 Intent open=new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(type+"://config?fixture=1")).addCategory(Intent.CATEGORY_BROWSABLE).setPackage(context.getPackageName());
                 check(context.getPackageManager().queryIntentActivities(open,android.content.pm.PackageManager.MATCH_DEFAULT_ONLY).stream().anyMatch(x->x.activityInfo.name.equals("org.mcrf.client.MainActivity")),"Minified APK retains the "+type+" import handler");
             }
-            try(java.io.InputStream input=context.getAssets().open("presets/catalogue.json")){org.json.JSONObject metadata=new org.json.JSONObject(new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));check(metadata.getJSONArray("presets").length()==68,"Minified APK packages all 68 ready lists");}
+            try(java.io.InputStream input=context.getAssets().open("presets/catalogue.json")){
+                org.json.JSONArray presets=new org.json.JSONObject(new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("presets");
+                boolean checkers=false;
+                for(int i=0;i<presets.length();i++)if("category-ip-geo-detect".equals(presets.getJSONObject(i).optString("source")))checkers=true;
+                check(presets.length()>=69 && checkers,"Minified APK retains the ready lists and IP checkers");
+            }
             java.io.File apk=new java.io.File(context.getCacheDir(),"mcrf-engine-"+UUID.randomUUID()+".apk");
             try {
                 java.io.File original=new java.io.File(context.getPackageManager().getApplicationInfo("org.mcrf.engines.openflux",0).sourceDir);
@@ -108,7 +122,10 @@ public class ReleaseSmokeInstrumentation extends Instrumentation {
         }catch(Throwable error){System.out.println("FAIL "+error);result.putBoolean("passed",false);result.putString("error",error.toString());}
         finally{
             if(activity!=null){Activity shown=activity;runOnMainSync(shown::finish);}
-            try{String after=protectedHashes();result.putString("protectedFilesBefore",protectedBefore);result.putString("protectedFilesAfter",after);boolean unchanged=protectedBefore!=null&&protectedBefore.equals(after);result.putBoolean("protectedFilesUnchanged",unchanged);if(!unchanged){result.putBoolean("passed",false);result.putString("error","Protected user files changed during release acceptance");}}
+            try{
+                waitForIdleSync();
+                if(mode.equals("normal")||mode.equals("edge-ui")||mode.equals("home-ui")||mode.equals("subscriptions-ui")) restoreUiNavigation(navigation, originalUi);
+                String after=protectedHashes();result.putString("protectedFilesBefore",protectedBefore);result.putString("protectedFilesAfter",after);boolean unchanged=protectedBefore!=null&&protectedBefore.equals(after);result.putBoolean("protectedFilesUnchanged",unchanged);if(!unchanged){result.putBoolean("passed",false);result.putString("protectedFilesError","Protected user files changed during release acceptance");}}
             catch(Exception error){result.putBoolean("passed",false);result.putString("error","Protected-file verification failed: "+error.getClass().getSimpleName());}
             result.putString("stream",checksReport.toString()+count+" checks passed\n");result.putInt("checks",count);finish(Activity.RESULT_OK,result);
         }

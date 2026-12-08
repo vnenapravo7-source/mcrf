@@ -19,15 +19,19 @@ class NextReleaseFixesTest {
         assertTrue(notes.length>600)
         for(excluded in listOf("Windows","Installed","Future","Draft","Duplicate"))assertFalse(notes.contains(excluded))
     }
-    @Test fun newQwdttDefaultsToRawEvenWithManualCallsButSavedAndExplicitModesRemain() {
-        val original=JSONObject().put("type","qwdtt").put("server","192.0.2.1").put("server_port",56000)
-            .put("password","owned-fixture").put("hashes",JSONArray().put("A".repeat(32)))
-        val before=original.toString()
-        val imported=JSONObject(CompatibilityImportQwdtt.applyNew(before){error("Manual calls must not generate VK calls")})
-        assertEquals("raw",imported.getString("mode"));assertEquals(before,original.toString())
-        assertEquals("wg",SwgProfile.fromJson(before,original).carrier!!.getString("mode"))
-        original.put("mode","wg")
-        assertEquals("wg",JSONObject(CompatibilityImportQwdtt.applyNew(original.toString()){it}).getString("mode"))
+    @Test fun newQwdttPreservesProviderTransportAndPeer() {
+        val original = "qwdtt://config?peer=192.0.2.1%3A55111&pass=owned-fixture&hashes=" + "A".repeat(32)
+        val old = ServerImport.read(original).single()
+        val fresh = ImportPlan.prepareNew(original, { error("Unexpected download") }) {
+            error("Manual calls must not generate VK calls")
+        }.entries.single()
+        assertEquals(old.id, fresh.id)
+        assertEquals("wg", fresh.carrier!!.getString("mode"))
+        assertEquals("192.0.2.1:55111", SwgProfile.privateConfig(fresh.carrier, 23000, 23001, "u", "p", "fixture").getString("peer"))
+
+        val raw = ImportPlan.prepareNew("$original&mode=raw&raw_port=55113", { error("Unexpected download") }) { it }.entries.single()
+        assertEquals("raw", raw.carrier!!.getString("mode"))
+        assertEquals("192.0.2.1:55113", SwgProfile.privateConfig(raw.carrier, 23000, 23001, "u", "p", "fixture").getString("peer"))
     }
     @Test fun wakeSignalsCoalesceWithoutResurrectingManualStop() {
         val gate=WakeTunnelCheck()
@@ -61,17 +65,17 @@ class NextReleaseFixesTest {
             assertNotEquals("56003",row.getString("wg_port"))
         }
     }
-    @Test fun newSubscriptionRawDefaultKeepsProviderIdentityAndDoesNotMigrateExistingServer() {
-        val link="qwdtt://config?peer=192.0.2.1%3A56000&pass=owned-fixture&hashes="+"A".repeat(32)
-        val row=ServerImport.read(link).single()
-        fun plan()=ImportPlan.prepare("https://example.invalid/owned-sub") {
-            SubscriptionClient.Downloaded(listOf(row),JSONObject())
+    @Test fun newSubscriptionKeepsQwdttProviderIdentityAndMode() {
+        for ((suffix, mode) in listOf("" to "wg", "&mode=raw&raw_port=55113" to "raw")) {
+            val link = "qwdtt://config?peer=192.0.2.1%3A55111&pass=owned-fixture&hashes=" + "A".repeat(32) + suffix
+            val row = ServerImport.read(link).single()
+            val fresh = ImportPlan.prepare("https://example.invalid/owned-sub") {
+                SubscriptionClient.Downloaded(listOf(row), JSONObject())
+            }.resolveCsqtt(emptyMap()).entries.single()
+            assertEquals(row.id, fresh.id)
+            assertEquals(link, fresh.original)
+            assertEquals(mode, fresh.carrier!!.getString("mode"))
         }
-        val fresh=plan().withNewQwdttDefaults(emptySet()).resolveCsqtt(emptyMap()).entries.single()
-        assertEquals(row.id,fresh.id);assertEquals(link,fresh.original)
-        assertEquals("raw",fresh.carrier!!.getString("mode"))
-        val existing=plan().withNewQwdttDefaults(setOf(row.id)).entries.single()
-        assertEquals("wg",existing.carrier!!.getString("mode"))
     }
     @Test fun disabledCountryRuleDoesNotEnterCompiledTrafficOrDnsPolicy() {
         fun source()=JSONObject("""{"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"},{"type":"socks","tag":"proxy","server":"127.0.0.1","server_port":12345}],"route":{"rules":[],"final":"proxy"}}""")

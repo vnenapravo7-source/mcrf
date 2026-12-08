@@ -5,6 +5,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SubscriptionGroupingTest {
+    @Test fun inviteOwnershipHasStableNameAndPreservesManualAndSubscriptionOwners(){
+        val data=ConnectionCatalogue("");data.add(a);data.replaceInvite(ServerImport.read(b))
+        val before=data.serialize()
+        val groups=SubscriptionGrouping.groups(data.entries(),data.subscriptions(),data.inviteEntries())
+        assertEquals(listOf("Подключения","Invite"),groups.map {it.title})
+        assertEquals(listOf("B"),groups.last().entries.map {it.name})
+        assertEquals(before,data.serialize())
+    }
+    @Test fun inviteHostDefaultLabelDoesNotReplaceCustomOrThirdPartyNames(){
+        val url="${InviteCodeSync.endpoint.scheme}://${InviteCodeSync.endpoint.host}/wd/sub/fixture"
+        val sub=JSONObject().put("url",url)
+        assertEquals("Invite",SubscriptionGrouping.title(sub))
+        sub.put("title","Моё имя");assertEquals("Моё имя",SubscriptionGrouping.title(sub))
+        sub.remove("title");sub.put("url","https://other.example/wd/sub/fixture")
+        assertEquals("other.example",SubscriptionGrouping.title(sub))
+    }
     private val a="vless://11111111-1111-4111-8111-111111111111@example.com:443?security=tls#A"
     private val b="trojan://fixture@example.com:444?security=tls#B"
     private val c="trojan://fixture@example.com:445?security=tls#C"

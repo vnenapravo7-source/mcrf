@@ -27,4 +27,21 @@ class DnsEndpointReviewTest {
         try { build("DoH", "https://dns.invalid:65536/dns-query"); fail("Must reject") }
         catch (_: IllegalArgumentException) { }
     }
+
+    @Test fun httpsResolversKeepExplicitRootAndEscapedCustomPaths() {
+        val paths = mapOf("" to "/dns-query", "/" to "/", "/provider/dns%2Fquery" to "/provider/dns%2Fquery")
+        val hosts = mapOf("dns.invalid" to "dns.invalid", "192.0.2.1" to "192.0.2.1", "[2001:db8::1]" to "2001:db8::1")
+        for ((protocol, scheme) in listOf("DoH" to "https", "DoH3" to "h3")) {
+            for ((authority, server) in hosts) {
+                for ((path, expected) in paths) {
+                    val result = build(protocol, "$scheme://$authority:8443$path")
+                    assertEquals(expected, result.getString("path"))
+                    assertEquals(8443, result.getInt("server_port"))
+                    assertEquals(server, result.getString("server"))
+                    assertEquals(server, result.getJSONObject("tls").getString("server_name"))
+                    assertEquals(authority == "dns.invalid", result.has("domain_resolver"))
+                }
+            }
+        }
+    }
 }

@@ -28,6 +28,30 @@ class RouteServerAddressFamilyTest {
         val action=rules.getJSONObject(rules.length()-1)
         assertEquals("ipv4_only",action.getString("strategy"));assertEquals(before,action.getJSONArray("rules").toString())
     }
+    @Test fun invertedSelectorsDoNotProveThatDnsAnswersBelongToOnePath() {
+        val config=source()
+        val rules=config.getJSONObject("dns").getJSONArray("rules")
+        val selector=JSONObject().put("domain_suffix",JSONArray().put("owned.test"))
+        val negated=JSONObject(selector.toString()).put("invert",true)
+        val query=JSONObject().put("query_type",JSONArray().put("AAAA"))
+        val resolver="mcrf-dns-route-$id"
+        val matchers=listOf(
+            JSONObject(negated.toString()).put("server",resolver),
+            JSONObject().put("type","logical").put("mode","and").put("invert",true)
+                .put("rules",JSONArray().put(selector).put(selector)).put("server",resolver),
+            JSONObject().put("type","logical").put("mode","or")
+                .put("rules",JSONArray().put(selector).put(negated)).put("server",resolver),
+            JSONObject().put("type","logical").put("mode","and")
+                .put("rules",JSONArray().put(query).put(negated)).put("server",resolver)
+        )
+        val start=rules.length()
+        matchers.forEach {rules.put(it)}
+        rules.put(JSONObject().put("type","logical").put("mode","and")
+            .put("rules",JSONArray().put(selector).put(negated)).put("server",resolver))
+        val result=RouteServerAddressFamily.apply(config,"primary",false,setOf(id)).getJSONObject("dns").getJSONArray("rules")
+        matchers.forEachIndexed {index,matcher->assertEquals(matcher.toString(),result.getJSONObject(start+index).toString())}
+        assertEquals("ipv4_only",result.getJSONObject(start+matchers.size).getString("strategy"))
+    }
     private fun source():JSONObject=JSONObject().put("dns",JSONObject().put("strategy","prefer_ipv4")
         .put("servers",JSONArray().put(JSONObject().put("tag","mcrf-dns-remote").put("detour","primary"))
             .put(JSONObject().put("tag","mcrf-dns-direct"))
@@ -56,6 +80,21 @@ class RouteServerAddressFamilyTest {
         assertEquals("ipv4_only",rules.getJSONObject(1).getString("strategy"))
         for(index in listOf(0,2,3))assertFalse(rules.getJSONObject(index).has("strategy"))
     }
+    @Test fun ipv6PreferenceFallsBackOnlyForScopedIpv4Server() {
+        val original = source()
+        val dns = original.getJSONObject("dns").put("strategy", "prefer_ipv6")
+        dns.getJSONArray("rules").getJSONObject(0).put("strategy", "prefer_ipv6")
+        val before = original.toString()
+        val result = RouteServerAddressFamily.apply(original, "primary", true, setOf(id)).getJSONObject("dns")
+        val rules = result.getJSONArray("rules")
+        assertEquals("prefer_ipv6", result.getString("strategy"))
+        assertEquals("ipv4_only", rules.getJSONObject(0).getString("strategy"))
+        assertEquals("ipv4_only", rules.getJSONObject(1).getString("strategy"))
+        assertFalse(rules.getJSONObject(2).has("strategy"))
+        assertFalse(rules.getJSONObject(3).has("strategy"))
+        assertEquals(before, original.toString())
+    }
+
     @Test fun explicitIpv6ConflictFailsWithoutEditingOtherPathsAndGlobalIpv4StaysGlobal() {
         val original=source();original.getJSONObject("dns").getJSONArray("rules").getJSONObject(1).put("strategy","ipv6_only")
         val before=original.toString()

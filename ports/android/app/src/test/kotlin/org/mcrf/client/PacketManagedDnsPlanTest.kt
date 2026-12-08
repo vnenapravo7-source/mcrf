@@ -49,6 +49,43 @@ class PacketManagedDnsPlanTest {
         val state=RouteRules.defaults().put("defaultTarget","proxy").put("globalDns",JSONObject().put("provider","Cloudflare").put("protocol","DoH3"))
         assertThrows(IllegalArgumentException::class.java){PacketRoutingSnapshot.prepare(state,original())}
     }
+    @Test fun visibleDirectDnsSelectionIsHonoredWithLegacyAdvancedToggleOff(){
+        val saved=AdvancedDnsConfig.defaults().put("final","direct")
+            .put("direct",JSONObject().put("provider","Google").put("protocol","DoT"))
+            .put("local",JSONObject().put("provider","Cloudflare").put("protocol","DoH"))
+            .put("remoteNoAAAA",true)
+        val state=RouteRules.defaults().put("advancedDns",saved).put("rules",JSONArray().put(JSONObject()
+            .put("id","block-unused-resolver").put("name","Block unused resolver").put("text","10.77.0.1/32")
+            .put("mode","any").put("target","block").put("enabled",true)))
+        val original=original(true)
+        val before=state.toString()
+        val plan=requireNotNull(PacketRoutingSnapshot.prepare(state,original).captured.managed)
+        assertTrue(plan.finalDirect)
+        assertEquals("tls",plan.direct.type)
+        assertEquals("8.8.8.8",plan.direct.server)
+        assertEquals("https",plan.local.type)
+        assertEquals("10.77.0.1",plan.remote.single().server)
+        assertFalse(plan.remoteNoAAAA)
+        assertEquals(before,state.toString())
+    }
+    @Test fun singleExplicitDirectCustomResolverStaysIndependentAndUnknownDetourIsRejected(){
+        val resolver=JSONObject().put("type","https").put("tag","only").put("server","192.0.2.1")
+            .put("server_port",8443).put("path","/owned-dns").put("detour","direct")
+            .put("tls",JSONObject().put("server_name","dns.example.test"))
+        val custom=JSONObject().put("servers",JSONArray().put(resolver)).put("final","only")
+        val saved=AdvancedDnsConfig.defaults().put("enabled",true).put("custom",custom.toString())
+        val state=RouteRules.defaults().put("advancedDns",saved)
+        val original=original(true)
+        val plan=requireNotNull(PacketRoutingSnapshot.prepare(state,original).captured.managed)
+        assertTrue(plan.finalDirect)
+        assertEquals("192.0.2.1",plan.direct.server)
+        assertEquals(8443,plan.direct.port)
+        assertEquals("/owned-dns",plan.local.path)
+        assertEquals("10.77.0.1",plan.remote.single().server)
+        resolver.remove("detour")
+        saved.put("custom",custom.toString())
+        assertThrows(IllegalArgumentException::class.java){PacketRoutingSnapshot.prepare(state,original)}
+    }
     @Test fun workerRejectsAliasRecursionUnknownFieldsAndMalformedNames(){
         val original=original();val plan=PacketManagedDnsPlan.prepare(RouteRules.defaults(),original,false)
         for(change in listOf<(JSONObject)->Unit>(

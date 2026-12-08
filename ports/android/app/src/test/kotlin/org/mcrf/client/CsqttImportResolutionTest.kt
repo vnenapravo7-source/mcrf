@@ -25,6 +25,17 @@ class CsqttImportResolutionTest {
         val plan=prepare(link());val id=plan.entries.single().id
         assertThrows(IllegalArgumentException::class.java){plan.resolveCsqtt(mapOf(id to "rebirth-2.5.0"))}
     }
+    @Test fun explicitGenerationCanOptIntoAutoWithoutChangingOriginalLink(){
+        val source=link()+"&csqtt_generation=2.1.5"
+        val base=prepare(source)
+        val entry=base.entries.single()
+        assertEquals("2.1.5",CsqttImportResolution.initialChoice(entry))
+        assertEquals(setOf("2.1.5",CsqttGenerations.AUTO),CsqttImportResolution.choices(entry).keys)
+        val resolved=base.resolveCsqtt(mapOf(entry.id to CsqttGenerations.AUTO)).entries.single()
+        assertEquals(entry.original,resolved.original)
+        assertTrue(CsqttGenerations.automatic(resolved.carrier!!))
+        assertThrows(IllegalArgumentException::class.java){base.resolveCsqtt(mapOf(entry.id to "2.0"))}
+    }
     @Test fun mixedUnknownServersRequireSeparateChoicesAndRetainOriginalIds(){
         val source=link()+"\n"+link(46001)+"\nsocks5://fixture.invalid:1080"
         val base=prepare(source);val first=base.entries[0];val second=base.entries[1]

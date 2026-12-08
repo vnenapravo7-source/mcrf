@@ -10,8 +10,8 @@ class EngineUpdatePrimaryTest {
     private fun valid(kind:String="steer",spi:Int=1,api:Int=2,entry:String="org.mcrf.engines.steer.SteerEngine",hash:String="a".repeat(64),abis:Set<String> = setOf("arm64-v8a"),abi:String="arm64-v8a")=
         EngineUpdatePrimary.validate(kind,EngineUpdatePrimary.contract(kind).packageName,spi,api,entry,hash,abis,abi)
     private fun rejected(block:()->Unit){try{block();fail("Unsafe primary contract accepted")}catch(_:IllegalArgumentException){}}
-    @Test fun twoPrimaryIdentitiesAreSeparateFromTransportWorkers(){
-        assertEquals(setOf("sing-box","steer"),EngineModules.primaryCores)
+    @Test fun primaryIdentitiesAreSeparateFromTransportWorkers(){
+        assertEquals(setOf("sing-box","steer","xray-primary","xray-rust","chimera","shoes"),EngineModules.primaryCores)
         assertFalse("sing-box" in EngineModules.kinds);assertFalse("steer" in EngineModules.optionalCores)
         assertEquals("org.mcrf.engines.singbox",EngineModules.packageName("sing-box"))
         assertEquals("steer",EngineModules.kind("org.mcrf.engines.steer"))
@@ -23,6 +23,19 @@ class EngineUpdatePrimaryTest {
     @Test fun spiApiEntryAndProvenanceMismatchFailBeforeLoading(){
         valid();rejected{valid(spi=2)};rejected{valid(api=1)};rejected{valid(entry="attacker.Entry")};rejected{valid(hash="")}
     }
+    @Test fun futurePrimaryModulesHaveDistinctInstallableContracts() {
+        for(kind in listOf("xray-rust","chimera","shoes")) {
+            val core=ClientPrimaryCorePolicy.Core.parse(kind)
+            val contract=EngineUpdatePrimary.contract(kind)
+            assertTrue(core.usesConfigEnvelope())
+            assertEquals(core.packageName,contract.packageName)
+            assertEquals("mcrf-engine-$kind-arm64-v8a-release.apk",EngineModules.assetName(kind,"arm64-v8a"))
+            assertTrue(EngineUpdatePrimary.validNativeEntries(kind,"arm64-v8a",listOf("lib/arm64-v8a/libmcrf_primary.so")))
+            assertFalse(EngineUpdatePrimary.validNativeEntries(kind,"arm64-v8a",listOf("lib/arm64-v8a/libbox.so")))
+            assertThrows(EnginePackage.Unpublished::class.java) {EnginePackage.find(JSONArray(),"arm64-v8a",kind)}
+        }
+    }
+
     @Test fun unsupportedAbiNeverFallsBackToAnotherCore(){
         rejected{valid(abis=setOf("armeabi-v7a"),abi="armeabi-v7a")}
         rejected{valid(abis=setOf("arm64-v8a"),abi="x86_64")}

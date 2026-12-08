@@ -72,8 +72,8 @@ class OptionalCoreTest {
         assertFalse(thread.isAlive);assertSame(original,thrown.get());assertTrue(seen.get())
     }
     @Test fun actualProcessOwnerKeepsProcessAndConfigUntilDeathThenRetriesCleanup(){
-        val ctor=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java).apply {isAccessible=true}
-        val owner=ctor.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray")
+        val ctor=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType).apply {isAccessible=true}
+        val owner=ctor.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray",false)
         val child=Child();val root=java.nio.file.Files.createTempDirectory("optional-close-").toFile();val config=java.io.File(root,"config.json").apply {writeText("fixture")}
         val processField=OptionalCoreProcess::class.java.getDeclaredField("process").apply {isAccessible=true};processField.set(owner,child)
         OptionalCoreProcess::class.java.getDeclaredField("directory").apply {isAccessible=true}.set(owner,root)
@@ -82,7 +82,7 @@ class OptionalCoreTest {
         child.allowDeath=true;owner.close();owner.close();assertTrue(owner.isClosed());assertNull(processField.get(owner));assertFalse(root.exists())
     }
     @Test fun localFailedStartRetainsActualOwnerAndConfigWhileBlockingForAck(){
-        val owner=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java).apply {isAccessible=true}.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray")
+        val owner=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType).apply {isAccessible=true}.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray",false)
         val child=Child();val process=OptionalCoreProcess::class.java.getDeclaredField("process").apply {isAccessible=true};process.set(owner,child)
         val root=java.nio.file.Files.createTempDirectory("optional-local-rollback-").toFile();val config=java.io.File(root,"config.json").apply {writeText("fixture")}
         OptionalCoreProcess::class.java.getDeclaredField("directory").apply {isAccessible=true}.set(owner,root)
@@ -95,19 +95,22 @@ class OptionalCoreTest {
         assertFalse(thread.isAlive);assertSame(failure,thrown.get());assertTrue(owner.isClosed());assertFalse(root.exists())
     }
     @Test fun sessionRetriesFailedWorkerAndStillClosesTheOtherWorker(){
-        val ctor=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java).apply {isAccessible=true}
+        val ctor=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType).apply {isAccessible=true}
         val field=OptionalCoreProcess::class.java.getDeclaredField("process").apply {isAccessible=true}
         val goodChild=Child().apply {allowDeath=true};val badChild=Child()
-        val good=ctor.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray");field.set(good,goodChild)
-        val bad=ctor.newInstance(1081,"fixture-user-123456","fixture-pass-123456","xray");field.set(bad,badChild)
-        val session=OptionalCoreSession::class.java.getDeclaredConstructor(JSONObject::class.java,List::class.java).apply {isAccessible=true}.newInstance(JSONObject(),listOf(good,bad))
+        val good=ctor.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray",false);field.set(good,goodChild)
+        val bad=ctor.newInstance(1081,"fixture-user-123456","fixture-pass-123456","xray",false);field.set(bad,badChild)
+        // Sessions now retain workers by outbound tag to isolate per-route failures.
+        val session=OptionalCoreSession::class.java.getDeclaredConstructor(JSONObject::class.java,Map::class.java,Long::class.javaObjectType,String::class.java)
+            .apply {isAccessible=true}.newInstance(JSONObject(),mapOf("good-route" to good,"bad-route" to bad),1L,null)
+        assertFalse(session.requiresUidBypass)
         try {session.close();fail("partial cleanup acknowledged")}catch(_:IllegalStateException){}
         assertTrue(good.isClosed());assertFalse(bad.isClosed());assertFalse(session.isClosed());assertFalse(session.isAlive())
         val writes=goodChild.stopWrites;badChild.allowDeath=true;session.close();session.close()
         assertTrue(session.isClosed());assertTrue(bad.isClosed());assertEquals(writes,goodChild.stopWrites)
     }
     @Test fun directoryCleanupFailureRetainsOwnerUntilRetry(){
-        val owner=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java).apply {isAccessible=true}.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray")
+        val owner=OptionalCoreProcess::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType,String::class.java,String::class.java,String::class.java,Boolean::class.javaPrimitiveType).apply {isAccessible=true}.newInstance(1080,"fixture-user-123456","fixture-pass-123456","xray",false)
         val root=java.nio.file.Files.createTempDirectory("optional-close-foreign-").toFile()
         val foreign=java.io.File(root,"foreign.fixture").apply {writeText("test-only")}
         val directory=OptionalCoreProcess::class.java.getDeclaredField("directory").apply {isAccessible=true};directory.set(owner,root)
@@ -190,5 +193,18 @@ class OptionalCoreTest {
     @Test fun xrayDoesNotDropUnknownSettings(){reject {XrayConfig.fromSingBox(vless().put("multiplex",JSONObject().put("enabled",true)))};val source=vless();source.getJSONObject("tls").put("certificate", "fixture certificate");reject {XrayConfig.fromSingBox(source)}}
     @Test fun privateBridgeUsesAuthAndTcp(){val r=OptionalCoreConfig.Request("xray",JSONObject().put("protocol","vless"));reject {OptionalCoreConfig.privateConfig(r,1080,"short","short")};val j=OptionalCoreConfig.privateConfig(r,1080,"fixture-user-123456","fixture-password-123456");assertEquals(1,j.getInt("api"));assertEquals("127.0.0.1:1080",j.getString("socks"));val out=OptionalCoreConfig.bridgeOutbound("proxy",1080,j.getString("socks_user"),j.getString("socks_pass"));assertEquals("tcp",out.getString("network"));assertEquals("fixture-password-123456",out.getString("password"))}
     @Test fun xrayBridgeDoesNotDisableUdp(){val out=OptionalCoreConfig.bridgeOutbound("proxy",1080,"fixture-user-123456","fixture-password-123456","xray");assertFalse(out.has("network"))}
+    @Test fun xrayRejectsUnsupportedFieldsWithoutEchoingProviderKeysOrValues(){
+        val outbound=vless().put("provider-private-key-name","sensitive-value")
+        outbound.getJSONObject("tls").put("certificate","sensitive-certificate")
+        val top=assertThrows(IllegalArgumentException::class.java){XrayConfig.fromSingBox(outbound)}
+        assertTrue(top.message.orEmpty().contains("VLESS"))
+        assertTrue(top.message.orEmpty().contains("неизвестных полей: 1"))
+        assertFalse(top.message.orEmpty().contains("provider-private-key-name"))
+        outbound.remove("provider-private-key-name")
+        val tls=assertThrows(IllegalArgumentException::class.java){XrayConfig.fromSingBox(outbound)}
+        assertTrue(tls.message.orEmpty().contains("TLS"))
+        assertTrue(tls.message.orEmpty().contains("certificate"))
+        assertFalse(tls.message.orEmpty().contains("sensitive-certificate"))
+    }
     @Test fun realityAlpnNeverSilentlyDiscarded(){val source=vless();source.getJSONObject("tls").put("reality",JSONObject().put("enabled",true).put("public_key","fixture-key")).put("alpn",org.json.JSONArray().put("h2"));reject {XrayConfig.fromSingBox(source)}}
 }

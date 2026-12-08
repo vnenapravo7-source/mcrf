@@ -32,6 +32,18 @@ object AdvancedDnsDeviceChecks {
         verify(state)
         state.getJSONObject("advancedDns").put("hosts",true)
         verify(state)
+        for (strategy in listOf("ipv4_only", "ipv6_only")) {
+            val singleFamily = JSONObject(state.toString())
+            singleFamily.getJSONObject("advancedDns")
+                .put("strategy", strategy).put("remoteNoAAAA", false)
+            verify(singleFamily)
+        }
+        val timeout = RouteRules.defaults()
+            .put("advancedDns", AdvancedDnsConfig.defaults().put("enabled", true).put("fakeIp", true))
+            .put("rules", JSONArray().put(JSONObject().put("id", "fixture-timeout").put("name", "Fixture timeout")
+                .put("text", "app:org.mcrf.r8traffic\nfixture.example").put("target", "block").put("mode", "in-apps")
+                .put(AppDestinationTimeout.KEY, true)))
+        verify(timeout)
         val temporary=mutableListOf<File>()
         try {
             fun fixture(kind:String,bytes:ByteArray):String {
@@ -58,7 +70,7 @@ object AdvancedDnsDeviceChecks {
             check(!profile.has(DnsConfig.PROFILE_DNS_MARKER))
             native(profile)
         } finally { temporary.forEach {check(it.delete()||!it.exists()) {"Native DNS fixture cleanup failed"}} }
-        return "DNS/provider/native routes: 8 config cases accepted; no traffic, dataset download or catalogue change performed"
+        return "DNS/provider/native routes: 11 config cases accepted; no traffic, dataset download or catalogue change performed"
     }
     private fun variable(value:Long):ByteArray {var n=value;val out=ByteArrayOutputStream();while(n>127){out.write((n.toInt() and 127) or 128);n=n ushr 7};out.write(n.toInt());return out.toByteArray()}
     private fun blob(field:Int,bytes:ByteArray)=variable((field*8+2).toLong())+variable(bytes.size.toLong())+bytes

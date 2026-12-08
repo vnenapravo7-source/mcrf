@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <meta-data android:name="org.mcrf.engine.protocol.managed-dns" android:value="owned_kernel_dns_nat_v1" />
+        <meta-data android:name="org.mcrf.engine.protocol.block-capture" android:value="atomic_tun_peer_v1" />
+        <meta-data android:name="org.mcrf.engine.protocol.packet-pipe" android:value="owned_unix_dgram_v1" />
+        <meta-data android:name="org.mcrf.engine.protocol.packet-relay" android:value="owned_socks5_udp_relay_v1" />
+        <meta-data android:name="org.mcrf.engine.protocol.flow-adapter" android:value="owned_wg_flow_adapter_v1" />
+        <meta-data android:name="org.mcrf.engine.protocol.socks-peer-proof" android:value="owned_socks_peer_proof_v1" />
+    </application>
+</manifest>

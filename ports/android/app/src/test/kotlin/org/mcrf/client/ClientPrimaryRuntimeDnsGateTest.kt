@@ -14,6 +14,30 @@ import org.mcrf.client.ClientPrimaryRuntimeDnsGate.CompletionResult
 class ClientPrimaryRuntimeDnsGateTest {
     private val generation = 7L
 
+    @Test fun dnsRepliesCannotSurviveNetworkAndResolverSwitches() {
+        data class Resolver(val link: String, val ipv6: Boolean, val server: String, val privateDns: String? = null)
+        val wifi = Resolver("wifi", true, "192.0.2.53")
+        val lte = Resolver("lte", false, "198.51.100.53")
+        val path = PhysicalDnsPath<Resolver>()
+        assertFalse(path.isCurrent(null))
+        path.select(wifi)
+        val first = requireNotNull(path.current)
+        path.select(wifi.copy())
+        assertTrue(path.isCurrent(first))
+        path.select(lte)
+        val mobile = requireNotNull(path.current)
+        assertFalse(path.isCurrent(first))
+        assertTrue(path.isCurrent(mobile))
+        path.select(wifi)
+        assertFalse(path.isCurrent(first))
+        assertFalse(path.isCurrent(mobile))
+        for (next in listOf(wifi.copy(ipv6=false),wifi.copy(server="192.0.2.54"),wifi.copy(privateDns="resolver.test"),null)) {
+            val previous = requireNotNull(path.current)
+            path.select(next)
+            assertFalse(path.isCurrent(previous))
+        }
+    }
+
     private fun ticket(
         gate: ClientPrimaryRuntimeDnsGate,
         id: Long = 1L,

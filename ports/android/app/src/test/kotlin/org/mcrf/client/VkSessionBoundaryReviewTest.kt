@@ -27,6 +27,30 @@ class VkSessionBoundaryReviewTest {
     @Test fun tokenRefreshForSameOwnerStopsOldOperation()=changedDuringPause {account,_->account.link(VkRelayProtocol.Authorization("fixture-new-token","42",3600))}
     @Test fun cooldownIntroducedDuringPauseStopsBeforeRequest()=changedDuringPause {_,store->store.update("vk"){it.put("retryAfter",Long.MAX_VALUE)}}
     @Test fun expiryDuringPauseStopsBeforeRequest()=changedDuringPause {_,store->store.update("vk"){it.put("expires",0)}}
+    @Test fun switchWhileReadingCompleteGroupCannotReuseOldOwnersCalls() {
+        val memory=Memory()
+        var switchOnRead=false
+        lateinit var account:VkRelayAccount
+        val guarded=object:VkRelayPersistence by memory {
+            override fun get(section:String):JSONObject {
+                val value=memory.get(section)
+                if(section=="vkCallGroups" && switchOnRead) {
+                    switchOnRead=false
+                    account.link(VkRelayProtocol.Authorization("fixture-new-token","43",3600))
+                }
+                return value
+            }
+        }
+        account=VkRelayAccount(guarded,{
+            JSONObject().put("response",JSONObject().put("join_link","A".repeat(43)))
+        },{})
+        account.link(VkRelayProtocol.Authorization("fixture-old-token","42",3600))
+        account.callsFor("fixture-owner","qwdtt",1)
+        memory.update("vk"){it.put("retryAfter",Long.MAX_VALUE)}
+        switchOnRead=true
+        assertThrows(IllegalStateException::class.java){account.callsFor("fixture-owner","qwdtt",1)}
+        assertFalse(memory.get("vk").has("retryAfter"))
+    }
     @Test fun closedCallbackCannotPersistLateAuthorization() {
         val state=VkRelayProtocol.newState();var writes=0
         val gate=VkRelayCallback {writes++}

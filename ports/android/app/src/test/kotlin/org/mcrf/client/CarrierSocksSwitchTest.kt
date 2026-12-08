@@ -17,6 +17,15 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Authored, NOT RUN. Own loopback TCP/UDP only; not native/TUN/provider acceptance. */
 class CarrierSocksSwitchTest {
+    @Test fun startupProbeUsesNumericSocksAddressTypes() {
+        org.junit.Assert.assertArrayEquals(
+            byteArrayOf(5,1,0,1,1,1,1,1,1,187.toByte()),
+            CarrierSocksSwitch.connectRequest("1.1.1.1",443)
+        )
+        org.junit.Assert.assertEquals(4.toByte(),CarrierSocksSwitch.connectRequest("[2001:db8::1]",443)[3])
+        org.junit.Assert.assertEquals(3.toByte(),CarrierSocksSwitch.connectRequest("www.gstatic.com",443)[3])
+    }
+
     private class Socks(private val marker:Int,datagrams:Boolean=false):AutoCloseable{
         val retired=AtomicInteger()
         private val closed=AtomicBoolean()
@@ -24,7 +33,7 @@ class CarrierSocksSwitchTest {
         private val udp=if(datagrams)DatagramSocket(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127,0,0,1)),0))else null
         private val sockets=ConcurrentHashMap.newKeySet<Socket>()
         private val workers=Executors.newFixedThreadPool(4)
-        val endpoint=CarrierSocksSwitch.Endpoint(server.localPort,"fixture-user","fixture-pass",null){retired.incrementAndGet();close()}
+        val endpoint=CarrierSocksSwitch.Endpoint(server.localPort,"fixture-socks-user","fixture-socks-pass",null){retired.incrementAndGet();close()}
         init{workers.execute {while(!closed.get())try{
             val socket=server.accept();sockets.add(socket)
             workers.execute {try{socket.use {client->
@@ -55,7 +64,7 @@ class CarrierSocksSwitchTest {
         }}}
         override fun close(){
             if(!closed.compareAndSet(false,true))return
-            server.close();udp?.close();sockets.toList().forEach {runCatching {it.close()}}
+            server.close();udp?.close();sockets.forEach {runCatching {it.close()}}
             workers.shutdown()
             // Retirement can run on caller, never on one of these owned handlers.
             check(workers.awaitTermination(2,TimeUnit.SECONDS))
@@ -83,6 +92,42 @@ class CarrierSocksSwitchTest {
         val end=System.nanoTime()+TimeUnit.SECONDS.toNanos(2)
         while(!condition()){check(System.nanoTime()<end);Thread.sleep(10)}
     }
+    @Test fun interimHttpResponsesMustNotHideTheActualResult() {
+        val hints="HTTP/1.1 103 Early Hints\r\nLink: </asset>; rel=preload\r\n\r\n"
+        val continuing="HTTP/1.1 100 Continue\r\n\r\n"
+        fun response(value:String)=value.byteInputStream(Charsets.US_ASCII)
+        for(status in listOf(204,403,407,503)){
+            assertEquals(status,CarrierSocksSwitch.readFinalHttpStatus(response(hints+continuing+"HTTP/1.1 $status Final\r\n")))
+        }
+        assertThrows(IllegalArgumentException::class.java){CarrierSocksSwitch.readFinalHttpStatus(response(hints))}
+        assertThrows(java.io.IOException::class.java){CarrierSocksSwitch.readFinalHttpStatus(response(hints.repeat(10)))}
+    }
+
+    @Test fun acceptedSocksConnectWithoutTlsReportsTheFailedStage() {
+        Socks(65).use { fixture ->
+            val stages = mutableListOf<String>()
+            val delay = CarrierSocksSwitch.probe(fixture.endpoint, "https://owned.invalid/", 1500) { stages.add(it) }
+            assertEquals(-1L, delay)
+            assertEquals(1, stages.size)
+            assertTrue(stages.single().contains("TLS после SOCKS CONNECT"))
+            assertFalse(stages.single().contains("owned.invalid"))
+            assertFalse(stages.single().contains(fixture.endpoint.password))
+        }
+    }
+
+    @Test fun namedExitHealthChecksTheOwnedSocksAndRequiresTls() {
+        Socks(65).use {fixture->
+            val endpoint=fixture.endpoint
+            val exit=BsNativeRoutingSnapshot.Egress("a".repeat(64),endpoint.port,endpoint.username,endpoint.password)
+            val stages=mutableListOf<String>()
+            val delay=exit.checkHttps("https://owned.invalid/",1500){stages.add(it)}
+            assertEquals(-1L,delay)
+            assertTrue(stages.single().contains("TLS после SOCKS CONNECT"))
+            assertFalse(stages.single().contains(endpoint.password))
+            assertEquals(0,fixture.retired.get())
+        }
+    }
+
     @Test fun newFlowsSwitchOldTcpDrainsWithoutForcedClose(){
         Socks(65).use {a->Socks(66).use {b->CarrierSocksSwitch("a",a.endpoint).use {board->
             val old=connect(board)

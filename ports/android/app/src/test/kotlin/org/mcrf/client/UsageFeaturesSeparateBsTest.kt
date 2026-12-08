@@ -22,6 +22,7 @@ class UsageFeaturesSeparateBsTest {
             assertEquals(feature==UsageFeatures.Feature.S3_BYPASS,UsageFeatures.engine(S3BypassProfile.KIND,chosen))
             assertEquals(feature==UsageFeatures.Feature.WHITELIST,UsageFeatures.engine("csqtt",chosen))
             assertEquals(feature==UsageFeatures.Feature.S3_BYPASS,UsageFeatures.deployRecipe(S3BypassProfile.KIND,chosen))
+            assertEquals(feature==UsageFeatures.Feature.WHITELIST,UsageFeatures.deployRecipe(AndroidDeployOlcDion.RECIPE,chosen))
         }
     }
     @Test fun warpOnlyKeepsVpnConnectionSurfaceWithoutUnrelatedProtocolRows(){

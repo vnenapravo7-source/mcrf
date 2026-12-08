@@ -49,7 +49,7 @@ class ServerSwitchTransitionTest {
         assertTrue(service.contains("ServerSwitchTransition.observeCommand(intent?.getStringExtra(ServerSwitchTransition.EXTRA))"))
         assertEquals(2,Regex("ServerSwitchTransition.observeCommand\\(null\\)").findAll(service).count())
         val main=source("MainActivity")
-        assertTrue(main.contains("ServerSwitchTransition.Next.READY->prepareConnection(false,requestedWhitelists=target.whitelists)"))
+        assertTrue(main.contains("ServerSwitchTransition.Next.READY->prepareConnection(false,requestedWhitelists=target.whitelists,preferredServerId=target.id)"))
         assertTrue(main.contains("ClientPrimarySelection.validateNative(this,prepared.toString(),vpn)"))
         assertTrue(main.contains("serverSwitch.cancel();handler.removeCallbacks(serverSwitchPoll)"))
     }

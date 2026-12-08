@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PingStatusTest {
+    @Test fun appDeadlineHasItsOwnStatus() {
+        val slow = PingStatus.SLOW_RESPONSE
+        assertEquals("Долгий ответ", PingStatus.label(slow))
+        var now = 100L
+        val window=CatalogueProbeWindow(setOf("ok","failure","late","unstarted"),7_000) {now}
+        now=4_100
+        window.record("ok",120)
+        window.record("failure",-1)
+        window.record("ok",999)
+        now=7_100
+        window.record("late",110)
+        assertThrows(CatalogueProbeWindow.Expired::class.java,window::checkOpen)
+        assertEquals(mapOf("ok" to 120L,"failure" to -1L,"late" to slow,"unstarted" to slow),window.finish())
+    }
     @Test fun zeroAndBoundaryAreGood() { assertEquals(PingStatus.Tone.GOOD, PingStatus.tone(0)); assertEquals(PingStatus.Tone.GOOD, PingStatus.tone(100)) }
     @Test fun higherIsYellowNotFailure() { assertEquals(PingStatus.Tone.HIGH, PingStatus.tone(101)); assertEquals("999 мс", PingStatus.label(999)) }
     @Test fun fastestClusterIsGreenWhenEveryMeasuredServerIsAboveOneHundred() {

@@ -45,6 +45,19 @@ class AndroidDeployInventoryTest {
         assertEquals(0,inventory.getJSONObject("instances").length())
         assertTrue(history.has("legacy"))
     }
+    @Test fun nonPanelDionServiceRemainsReachableFromItsVps(){
+        val operation="12345678-1234-1234-1234-123456789abc"
+        val link=AndroidDeployOlcDion.serviceProfile(AndroidDeployTarget("192.0.2.1",sshPassword="fixture",operationId=operation,
+            options=JSONObject().put("dion_room","fixture-room").put("dion_key","ab".repeat(32))))
+        val history=JSONObject().put("dion",JSONObject().put("recipe_id",AndroidDeployOlcDion.RECIPE).put("operation_id",operation)
+            .put("ready",true).put("connections",org.json.JSONArray().put(link))
+            .put("transport_template",JSONObject().put("host","192.0.2.1").put("sshPort","22")))
+        val inventory=AndroidDeployInventory.fromHistory(JSONObject(),history)
+        assertEquals(0,inventory.getJSONObject("panels").length())
+        val instance=inventory.getJSONObject("instances").getJSONObject(inventory.getJSONObject("instances").keys().next())
+        assertEquals("",instance.getString("panelId"))
+        assertEquals("dion",ServerImport.read(link).single().carrier!!.getString("provider"))
+    }
     @Test fun sameNamedDeploymentKeepsAllOperationResults(){
         val id=java.util.UUID.randomUUID().toString()
         val history=JSONObject().put("a",result().put("deployment_id",id).put("deployment_name","Первый"))

@@ -68,7 +68,7 @@ class BsStartupPolicyTest {
         assertTrue(monitor.contains("result?.shouldSwitch(true,true,stamp.vpnSection)"))
         assertTrue(monitor.contains("result?.shouldReturn(true,stamp.vpnSection)"))
         val service=source("McrfVpnService")
-        assertTrue(service.contains("if(bs==null) startVpnWithBsPreflight(source,vpn,port,applyRoutes,requested)"))
+        assertTrue(service.contains("if(bs==null) startVpnWithBsPreflight(source,vpn,port,applyRoutes,requested,checkedXray=admitted?.xray)"))
         val preflight=service.substringAfter("// P046_BEGIN:").substringBefore("// P046_END")
         assertTrue(preflight.contains("BsStartupPolicy.start("))
         assertTrue(preflight.indexOf("rememberVpnSession(original)")<preflight.indexOf("val chosen=chooseEngine("))

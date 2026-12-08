@@ -1,5 +1,7 @@
 package org.mcrf.client
 
+import android.app.Activity
+import android.content.pm.PackageInstaller
 import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -8,6 +10,75 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EngineInstallerHardeningTest {
+    @Test fun recoveredImportCanOnlyCompleteItsExactOutstandingApkRequest() {
+        val asset = EnginePackage("arm64-v8a", "v1", java.net.URI("https://example.test/engine.apk"),
+            42, "a".repeat(64), "sing-box", 16)
+        val pending = EngineUpdateGate.Pending("12345678-1234-1234-1234-123456789abc",
+            "engine_import", "apk", "sing-box", asset.sha256, asset.bytes, 36001)
+
+        assertTrue(pending.matchesImport(36001, asset))
+        assertFalse(pending.matchesImport(36000, asset))
+        assertFalse(pending.matchesImport(36001, asset.copy(engine = "xray")))
+        assertFalse(pending.matchesImport(36001, asset.copy(sha256 = "b".repeat(64))))
+        assertFalse(pending.matchesImport(36001, asset.copy(bytes = 43)))
+        assertFalse(pending.copy(owner = "openflux_update").matchesImport(36001, asset))
+        assertFalse(pending.copy(action = "remove", digest = "", bytes = 0).matchesImport(36001, asset))
+    }
+
+    @Test fun platformVerificationFailureDoesNotLookLikeABusyEngine() {
+        val message = EngineImportPresentation.rejected(-22)
+        assertTrue(message.contains("проверки безопасности") && message.contains("−22"))
+        assertFalse(EngineImportPresentation.rejected(null).contains("−22"))
+        assertTrue(EngineImportPresentation.rejected(-7).contains("другим ключом"))
+    }
+
+    @Test fun symbolicInstallerOnlyUsesKnownLeadingReasonsAndDiscardsRawMessage() {
+        assertEquals(-22,EngineImportPresentation.legacyStatusMessage("INSTALL_FAILED_VERIFICATION_FAILURE: /private/path"))
+        assertEquals(-113,EngineImportPresentation.legacyStatusMessage("INSTALL_FAILED_NO_MATCHING_ABIS"))
+        assertNull(EngineImportPresentation.legacyStatusMessage("APK /private/path INSTALL_FAILED_VERIFICATION_FAILURE"))
+        assertNull(EngineImportPresentation.legacyStatusMessage("INSTALL_FAILED_VERIFICATION_FAILURE_UNKNOWN"))
+        assertFalse(EngineImportPresentation.androidResult(36000,1,-22,null,null).contains("private"))
+    }
+
+    @Test fun onlyRecognisedAndroidSuccessCanWaitForAnExactApkReceipt() {
+        assertEquals(Activity.RESULT_OK, EngineImportPresentation.terminalResult(Activity.RESULT_OK))
+        assertEquals(Activity.RESULT_CANCELED, EngineImportPresentation.terminalResult(Activity.RESULT_CANCELED))
+        for (result in listOf(-22, 1, 2, 42, Int.MAX_VALUE)) {
+            assertEquals(Activity.RESULT_FIRST_USER, EngineImportPresentation.terminalResult(result))
+        }
+        assertEquals(Activity.RESULT_FIRST_USER, EngineImportPresentation.terminalResult(Activity.RESULT_OK, legacy = -22))
+        assertEquals(Activity.RESULT_FIRST_USER, EngineImportPresentation.terminalResult(Activity.RESULT_OK,
+            session = PackageInstaller.STATUS_FAILURE_BLOCKED))
+        assertTrue(EngineImportPresentation.androidResult(36000, 42, null, null, null).contains("ActivityResult=42"))
+    }
+
+    @Test fun catalogueAggregateRequiresTheLegacyPackageId() {
+        val dedicated=EngineModules.packageName("wdtt")
+        assertTrue(EngineArchivePolicy.matchesPackage(EngineModules.LEGACY,null,catalogueAggregate=true))
+        assertFalse(EngineArchivePolicy.matchesPackage(dedicated,null,catalogueAggregate=true))
+        assertTrue(EngineArchivePolicy.matchesPackage(dedicated,null))
+        assertTrue(EngineArchivePolicy.matchesPackage(BsEngineContract.PACKAGE,"csqtt25"))
+        assertFalse(EngineArchivePolicy.matchesPackage(BsEngineContract.PACKAGE,"wdtt"))
+    }
+    @Test fun separateSystemRefusalsGiveDifferentNextSteps() {
+        val reasons = mapOf(-4 to "Освободите место", -12 to "более новая версия Android",
+            -16 to "Архитектура", -113 to "Архитектура", -21 to "не успел",
+            -25 to "более новую версию", -111 to "профиле", -124 to "таблица ресурсов",
+            -127 to "группу разрешений", -128 to "активировать пакет", -130 to "сертификат общей библиотеки",
+            -131 to "нативные библиотеки")
+        reasons.forEach { (code, reason) ->
+            assertTrue(EngineImportPresentation.rejected(code).contains(reason))
+        }
+    }
+
+    @Test fun minSdkAppliesToEveryDeviceGeneration() {
+        for (deviceApi in 29..37) {
+            EngineArchivePolicy.requireDeviceSdk(deviceApi - 1, deviceApi)
+            EngineArchivePolicy.requireDeviceSdk(deviceApi, deviceApi)
+            rejected("API $deviceApi") { EngineArchivePolicy.requireDeviceSdk(deviceApi + 1, deviceApi) }
+        }
+    }
+
     private fun rejected(key:String,action:()->Unit) {
         val error=try {action();null} catch(e:IllegalArgumentException) {e}
         assertNotNull("Must reject $key",error)
@@ -56,6 +127,58 @@ class EngineInstallerHardeningTest {
         }
         gate.launched();gate.paused();assertTrue(gate.consume(true))
         assertEquals("install-ready",EngineInstallPermission.resumePhase(true,true))
+    }
+    @Test fun platformRejectionRetainsStagedApkAndNeverArmsAnAutomaticRetry() {
+        val archive = Files.createTempFile("rejected-engine-", ".apk").toFile()
+        try {
+            val state = EngineImportUi.State("").apply {
+                requestedEngine = "sing-box"
+                phase = "installing"
+                file = archive
+                received = 12L
+                automaticInstall = true
+                stopDeadline = 42L
+            }
+            state.installerRejected("Android отклонил APK.")
+            assertEquals("install-rejected", state.phase)
+            assertEquals("Android отклонил APK.", state.error)
+            assertEquals(archive, state.file)
+            assertEquals(12L, state.received)
+            assertEquals(0L, state.stopDeadline)
+            assertFalse(state.automaticInstall)
+            assertFalse(state.restageMissingArchive())
+            assertTrue(archive.delete())
+            assertTrue(state.restageMissingArchive())
+            assertEquals("download-ready", state.phase)
+        } finally {
+            archive.delete()
+        }
+    }
+    @Test fun discardedStagedArchiveRequiresDownloadWithoutLosingQueuedEngine() {
+        val archive = Files.createTempFile("staged-engine-", ".apk").toFile()
+        try {
+            val state = EngineImportUi.State("").apply {
+                requestedEngine = "sing-box"
+                phase = "install-ready"
+                file = archive
+                received = 10L
+                automaticInstall = true
+                downloadApproved = true
+                stopDeadline = 42L
+            }
+            assertFalse(state.restageMissingArchive())
+            assertTrue(archive.delete())
+            assertTrue(state.restageMissingArchive())
+            assertEquals("download-ready", state.phase)
+            assertEquals("sing-box", state.requestedEngine)
+            assertNull(state.file)
+            assertEquals(0L, state.received)
+            assertEquals(0L, state.stopDeadline)
+            assertFalse(state.automaticInstall)
+            assertFalse(state.downloadApproved)
+        } finally {
+            archive.delete()
+        }
     }
     @Test fun metadataKindRejectsNonStringWithoutCoercion() {
         for(value in listOf<Any>(1,1L,true,listOf("sing-box"))) {
@@ -133,5 +256,15 @@ class EngineInstallerHardeningTest {
         rejected("не совпадает") {EngineSignerPolicy.requireSame(setOf(id),setOf(id,other))}
         rejected("не совпадает") {EngineSignerPolicy.requireSame(setOf(other),setOf(id))}
         rejected("сертификат") {EngineSignerPolicy.certificateIdentity(byteArrayOf())}
+    }
+
+    @Test fun downloadChecksAvailableSpaceWithoutInventingAnAndroidInstallerResult() {
+        val bytes = 52L * 1024 * 1024
+        for (available in listOf(0L, bytes - 1)) {
+            rejected("недостаточно места") { EngineArchivePolicy.requireCacheSpace(bytes, available) }
+        }
+        for (available in listOf(bytes, bytes + 1, Long.MAX_VALUE)) {
+            EngineArchivePolicy.requireCacheSpace(bytes, available)
+        }
     }
 }

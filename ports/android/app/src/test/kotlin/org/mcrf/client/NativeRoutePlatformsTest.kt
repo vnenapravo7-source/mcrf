@@ -42,6 +42,25 @@ class NativeRoutePlatformsTest {
         child.cancelDns(7,1);child.closeDefaultMonitor(7)
         assertEquals(0,parent.binds);assertEquals(0,parent.closes)
     }
+    @Test fun independentlyPinnedWorkerOnlyUsesItsBorrowedSocketWhileLive() {
+        var stopping = false
+        var binds = 0
+        val owner = NativeRoutePlatforms.independentlyPinned(7,{stopping}) { generation,descriptor ->
+            binds++
+            generation == 7L && descriptor == 41
+        }
+        val entry = owner.child(7)
+        assertTrue(entry.protectAndBind(7,41))
+        assertFalse(entry.protectAndBind(8,41))
+        assertThrows(IOException::class.java) {
+            entry.exchangeDns(7,Platform.DnsQuery(1,ByteArray(12),1000))
+        }
+        stopping = true
+        assertFalse(entry.protectAndBind(7,41))
+        assertEquals(1,binds)
+        owner.close()
+    }
+
     @Test fun retiredSlotsCannotBeResurrectedInTheSameRun(){
         val parent=Parent();val owner=NativeRoutePlatforms(parent.platform,7){false}
         owner.child(0).close()

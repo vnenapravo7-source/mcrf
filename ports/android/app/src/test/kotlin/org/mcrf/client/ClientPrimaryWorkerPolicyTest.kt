@@ -10,15 +10,17 @@ class ClientPrimaryWorkerPolicyTest {
     @Test fun bootstrapHasItsOwnSlotAndCannotRunPacketOrRouteCommands(){
         assertEquals(":primaryBootstrap",ClientPrimaryWorkerWire.processSuffix(ClientPrimaryBootstrapWorkerService::class.java))
         for(command in listOf("INIT","VALIDATE","START","STOP"))assertTrue(ClientPrimaryWorkerWire.bootstrapCommand(command))
-        for(command in listOf(null,"","PLAN","PROBE_STEER","INIT_PACKET","START_PACKET","OPEN_ROUTE","OPEN_PACKET_ROUTE","ATTACH_ROUTE_PIPE","HEALTH"))
+        for(command in listOf(null,"","PLAN","INIT_BS","VALIDATE_BS","START_BS","PROBE_STEER","INIT_PACKET","START_PACKET","OPEN_ROUTE","OPEN_PACKET_ROUTE","ATTACH_ROUTE_PIPE","HEALTH"))
             assertFalse(ClientPrimaryWorkerWire.bootstrapCommand(command))
         assertFalse(ClientPrimaryWorkerWire.isRouteWorker(ClientPrimaryBootstrapWorkerService::class.java))
     }
     @Test fun separateValidationWorkerCannotRunProbeTunOrProtocolRoles(){
         assertEquals(":primaryValidation",ClientPrimaryWorkerWire.processSuffix(ClientPrimaryValidationWorkerService::class.java))
-        for(command in listOf("INIT","VALIDATE","STOP"))assertTrue(ClientPrimaryWorkerWire.validationCommand(command))
-        for(command in listOf(null,"","START","PLAN","PROBE_STEER","INIT_PACKET","START_PACKET","OPEN_ROUTE","OPEN_PACKET_ROUTE","ATTACH_ROUTE_PIPE","HEALTH"))
+        for(command in listOf("INIT","VALIDATE","INIT_BS","VALIDATE_BS","STOP"))assertTrue(ClientPrimaryWorkerWire.validationCommand(command))
+        for(command in listOf(null,"","START","START_BS","PLAN","PROBE_STEER","INIT_PACKET","START_PACKET","OPEN_ROUTE","OPEN_PACKET_ROUTE","ATTACH_ROUTE_PIPE","HEALTH"))
             assertFalse(ClientPrimaryWorkerWire.validationCommand(command))
+        assertTrue(ClientPrimaryWorkerWire.validationCommand("PLAN", xray = true))
+        assertFalse(ClientPrimaryWorkerWire.validationCommand("START", xray = true))
     }
     @Test fun onewayMissingPidStillRequiresExactOwnerCapabilityAndGeneration() {
         fun allowed(pid:Int=0,owner:Int=42,oneway:Boolean=true,token:Boolean=true,gen:Long=7,expected:Long=7)=
@@ -66,7 +68,17 @@ class ClientPrimaryWorkerPolicyTest {
             envelope().put("mode", "VPN"), envelope().put("unknown", true),
             envelope().apply { remove("metered") }
         )) reject { ClientPrimaryWorkerWire.checkSingBoxEnvelope(bad.toString(), Engine.Mode.VPN) }
-        reject { ClientPrimaryWorkerWire.checkSingBoxEnvelope(" ".repeat(ClientPrimaryWorkerWire.MAX_INPUT + 1), Engine.Mode.VPN) }
+        reject { ClientPrimaryWorkerWire.checkSingBoxEnvelope(" ".repeat(ClientPrimaryWorkerWire.MAX_SINGBOX_SETTINGS + 1), Engine.Mode.VPN) }
+    }
+
+    @Test fun compiledSingBoxSettingsCanExceedTheSourceImportLimit() {
+        val wire=ClientPrimaryWorkerWire
+        val config=JSONObject().put("rules", "rule,".repeat(900_000))
+        val settings=JSONObject().put("schema",1).put("mode","vpn").put("metered",false).put("config",config).toString()
+        assertTrue(settings.length>wire.MAX_INPUT)
+        assertTrue(settings.length<wire.inputLimit(singBox=true))
+        assertEquals(wire.MAX_INPUT,wire.inputLimit(singBox=false))
+        wire.checkSingBoxEnvelope(settings,Engine.Mode.VPN)
     }
 
     @Test fun deferredRequestIsBoundToExactProfileSettingsAndCapabilities() {

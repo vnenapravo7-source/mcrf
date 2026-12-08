@@ -54,8 +54,9 @@ object DnsRuntimeDeviceChecks {
             check(input.createNewFile());android.system.Os.chmod(input.absolutePath,0x180);input.writeText(data.toString())
             var started=false
             try{
-                context.startForegroundService(Intent().setClassName(context.packageName,"${context.packageName}.DebugLanSharingService")
-                    .putExtra("fixture",name).putExtra("reply",remote));started=true
+                checkNotNull(context.startForegroundService(Intent().setClassName(context.packageName,"org.mcrf.client.DebugLanSharingService")
+                    .putExtra("fixture",name).putExtra("reply",remote))) {"DNS fixture service is not registered"}
+                started=true
                 check(ready.await(20,TimeUnit.SECONDS)&&completed.count!=0L){"Native DNS listener did not start: $startupFailure"}
                 fun query(label:String,type:Int=1):ByteArray {
                     val id=(System.nanoTime() and 65535).toInt()

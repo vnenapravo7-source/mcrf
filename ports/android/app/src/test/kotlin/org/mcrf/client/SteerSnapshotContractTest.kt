@@ -3,6 +3,7 @@ package org.mcrf.client
 import org.json.JSONObject
 import org.json.JSONArray
 import org.mcrf.steerprep.SteerGeoProjection
+import org.mcrf.steerprep.SteerMcrfSnapshotAdapter
 import java.nio.file.Files
 import org.junit.Assert.*
 import org.junit.Test
@@ -112,6 +113,87 @@ class SteerSnapshotContractTest {
         assertFalse(SteerSnapshotContract.parse(caps).geoRules);assertFalse(SteerSnapshotContract.parse(caps).nativeAddressRules)
         assertFalse(SteerSnapshotContract.parse(caps).perFlowRules)
     }
+
+    @Test fun managedGeoPlanKeepsFourDigitIdsAndCompilesEveryDatBatch() {
+        val codes=List(2048){"owned-$it"}
+        val selectors=JSONArray()
+        val rows=JSONArray()
+        val dat=java.io.ByteArrayOutputStream()
+        for((batch,indices) in codes.indices.chunked(64).withIndex()) {
+            val target=if(batch%2==0)"direct"else "proxy"
+            val references=JSONArray()
+            for(index in indices) {
+                val code=codes[index]
+                selectors.put(JSONObject().put("kind","geosite").put("code",code).put("target",target)
+                    .put("managedRule",true).put("bound",true))
+                references.put("mcrf-geo-$index")
+                dat.write(geoBlob(1,geoBlob(1,code.toByteArray())+geoBlob(2,geoDomain(3,"$code.test"))))
+            }
+            rows.put(JSONObject().put("id","rule-$batch").put("target",target)
+                .put("nativeMatch",JSONObject().put("rule_set",references)))
+        }
+        val geo=GeoDataConfig.defaults().put("selectors",selectors).put("providerRules",rows)
+        val state=JSONObject().put("rules",JSONArray()).put("geoData",geo)
+        val plan=SteerGeoProjection.plan(state)
+        assertEquals(codes.indices.toSet(),plan.neededSelectors)
+        assertEquals("owned-2047",plan.selector(2047).getString("code"))
+        assertEquals(32,plan.rules().length())
+        assertEquals("proxy",plan.rules().getJSONObject(31).getString("target"))
+        val compiled=mutableListOf<String>()
+        SteerGeoPreparation.convertBatches(dat.toByteArray(),"geosite",codes,{true}){code,payload->
+            val predicate=JSONObject(payload.toString(Charsets.UTF_8)).getJSONArray("rules").getJSONObject(0)
+            assertEquals("$code.test",predicate.getJSONArray("domain").getString(0))
+            compiled.add(code)
+        }
+        assertEquals(codes,compiled)
+        val caps=JSONObject().put("api_version",2).put("mcrf_snapshot_model",2).put("geo_rules","owned_pinned_geo")
+        rejectGeoDat {SteerSnapshotContract.parse(caps).requireGeoCapacity(setOf(255))}
+        rejectGeoDat {SteerSnapshotContract.parse(caps.put("geo_selector_limit","2048")).requireGeoCapacity(setOf(2047))}
+        val prior=SteerSnapshotContract.parse(caps.put("geo_selector_limit",256))
+        prior.requireGeoCapacity(setOf(255))
+        rejectGeoDat {prior.requireGeoCapacity(setOf(256))}
+        SteerSnapshotContract.parse(caps.put("geo_selector_limit",2048)).requireGeoCapacity(plan.neededSelectors)
+        val lastMatch=rows.getJSONObject(31).getJSONObject("nativeMatch")
+        val lastReferences=lastMatch.getJSONArray("rule_set")
+        lastReferences.put("mcrf-geo-2047")
+        rejectGeoDat {SteerGeoProjection.plan(state)} // one row must never contain 65 references
+        for(invalid in listOf("mcrf-geo-2048","mcrf-geo-0204","mcrf-geo-10000")){
+            lastMatch.put("rule_set",invalid)
+            rejectGeoDat {SteerGeoProjection.plan(state)}
+        }
+        geo.remove("providerRules")
+        for(i in 0 until selectors.length()) {
+            selectors.getJSONObject(i).remove("managedRule")
+            selectors.getJSONObject(i).remove("bound")
+        }
+        rejectGeoDat {SteerGeoProjection.plan(state)}
+    }
+
+    @Test fun happStrategyRequiresWorkerSupportOnlyForAffectedAddressRules() {
+        val rows=JSONArray()
+        val row=JSONObject().put("id","happ-rule").put("target","direct").put("happRoutingScope","provider")
+        rows.put(row)
+        val state=JSONObject().put("rules",rows).put("geoData",GeoDataConfig.defaults())
+        fun issues(supported:Boolean)=SteerMcrfSnapshotAdapter.checkHappRules(SteerGeoProjection.plan(state),supported).map {it.code}
+        val caps=JSONObject().put("api_version",2).put("mcrf_snapshot_model",2)
+        assertFalse(SteerSnapshotContract.parse(caps).happAsIs)
+        assertFalse(SteerSnapshotContract.parse(caps.put("happ_domain_strategy",true)).happAsIs)
+        val supported=SteerSnapshotContract.parse(caps.put("happ_domain_strategy","literal_ip_asis_v1")).happAsIs
+        assertTrue(supported)
+        row.put("nativeMatch",JSONObject().put("ip_cidr",JSONArray().put("192.0.2.0/24")))
+            .put("happDomainStrategy","AsIs")
+        assertEquals(listOf("HAPP_ASIS_UPGRADE"),issues(false))
+        assertTrue(issues(supported).isEmpty())
+        row.put("happDomainStrategy","IPIfNonMatch")
+        assertEquals(listOf("HAPP_IP_IF_NON_MATCH"),issues(supported))
+        row.put("happDomainStrategy","IPOnDemand")
+        assertEquals(listOf("HAPP_IP_ON_DEMAND"),issues(supported))
+        row.put("nativeMatch",JSONObject().put("domain_suffix",JSONArray().put("owned.test")))
+        assertTrue(issues(false).isEmpty())
+        row.put("literalIpOnly",true)
+        assertEquals(listOf("HAPP_MATCH"),issues(supported))
+    }
+
     @Test fun proxyFlowRequiresSeparateExactRequestAndOwnerDeclarations() {
         val caps=JSONObject().put("api_version",2).put("mcrf_snapshot_model",2)
             .put("local_proxy","authenticated_http_socks_vpn").put("per_app_routing","original_socket_uid")

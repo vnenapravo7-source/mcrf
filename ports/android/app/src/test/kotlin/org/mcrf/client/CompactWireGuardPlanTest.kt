@@ -15,10 +15,19 @@ class CompactWireGuardPlanTest {
         assertEquals(listOf("10.8.0.2/32", "fd08::2/128"), plan.addresses)
         assertEquals(listOf("0.0.0.0/0", "::/0"), plan.routes)
         assertEquals(listOf("10.8.0.1"), plan.dns)
+        assertEquals("192.0.2.1:51820", plan.endpoint)
         assertTrue(plan.secretConfiguration().contains("endpoint=192.0.2.1:51820\n"))
         assertFalse(plan.toString().contains("010203"))
         assertFalse(plan.toString().contains(key))
         assertThrows(UnsupportedOperationException::class.java) { (plan.routes as MutableList).clear() }
+    }
+
+    @Test fun projectedRelayPeerKeepsNumericIpv6AndTheProfilePort() {
+        val original=CompactWireGuardPlan.prepare(profile(endpoint="example.org:12443"),"2001:db8::1")
+        val narrowed=CompactWireGuardPlan.withPeerRoutes(original,listOf("fd08::/64"))
+        assertEquals("[2001:db8::1]:12443",narrowed.endpoint)
+        assertTrue(narrowed.secretConfiguration().contains("endpoint=${narrowed.endpoint}\n"))
+        assertFalse(narrowed.toString().contains(narrowed.endpoint))
     }
 
     @Test fun ordersAllAwgDeviceFieldsBeforePeerAndConvertsKey() {

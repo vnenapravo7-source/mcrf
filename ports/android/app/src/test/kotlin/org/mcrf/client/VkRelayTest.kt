@@ -6,6 +6,144 @@ import org.json.JSONObject
 import org.json.JSONArray
 
 class VkRelayTest {
+    @Test fun expiredApiTokenDoesNotExpireTheConfirmedBrowserSessionOrGrantProfiles() {
+        val memory=Memory();val account=VkRelayAccount(memory)
+        account.link(VkRelayProtocol.Authorization("fixture","42",3600),false,"a".repeat(64))
+        memory.update("vk"){it.put("expires",1)}
+        assertEquals(VkRelayAccount.Status.LINKED,account.status())
+        assertEquals("42",account.callSessionOwner())
+        assertTrue(account.browserSessionAllowed())
+        assertThrows(IllegalStateException::class.java){account.runtimeToken()}
+        assertFalse(account.defaultExistingCallAccount())
+        account.requireBrowserLogin("another-owner")
+        assertTrue(account.browserSessionAllowed())
+        account.requireBrowserLogin("42")
+        assertFalse(account.browserSessionAllowed())
+        assertEquals(VkRelayAccount.Status.SIGN_IN_REQUIRED,account.status())
+        assertEquals("42",account.callSessionOwner()) // Retain identity for the pending login, not admission.
+        account.link(VkRelayProtocol.Authorization("renewed","77",3600),false)
+        assertNull(account.browserSessionProof())
+        assertEquals("77",account.callSessionOwner())
+        account.unlink();assertNull(account.callSessionOwner())
+    }
+    @Test fun browserExpiryAndReconfirmationAreIndependentOfTheApiGrant() {
+        val memory=Memory();val account=VkRelayAccount(memory)
+        account.link(VkRelayProtocol.Authorization("fixture","42",3600),false,"a".repeat(64),System.currentTimeMillis()+86400000)
+        memory.update("vk"){it.put("expires",1)}
+        account.requireBrowserLogin("42")
+        assertThrows(IllegalStateException::class.java){account.confirmBrowserSession("77","a".repeat(64))}
+        assertThrows(IllegalStateException::class.java){account.confirmBrowserSession("42","b".repeat(64))}
+        assertFalse(account.browserSessionAllowed())
+        account.confirmBrowserSession("42","a".repeat(64))
+        assertTrue(account.browserSessionAllowed())
+        memory.update("vk"){it.put("browserExpires",1)}
+        assertFalse(account.browserSessionAllowed());assertNull(account.callSessionOwner())
+        assertEquals(VkRelayAccount.Status.SIGN_IN_REQUIRED,account.status())
+        assertThrows(IllegalStateException::class.java){account.confirmBrowserSession("42","a".repeat(64))}
+    }
+    @Test fun cookieExpiryComesFromTheProviderWithoutInventingAYear() {
+        val now=System.currentTimeMillis()
+        val cookies=mapOf("https://vk.ru/" to listOf("remixsid=fixture; Max-Age=31536000; Path=/; Secure; HttpOnly"),
+            "https://login.vk.ru/" to listOf("p=fixture; Max-Age=20000000; Path=/; Secure; HttpOnly"))
+        assertEquals(now+20000000000L,VkBrowserSessionBinding.expiry(cookies,now))
+        assertEquals(0,VkBrowserSessionBinding.expiry(mapOf("https://vk.ru/" to listOf("remixsid=fixture; Path=/")),now))
+        assertEquals(0,VkBrowserSessionBinding.expiry(emptyMap(),now))
+        assertEquals(now,VkBrowserSessionBinding.expiry(mapOf("https://vk.ru/" to listOf("remixsid=fixture; Max-Age=0")),now))
+    }
+    @Test fun browserBindingTracksOnlyTheActualSessionAndRejectsCookieReplacement() {
+        val cookie=mapOf("https://vk.ru/" to "remixsid=fixture-session; other=one", "https://login.vk.ru/" to "p=fixture-auth")
+        val proof=VkBrowserSessionBinding.proof(cookie)
+        assertNotNull(proof)
+        assertEquals(proof,VkBrowserSessionBinding.proof(cookie+mapOf("https://vk.ru/" to "other=changed; remixsid=fixture-session")))
+        assertNotEquals(proof,VkBrowserSessionBinding.proof(cookie+mapOf("https://vk.ru/" to "remixsid=different-account")))
+        assertNull(VkBrowserSessionBinding.proof(mapOf("https://vk.ru/" to "unrelated=fixture")))
+        val root=JSONObject().put("vk",JSONObject().put("user","42").put("token","fixture").put("browserSessionProof",proof).put("browserLoginRequired",false))
+        AndroidDeployBackupSettings.validate(root)
+        root.getJSONObject("vk").put("browserSessionProof","bad")
+        assertThrows(IllegalArgumentException::class.java){AndroidDeployBackupSettings.validate(root)}
+    }
+    @Test fun loginRequestsLongAccessWithoutAdditionalDataPermissionsAndHasOrdinaryFallback() {
+        val state="long-access-state-123456"
+        fun scope(long:Boolean)=java.net.URI(VkRelayProtocol.authorizeUrl(state,long)).rawQuery.split('&')
+            .single {it.startsWith("scope=")}.substringAfter('=').split(',').toSet()
+        assertEquals(setOf("messages","offline"),scope(true))
+        assertEquals(setOf("messages"),scope(false))
+        val callback="https://oauth.vk.com/blank.html#state=$state&error="
+        assertTrue(VkRelayProtocol.longAccessUnavailable(callback+"invalid_scope",state))
+        assertTrue(VkRelayProtocol.longAccessUnavailable(callback+"unsupported_scope",state))
+        assertFalse(VkRelayProtocol.longAccessUnavailable(callback+"access_denied",state))
+        assertFalse(VkRelayProtocol.longAccessUnavailable(callback+"invalid_scope","different-state"))
+        assertFalse(VkRelayProtocol.longAccessUnavailable((callback+"invalid_scope").replace("oauth.vk.com","untrusted.invalid"),state))
+        assertFalse(VkRelayProtocol.longAccessUnavailable(callback+"invalid_scope&access_token=fixture",state))
+        assertFalse(VkRelayProtocol.longAccessUnavailable(callback+"invalid_scope&state=$state",state))
+    }
+    @Test fun providerSuppliedNonExpiringAndYearLongGrantsKeepTheirActualExpiry() {
+        val store=Memory();val account=VkRelayAccount(store)
+        account.link(VkRelayProtocol.Authorization("fixture","42",0),enableExistingCallDefault=false)
+        assertEquals(Long.MAX_VALUE,store.get("vk").getLong("expires"))
+        val before=System.currentTimeMillis()
+        account.link(VkRelayProtocol.Authorization("fixture-year","42",31_536_000),enableExistingCallDefault=false)
+        val expires=store.get("vk").getLong("expires")
+        assertTrue(expires in before+31_536_000_000L..System.currentTimeMillis()+31_536_000_000L)
+        assertFalse(account.defaultExistingCallAccount())
+    }
+    @Test fun scopedLoginGrantsOnlyChosenCallsAndPreservesPreviousConsent() {
+        val account=VkRelayAccount(Memory())
+        val first=JSONObject().put("type","qwdtt").put("hashes",JSONArray().put(hash))
+        val second=JSONObject(first.toString()).put("name","second")
+        account.link(VkRelayProtocol.Authorization("fixture","42",3600),enableExistingCallDefault=false)
+        assertFalse(account.joinsExistingCall(first));assertFalse(account.joinsExistingCall(second))
+        account.grantExistingCalls(listOf(first))
+        assertTrue(account.joinsExistingCall(first));assertFalse(account.joinsExistingCall(second))
+        account.link(VkRelayProtocol.Authorization("fixture-renewed","42",3600),enableExistingCallDefault=false)
+        assertTrue(account.joinsExistingCall(first));assertFalse(account.joinsExistingCall(second))
+        val old=VkRelayAccount(Memory());old.link(VkRelayProtocol.Authorization("fixture","42",3600))
+        old.link(VkRelayProtocol.Authorization("fixture-renewed","42",3600),enableExistingCallDefault=false)
+        assertTrue(old.joinsExistingCall(first))
+    }
+    @Test fun scopedLoginDoesNotSaveTokenIfConsentBoundaryCannotBeSaved() {
+        val backing=Memory()
+        val failing=object:VkRelayPersistence {
+            override fun get(section:String)=backing.get(section)
+            override fun remove(section:String)=backing.remove(section)
+            override fun update(section:String,change:(JSONObject)->Unit) {
+                check(section!="vkSettings") {"fixture write failure"}
+                backing.update(section,change)
+            }
+        }
+        val account=VkRelayAccount(failing)
+        assertThrows(IllegalStateException::class.java) {
+            account.link(VkRelayProtocol.Authorization("fixture","42",3600),enableExistingCallDefault=false)
+        }
+        assertFalse(account.linked())
+    }
+    @Test fun invalidBatchConsentDoesNotPartiallyGrant() {
+        val account=VkRelayAccount(Memory())
+        val first=JSONObject().put("type","qwdtt").put("hashes",JSONArray().put(hash))
+        assertThrows(IllegalArgumentException::class.java) {account.grantExistingCalls(listOf(first,JSONObject()))}
+        assertFalse(account.joinsExistingCall(first))
+    }
+    @Test fun linkedDefaultAndExplicitGuestSurviveRestoreWithoutFallback() {
+        val memory=Memory()
+        val account=VkRelayAccount(memory)
+        val profile=JSONObject().put("type","qwdtt").put("hashes",JSONArray().put(hash))
+        val inherited=JSONObject(profile.toString()).put("name","second")
+        assertFalse(account.joinsExistingCall(profile))
+        account.link(VkRelayProtocol.Authorization("fixture","42",3600))
+        assertTrue(account.joinsExistingCall(profile))
+        account.setExistingCallConsent(profile,false)
+        assertTrue(VkRelayRuntime.prepare(profile,account).getBoolean(VkRelayRuntime.EXPLICIT_GUEST))
+        assertTrue(account.joinsExistingCall(inherited))
+        account.setDefaultExistingCallAccount(false)
+        assertFalse(account.joinsExistingCall(inherited))
+        account.setExistingCallConsent(inherited,true)
+        account.unlink()
+        AndroidDeployBackupSettings.validate(memory.snapshot())
+        val restored=VkRelayAccount(Memory(memory.snapshot()))
+        assertTrue(restored.joinsExistingCall(inherited))
+        assertEquals(false,restored.existingCallMode(profile))
+    }
+
     @Test fun explicitManualGenerationAppendsAndRetainsPartialUntilAcknowledged() {
         val memory=Memory();var requests=0
         val account=VkRelayAccount(memory,{
@@ -101,6 +239,11 @@ class VkRelayTest {
         for(url in listOf(good.replace("state=$state","state=wrong"),good+"&state=$state",good.substringBefore("&state="),good.replace("user_id=42","user_id=0"))) {
             assertTrue(VkRelayProtocol.isCallback(url));assertNull(VkRelayProtocol.authorization(url,state))
         }
+    }
+    @Test fun authorizationIsRedactedInDiagnostics() {
+        val auth=VkRelayProtocol.Authorization("fixture-access-token","8259048091",3600)
+        assertFalse(auth.toString().contains(auth.token))
+        assertFalse(auth.toString().contains(auth.user))
     }
     @Test fun selectedCountsAreScopedCachedAndBackedUp() {
         val memory=Memory();var requests=0
@@ -261,9 +404,10 @@ class VkRelayTest {
             assertEquals(count,AndroidDeployPlan.normalizedOptions(target).getJSONArray("vk_calls").length())
         }
     }
-    @Test fun manualProbeReadsNoAccountAndWritesNothing() {
+    @Test fun manualProbeReadsOnlyGlobalChoiceAndWritesNothing() {
         val persistence=object : VkRelayPersistence {
-            override fun get(section: String): JSONObject = error("No account reads")
+            override fun get(section: String): JSONObject =
+                if(section=="vkSettings")JSONObject()else error("No account credential reads")
             override fun update(section: String,change: (JSONObject) -> Unit) = error("No writes")
             override fun remove(section: String) = error("No writes")
         }

@@ -28,6 +28,41 @@ class SteerTunPlanPolicyTest {
             assertThrows(UnsupportedOperationException::class.java) { (result.excludedApps as MutableList).clear() }
         }
     }
+
+    @Test fun sharedTunDefaultsProjectToSteerWithoutOverwritingSavedOrCustomValues() {
+        val saved = ClientTunSettings(ipv6 = false, mixedPort = 12345)
+        val projected = SteerTunPlanPolicy.projectDefaults(saved)
+        assertEquals(ClientTunSettings.DEFAULT_MTU, saved.mtu)
+        assertEquals(ClientTunSettings.DEFAULT_ADDRESS4, saved.address4)
+        assertEquals(saved.copy(mtu = 1500, address4 = "10.89.0.2/32"), projected)
+        val custom = saved.copy(mtu = 1350, address4 = "172.20.3.1/30")
+        assertEquals(custom, SteerTunPlanPolicy.projectDefaults(custom))
+        assertEquals(projected.copy(mtu = 1350), SteerTunPlanPolicy.projectDefaults(saved.copy(mtu = 1350)))
+    }
+
+    @Test fun steerCarriesTheMaterializedCountryRuleInItsOriginalPosition() {
+        val country = RouteRules.russiaDirect("DOMAIN-SUFFIX,example.ru\nIP-CIDR,192.0.2.0/24")
+        val unknown = RouteRules.russiaDirect("DOMAIN,example.test").put("id", "provider").put("builtinPreset", "unrecognised")
+        val routing = RouteRules.defaults().put("rules", JSONArray().put(country).put(unknown))
+        val snapshot = ClientPrimarySelection.steerWireRouting(routing,false).getJSONArray("rules")
+        val expected = JSONObject(country.toString()).apply { remove("builtinPreset") }
+        fun fields(row: JSONObject) = row.keys().asSequence().associateWith(row::get)
+        assertEquals(fields(expected), fields(snapshot.getJSONObject(0)))
+        assertEquals(fields(unknown), fields(snapshot.getJSONObject(1)))
+        assertEquals(RouteRules.COUNTRY_DIRECT, country.getString("builtinPreset"))
+    }
+
+    @Test fun nativeCountrySetPreservesExactConditionsAndInvertedRuleSemantics() {
+        val list = (0..4999).joinToString("\n") { "sub$it.example.ru" }
+        for (rule in listOf(RouteRules.russiaDirect(list), RouteRules.outsideRussia(list))) {
+            val routing = RouteRules.defaults().put("rules",JSONArray().put(rule))
+            val prepared = ClientPrimarySelection.steerWireRouting(routing,true).getJSONArray("rules").getJSONObject(0)
+            assertEquals(rule.getString("target"),prepared.getString("target"))
+            assertEquals(RouteRules.matches(rule).getJSONObject(0).toString(),prepared.getJSONObject("nativeMatch").toString())
+            assertEquals("",prepared.getString("text"))
+            assertEquals(list,rule.getString("text"))
+        }
+    }
     @Test fun missingIpv6CaptureOrDowngradeNeverSilentlyPasses() {
         listOf(plan(false), plan(true).put("routes", JSONArray().put("0.0.0.0/0")),
             plan(true).put("addresses", JSONArray().put("10.89.0.2/32")),

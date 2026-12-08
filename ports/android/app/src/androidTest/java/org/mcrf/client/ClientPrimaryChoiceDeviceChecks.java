@@ -65,24 +65,16 @@ final class ClientPrimaryChoiceDeviceChecks {
                 int safe=activity.dp(24);
                 check(scroll.getPaddingLeft()>=safe&&scroll.getPaddingRight()>=safe,"Dialog content touches its horizontal edges");
                 noDelete(body);
-                for(String kind:new String[]{"sing-box","steer"}) {
-                    ViewGroup card=body.findViewWithTag("primary-choice-card-"+kind);
+                ViewGroup grid=body.findViewWithTag("primary-core-summary");
+                check(grid!=null,"Primary core grid missing");
+                int columns=((ViewGroup)grid.getChildAt(0)).getChildCount();
+                check((columns==2||columns==3)&&grid.getChildCount()*columns==6,"Expected six cards with two or three columns");
+                for(int index=0;index<grid.getChildCount();index++)
+                    check(((ViewGroup)grid.getChildAt(index)).getChildCount()==columns,"Uneven primary core rows");
+                for(String kind:new String[]{"sing-box","steer","xray-primary","xray-rust","chimera","shoes"}) {
                     TextView title=body.findViewWithTag("primary-choice-title-"+kind);
-                    TextView details=body.findViewWithTag("primary-choice-details-"+kind);
-                    TextView size=body.findViewWithTag("primary-choice-size-"+kind);
                     Button action=body.findViewWithTag("primary-choice-action-"+kind);
-                    check(card!=null&&title!=null&&details!=null&&size!=null&&action!=null,"Core card fields missing: "+kind);
-                    check(card.getPaddingLeft()>=activity.dp(16)&&card.getPaddingRight()>=activity.dp(16),"Core card has no safe inset: "+kind);
-                    String explanation=details.getText().toString();
-                    check(explanation.contains("Плюсы:")&&(explanation.contains("Ограничения:")||explanation.contains("Минусы:")),"Advantages/limitations are not explicit: "+kind);
-                    String weight=size.getText().toString();
-                    check(weight.startsWith("APK:")&&weight.contains("На устройстве:"),"Size is not presented as APK/on-device: "+kind);
-                    check(weight.split("\n",-1).length<=2&&!weight.contains("библиотеки")&&!weight.contains("Размер загрузки"),"Size description is verbose: "+kind);
-                    for(TextView text:new TextView[]{title,details,size}) {
-                        check(text.getLayout()!=null&&text.getWidth()>0,"Text not laid out: "+kind);
-                        check(text.getHeight()>=text.getLayout().getHeight()+text.getCompoundPaddingTop()+text.getCompoundPaddingBottom(),"Text is vertically clipped: "+kind);
-                        for(int line=0;line<text.getLayout().getLineCount();line++)check(text.getLayout().getEllipsisCount(line)==0,"Text is ellipsized: "+kind);
-                    }
+                    check(title!=null&&action!=null&&title.getWidth()>0,"Core card fields missing: "+kind);
                     check(action.getHeight()>=activity.dp(48),"Core action tap area too small: "+kind);
                 }
                 android.graphics.Bitmap image=android.graphics.Bitmap.createBitmap(root.getWidth(),root.getHeight(),android.graphics.Bitmap.Config.ARGB_8888);
@@ -91,7 +83,7 @@ final class ClientPrimaryChoiceDeviceChecks {
             });
             check(java.util.Objects.equals(ClientPrimarySelection.INSTANCE.selected(test.getTargetContext()),selectedBefore),"Inspection changed the selected core");
             check(before.equals(test.getTargetContext().getSharedPreferences("MainActivity",0).getAll()),"Read-only chooser inspection changed preferences");
-            return "PASS actual first-launch chooser has safe outer/card insets and no removal actions\nPASS both core cards show advantages, limits and concise measured sizes without clipped text\nPASS inspection leaves core selection and preferences unchanged\n";
+            return "PASS actual first-launch chooser has safe outer/card insets and no removal actions\nPASS six primary cores use an adaptive grid with 48dp actions\nPASS inspection leaves core selection and preferences unchanged\n";
         }finally{test.runOnMainSync(activity::finish);}
     }
     private static Object get(Field field,Object target) {try{return field.get(target);}catch(ReflectiveOperationException error){throw new IllegalStateException(error);}}

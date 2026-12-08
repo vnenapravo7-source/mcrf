@@ -217,7 +217,7 @@ object CoreTuningLoopbackDeviceChecks {
     }
     /** Creates a fixture-only CA/key entirely in RAM with standard Android/JCA APIs.
      * No AndroidKeyStore aliases, hidden certificate builders or persisted credentials. */
-    private fun fixtureCertificate(): Pair<java.security.KeyPair,java.security.cert.X509Certificate> {
+    internal fun fixtureCertificate(): Pair<java.security.KeyPair,java.security.cert.X509Certificate> {
         fun concat(vararg pieces: ByteArray):ByteArray {val out=java.io.ByteArrayOutputStream();pieces.forEach(out::write);return out.toByteArray()}
         fun der(tag: Int,content: ByteArray):ByteArray {
             val size=content.size;val length=if(size<128)byteArrayOf(size.toByte()) else {
