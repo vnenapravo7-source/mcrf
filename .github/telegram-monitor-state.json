@@ -546,7 +546,7 @@
     },
     "689482724": {
       "category": "android",
-      "count": 69
+      "count": 70
     },
     "747860791": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 130
+      "count": 131
     },
     "780188213": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 206
+      "count": 207
     },
     "784159022": {
       "category": "android",
@@ -1010,7 +1010,7 @@
     },
     "839727266": {
       "category": "android",
-      "count": 7
+      "count": 9
     },
     "839727546": {
       "category": "android",
@@ -1054,15 +1054,75 @@
     },
     "839789430": {
       "category": "android",
-      "count": 83
+      "count": 88
     },
     "839789434": {
       "category": "android",
-      "count": 30
+      "count": 31
     },
     "839789436": {
       "category": "android",
-      "count": 6
+      "count": 7
+    },
+    "852026743": {
+      "category": "android",
+      "count": 1
+    },
+    "852027026": {
+      "category": "android",
+      "count": 1
+    },
+    "852027401": {
+      "category": "android",
+      "count": 1
+    },
+    "852028924": {
+      "category": "android",
+      "count": 1
+    },
+    "852029220": {
+      "category": "android",
+      "count": 1
+    },
+    "852029564": {
+      "category": "android",
+      "count": 2
+    },
+    "852030188": {
+      "category": "android",
+      "count": 1
+    },
+    "852030817": {
+      "category": "android",
+      "count": 1
+    },
+    "852031287": {
+      "category": "android",
+      "count": 1
+    },
+    "852031495": {
+      "category": "android",
+      "count": 1
+    },
+    "852031655": {
+      "category": "android",
+      "count": 1
+    },
+    "852031772": {
+      "category": "android",
+      "count": 1
+    },
+    "852032145": {
+      "category": "android",
+      "count": 1
+    },
+    "852032333": {
+      "category": "android",
+      "count": 1
+    },
+    "852032566": {
+      "category": "android",
+      "count": 1
     }
   },
   "days": {
@@ -1373,17 +1433,17 @@
       "windows": 0
     },
     "2026-12-08": {
-      "android": 55,
+      "android": 83,
       "engines": 14,
       "partial": false,
-      "star_delta": 0,
-      "stars": 22,
+      "star_delta": 4,
+      "stars": 26,
       "uncertain": true,
       "windows": 0
     }
   },
-  "last_daily_date": "2026-12-06",
-  "observed_at": "2026-12-08T11:41:36.201200+03:00",
+  "last_daily_date": "2026-12-07",
+  "observed_at": "2026-12-08T23:55:36.665874+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
@@ -1418,7 +1478,7 @@
     "started_at": "2026-11-01T18:13:14.386929+03:00"
   },
   "source_status": "unavailable",
-  "stars": 22,
+  "stars": 26,
   "started_at": "2026-11-01T18:08:48.973818+03:00",
   "version": 1
 }
