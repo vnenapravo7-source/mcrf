@@ -258,7 +258,7 @@
     },
     "670210520": {
       "category": "engines",
-      "count": 362
+      "count": 364
     },
     "676472314": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 213
+      "count": 214
     },
     "784159022": {
       "category": "android",
@@ -1022,7 +1022,7 @@
     },
     "839727957": {
       "category": "android",
-      "count": 4
+      "count": 5
     },
     "839728076": {
       "category": "android",
@@ -1066,7 +1066,7 @@
     },
     "852026743": {
       "category": "android",
-      "count": 50
+      "count": 52
     },
     "852027026": {
       "category": "android",
@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 31
+      "count": 33
     },
     "852030188": {
       "category": "android",
@@ -1098,7 +1098,7 @@
     },
     "852031287": {
       "category": "android",
-      "count": 8
+      "count": 9
     },
     "852031495": {
       "category": "android",
@@ -1114,7 +1114,7 @@
     },
     "852032145": {
       "category": "android",
-      "count": 20
+      "count": 21
     },
     "852032333": {
       "category": "android",
@@ -1126,15 +1126,6 @@
     }
   },
   "days": {
-    "2026-11-08": {
-      "android": 0,
-      "engines": 10,
-      "partial": false,
-      "star_delta": 0,
-      "stars": 12,
-      "uncertain": true,
-      "windows": 0
-    },
     "2026-11-09": {
       "android": 0,
       "engines": 14,
@@ -1440,10 +1431,19 @@
       "stars": 28,
       "uncertain": true,
       "windows": 0
+    },
+    "2026-12-13": {
+      "android": 8,
+      "engines": 2,
+      "partial": false,
+      "star_delta": 1,
+      "stars": 29,
+      "uncertain": true,
+      "windows": 0
     }
   },
   "last_daily_date": "2026-12-11",
-  "observed_at": "2026-12-12T12:22:44.976157+03:00",
+  "observed_at": "2026-12-13T04:24:57.087000+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
@@ -1478,7 +1478,7 @@
     "started_at": "2026-11-01T18:13:14.386929+03:00"
   },
   "source_status": "unavailable",
-  "stars": 28,
+  "stars": 29,
   "started_at": "2026-11-01T18:08:48.973818+03:00",
   "version": 1
 }
