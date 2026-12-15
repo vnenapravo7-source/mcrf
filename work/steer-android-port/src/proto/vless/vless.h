@@ -12,22 +12,41 @@
 #define STEER_VLESS_H
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
+
+/* Хост узла для вывода «хост:порт»: адрес IPv6 — в квадратных скобках (`[2001:db8::1]:443`), иначе
+ * порт не отличить от последней группы адреса. Возвращается структурой по значению — буфер живёт
+ * до конца выражения, где вызван: `snprintf(…, vless_host_fmt(n->host).s, n->port)`. В самом поле
+ * host скобок нет (так его ждёт getaddrinfo). */
+struct vless_hostfmt { char s[132]; };
+static inline struct vless_hostfmt vless_host_fmt(const char *host) {
+    struct vless_hostfmt o;
+    size_t n = strlen(host);
+    if (n > 127) n = 127;
+    if (memchr(host, ':', n)) { o.s[0] = '['; memcpy(o.s + 1, host, n); o.s[n + 1] = ']'; o.s[n + 2] = '\0'; }
+    else { memcpy(o.s, host, n); o.s[n] = '\0'; }
+    return o;
+}
+
+/* Только отсутствие packetEncoding оставляет выбор за портом назначения и Vision. */
+enum { VLESS_UDP_AUTO, VLESS_UDP_XUDP, VLESS_UDP_PLAIN };
 
 /* Узел подписки. Строки, а не разобранные структуры: всё это едет в конфиг как есть, и
  * лишнее преобразование туда-обратно только добавило бы место для расхождения. */
 struct vless_node {
     char name[128];        /* человеческое имя из #фрагмента, уже раскодированное */
-    char host[256];
+    char host[128];
     uint16_t port;
     char uuid[64];
     char type[16];         /* tcp | grpc | xhttp | ws | httpupgrade */
     char security[16];     /* none | tls | reality */
-    char sni[256];         /* full DNS name, not a silently truncated 127-byte prefix */
-    char fp[64];           /* browser or versioned uTLS name; never truncate to 15 bytes */
-    char alpn[256];        /* exact ordered list; alpn_set distinguishes absent from empty */
-    uint8_t alpn_set, tls_fields_bad, transport_set, fp_set, sni_set;
-    uint64_t runtime_epoch49; /* immutable TLS owner, not a subscription field */
-    char pbk[64];          /* публичный ключ сервера, base64url */
+    char sni[128];         /* маскировочный домен — он же SNI в ClientHello */
+    char fp[16];           /* отпечаток браузера: chrome, firefox, qq… */
+    /* Настройки взаимоисключающих видов защиты занимают одно место. */
+    union {
+        char pbk[64];      /* REALITY: публичный ключ сервера, base64url */
+        char alpn[64];     /* TLS: протоколы через запятую */
+    };
     char sid[32];          /* short id, hex */
     char flow[32];         /* xtls-rprx-vision или пусто */
     /* xhttp, ws, httpupgrade. У ws и httpupgrade — как в ссылке, вместе с `?ed=N`: ранние данные
@@ -35,12 +54,12 @@ struct vless_node {
     char path[128];
     char service[64];      /* grpc serviceName */
     char mode[16];         /* grpc: multi/gun; xhttp: auto/packet-up… */
-    /* ws и httpupgrade: заголовок Host — параметр `host` ссылки, `host` в wsSettings или
+    /* У grpc — authority, у xhttp — host. У ws и httpupgrade заголовок Host — параметр `host` ссылки, `host` в wsSettings или
      * httpupgradeSettings конфига Xray. Пусто — sni, затем адрес узла (правило Xray). */
-    char http_host[256];
-    /* ws и httpupgrade: свои заголовки запроса — `headers` конфига Xray, строками «Имя: значение\n».
-     * У ссылки vless:// такого поля нет вовсе (формат Xray его не знает), поэтому заголовки бывают
-     * только у подписки в виде конфига. Проверены при разборе: имя — знаки токена HTTP, в значении
+    char http_host[128];
+    /* У grpc здесь только user_agent. У xhttp заголовки или настройки packet-up (sublink.h).
+     * У ws и httpupgrade свои заголовки запроса строками «Имя: значение\n».
+     * Проверены при разборе: имя — знаки токена HTTP, в значении
      * нет перевода строки (иначе один заголовок узла становился бы двумя строками запроса). */
     char headers[192];
     /* Заголовок из конфига не влез в headers или негоден — узел непригоден (skip_reason), а не
@@ -54,9 +73,11 @@ struct vless_node {
      * Снято на живой подписке: продавец объявил «50-150», мы слали 150…660, и все четыре
      * его узла xhttp отвечали отказом.
      *
-     * Ноль в pad_to означает «не объявлено» — тогда берётся умолчание Xray, 100…1000
+     * Без pad_set — «не объявлено», тогда берётся умолчание Xray, 100…1000
      * (GetNormalizedXPaddingBytes). */
     uint16_t pad_from, pad_to;
+    uint8_t pad_set;           /* набивка объявлена узлом (в том числе «0» — умолчание Xray) */
+    uint8_t xudp;              /* VLESS_UDP_* */
     /* xhttp packet-up: сколько самое большее несёт тело POST (scMaxEachPostBytes у Xray: число или
      * диапазон, клиент выбирает одно значение на соединение). Больше сервер отвечает 413.
      * post_to == 0 — не объявлено: умолчание Xray 1000000, больше любого нашего куска. */
@@ -70,8 +91,10 @@ struct vless_node {
     /* Настройки, которых клиент не умеет и которые сервер ТРЕБУЕТ (иначе соединение не откроется): узел
      * объявляется непригодным сразу, с названной причиной, а не тратит попытки сторожа. tcp_http —
      * заголовок HTTP-маскировки tcp (headerType=http); xh_extra — обфускация запросов xhttp
-     * (xPaddingObfsMode, размещения sessionID/seq/данных, downloadSettings). */
+     * (xPaddingObfsMode, размещения sessionID/seq/данных). */
     uint8_t tcp_http, xh_extra;
+    const struct xh_config *xh;
+    const char *packet_headers;
     /* Клиентская проверка сертификата узла security=tls (Xray-core: pinnedPeerCertSha256 / `pcs`,
      * verifyPeerCertByName / `vcn`; sing-box: certificate_public_key_sha256). Строки из общей таблицы
      * sub_intern, NULL — поля нет. pcs и pks — SHA-256 в hex строчными, через запятую: pcs от всего
@@ -86,6 +109,12 @@ struct vless_node {
      * узла. Живёт в узле, а не читается из глобала при подключении, чтобы клиент (client.c) не зависел
      * от разбора подписки: стенды собирают их порознь. */
     uint8_t insecure;
+    /* Первое значение, не влезшее в свой буфер (sl_set_nf, sj_str подписки). Узел с урезанным ключом,
+     * путём или именем сервера выглядит исправным и не работает, причём без единого слова в журнале:
+     * поэтому он непригоден (sl_link_usable_pre) с названной шириной, а не уходит с молча обрезанным
+     * значением. NULL — всё влезло; имя узла (name) в счёт не идёт — это подпись, а не данные. */
+    const char *trunc_what;
+    uint16_t trunc_cap;    /* ширина поля без завершающего нуля */
     char skip_reason[96];  /* почему узел непригоден — чтобы это можно было показать */
 };
 
@@ -124,7 +153,14 @@ struct vless_sub_stats {
     size_t reasons_n;                            /* сколько РАЗНЫХ причин собрано */
     size_t reasons_dropped;                      /* узлов, чья причина не влезла */
     struct vless_skip reasons[VLESS_SKIP_REASONS];
+    size_t overflow;                             /* узлов, не поместившихся в `max` разбора */
+    size_t hy2;                                  /* из foreign: при повторе за /json не теряем Hysteria2 */
 };
+
+/* Причина отказа узлу, которому не хватило места в массиве вызывающего. sl_skip_note по ней
+ * ведёт st->overflow: vless_load_sub по этому числу знает, насколько расширить массив. */
+#define VLESS_SKIP_OVERFLOW "узлов больше, чем помещается"
+
 
 /* Ключ `insecure` выхода: подписке разрешено нести узлы с allowInsecure, а клиент не проверяет
  * сертификат узлов security=tls. Ставится процессом выхода ДО разбора подписки; по умолчанию — 0.
@@ -142,7 +178,10 @@ size_t vless_parse_sub(const char *text, struct vless_node *out, size_t max,
                        struct vless_sub_stats *st);
 
 /* Файл подписки → массив узлов в куче (free вызывающему), *cnt — сколько пригодных. NULL — файл
- * не открылся или больше 64 МиБ. Ни число узлов, ни размер подписки константой не ограничены. */
+ * не открылся или больше VLESS_SUB_FILE_MAX. Число узлов константой не ограничено. Тот же потолок
+ * (64 МиБ) у разборов hysteria2 и прокси, и его же держит скачивание (subfetch.c): файл крупнее
+ * не прочтёт ни один разбор, а качать и распаковывать его на флеш незачем. */
+#define VLESS_SUB_FILE_MAX ((size_t)64 << 20)
 struct vless_node *vless_load_sub(const char *path, size_t *cnt, struct vless_sub_stats *st);
 
 #endif

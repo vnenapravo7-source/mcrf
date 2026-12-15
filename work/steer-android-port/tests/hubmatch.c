@@ -29,6 +29,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <poll.h>
 
 /* Хабу run_quiet нужен для `ip link` (hub_retune_mtu, hub_dev_up, cmd_xsteer_hub); в
  * src/lib/run.c его настоящая реализация, а здесь — ЗАПИСЬ вместо запуска: подъём устройства
@@ -96,7 +97,33 @@ static int log_lines_with(const char *log, const char *level) {
     return n;
 }
 
+#include <sys/socket.h>
+#include <errno.h>
+#include "xsconn.h"
+
+/* Один оборот настоящего цикла при непрерывном приёме и заданных часах. */
+static long long model_now;
+static int model_turns, batches;
+static long long model_clock(void) { return model_now ? model_now : xs_now_ms(); }
+static int model_poll(struct pollfd *fds, nfds_t n, int ms) {
+    if (!model_now) return poll(fds, n, ms);
+    if (++model_turns == 1) { fds[0].revents = POLLIN; return 1; }
+    errno = EIO;
+    return -1;
+}
+static int model_recv(int fd, struct mmsghdr *mm, unsigned count, int flags, struct timespec *tm) {
+    (void)fd; (void)flags; (void)tm;
+    if (++batches > 9) return 0;
+    for (unsigned i = 0; i < count; i++) mm[i].msg_len = 0;
+    return (int)count;
+}
+#define recvmmsg model_recv
+#define xs_now_ms model_clock
+#define poll model_poll
 #include "../src/proto/xsteer/xshub.c"
+#undef poll
+#undef xs_now_ms
+#undef recvmmsg
 #include "chello-frozen.h"
 
 static int fails;
@@ -141,9 +168,19 @@ static int wire_open(void) {
     return fd;
 }
 
-/* Взять следующий ушедший сегмент. -1 — не ушло ничего. */
+/* Взять следующий ушедший сегмент. -1 — не ушло ничего.
+ *
+ * ДОСТАВКА ПО ПЕТЛЕ НЕ МГНОВЕННА. send() по UDP на петле кладёт датаграмму в очередь приёма
+ * через отложенную обработку сети, и на ядре WSL2 6.18 она к следующему recv(MSG_DONTWAIT)
+ * ещё не доходит: стенд видел «не ушло ничего» на месте оповещения, а само оповещение читал
+ * следующий случай как чужой ответ (12 провалов разом). Поэтому ждём до WIRE_WAIT_MS; там,
+ * где ушло, ожидание кончается на первой датаграмме, и цену платят только проверки «не ушло
+ * ничего». */
+#define WIRE_WAIT_MS 300
 static uint8_t wire_buf[2048];
-static int wire_take(uint8_t **pay, size_t *pn) {
+static int wire_take_wait(uint8_t **pay, size_t *pn, int wait_ms) {
+    struct pollfd pf = { .fd = obs_fd, .events = POLLIN };
+    if (poll(&pf, 1, wait_ms) <= 0) return -1;
     ssize_t n = recv(obs_fd, wire_buf, sizeof(wire_buf), MSG_DONTWAIT);
     if (n < 20) return -1;
     size_t hl = (size_t)(wire_buf[12] >> 4) * 4;
@@ -153,8 +190,22 @@ static int wire_take(uint8_t **pay, size_t *pn) {
     return wire_buf[13];
 }
 
+static int wire_take(uint8_t **pay, size_t *pn) {
+    return wire_take_wait(pay, pn, WIRE_WAIT_MS);
+}
+
+/* Слить всё, что ещё в пути: опоздавшая датаграмма прошлого случая иначе пришла бы
+ * ответом следующему. */
+/* Дождаться, пока на соединении к прикрытию будет что читать (данные или FIN). Цикл воркера
+ * зовёт decoy_event по готовности из poll; стенд обязан так же, иначе на той же отложенной
+ * доставке по петле событие застаёт пустой сокет. */
+static void up_wait(const struct sess *s) {
+    struct pollfd pf = { .fd = s->up_fd, .events = POLLIN };
+    poll(&pf, 1, 1000);
+}
+
 static void wire_drain(void) {
-    while (wire_take(NULL, NULL) >= 0) {}
+    while (wire_take_wait(NULL, NULL, 20) >= 0) {}
 }
 
 /* ---- минимальный SYN с опцией MSS -------------------------------------------
@@ -188,7 +239,22 @@ static int syn_mss(const uint8_t *ip) {
 }
 
 int main(void) {
-    printf("== хаб: арифметика записи ==\n");
+    /* Таблица сессий выделяется под конфигурацию (hub_sess_table), как в cmd_xsteer_hub:
+     * стенду хватает её отрезка для одного воркера. */
+    printf("== хаб: таблица сессий по конфигурации ==\n");
+    {
+        /* 32 пира по XS_CONNS_MAX соединений на четырёх воркерах: прежняя постоянная таблица
+         * (128 мест, по 32 на воркера) занималась ими ровно, и переподключению места не было. */
+        int per = hub_sess_table(4, 32);
+        check("на воркера хватает соединений всех пиров дважды", 1,
+              per >= 32 * XS_CONNS_MAX * 2 / 4);
+        check("таблица — ровно воркеры на отрезок", (long)per * 4, (long)g_sess_n);
+        check("свободные места названы пустыми", -1, (long)g_sess[g_sess_n - 1].conn.fd);
+        free(g_sess);
+        free(g_tx_lock);
+    }
+    if (hub_sess_table(1, 1) < 2) { printf("нет таблицы сессий\n"); return 1; }
+    printf("\n== хаб: арифметика записи ==\n");
 
     /* ПРАВИЛО НАБОРА, дословно как в worker_loop: перед чтением очередного кадра цикл требует
      * off + 2 + XS_MTU_DEF + XS_TAG <= XS_MAX_RECORD, а прочитанный кадр может быть полным.
@@ -360,6 +426,18 @@ int main(void) {
         check("подавленное не сосчитано ограничителем метки времени", 0,
               (long)w.rl_stamp.held);
         check("оно сосчитано своим ограничителем", 1, (long)w.rl_reasm.held);
+        model_now = 4294967296LL - 2000;
+        s->peer_split = 1;
+        s->conn.last_rx = s->conn.last_data_tx = model_now;
+        hub_frame(&w, s, loss, ln, model_now);
+        worker_loop(&w);
+        check("очередь хаба уступила место таймерам", 1, batches > 0 && batches <= XS_BATCH_FRAMES_MAX);
+        check("на переходе через ноль пачка не растёт", 1, (long)s->batch_max);
+        model_now += XSH_REASM_COOL_MS + 2;
+        model_turns = 0;
+        worker_loop(&w);
+        check("после паузы рост возобновился", 2, (long)s->batch_max);
+        model_now = 0;
     }
 
     /* ---- кадр IPv6 и нижняя граница MTU (I-073, I-075) -----------------------
@@ -605,6 +683,7 @@ int main(void) {
             for (size_t i = 0; i < sizeof(big); i++) big[i] = (uint8_t)(i & 0xFF);
             check("  прикрытие ответило", (long)sizeof(big),
                   (long)send(up, big, sizeof(big), 0));
+            up_wait(s);
             decoy_event(&w, s, POLLIN, 1020);
             uint8_t *pay = NULL;
             size_t pn = 0, total = 0;
@@ -645,6 +724,7 @@ int main(void) {
          * ровно тот признак, ради устранения которого дорожка и заведена. */
         close(up);
         wire_drain();
+        up_wait(s);
         decoy_event(&w, s, POLLIN, 1040);
         {
             uint8_t *pay = NULL;
@@ -769,6 +849,21 @@ int main(void) {
             route_packet(&w, from, pt, pn, 1000);
             printf("  размера не назвал никто:\n");
             check("  MSS не тронут", 1460, (long)syn_mss(pt));
+
+            /* Имитируем смену владельца между выбором индекса и отправкой. */
+            d->phase = PH_EST;
+            d->peer = 0;
+            d->tx.aead = TLS13_AEAD_AES128;
+            d->tx.key_n = 16;
+            if (tls13_keys_setup(&d->tx) != 0) return 2;
+            pn = syn_build(pt, 0x0A070002u, 0x0A080002u, 1460);
+            route_packet(&w, from, pt, pn, 1000);
+            check("чужая сессия не шифрует пакет по старому индексу", 0, d->conn.seq);
+            d->peer = 1;
+            pn = syn_build(pt, 0x0A070002u, 0x0A080002u, 1460);
+            route_packet(&w, from, pt, pn, 1000);
+            check("свой пакет зашифрован ровно один раз", XS_REC_HDR + pn + XS_TAG, d->conn.seq);
+            tls13_keys_free(&d->tx);
         }
     }
 

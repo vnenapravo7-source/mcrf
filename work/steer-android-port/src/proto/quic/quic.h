@@ -1,4 +1,4 @@
-/* QUIC-соединение движка: тонкая обёртка над ngtcp2 (шаг 7 выпуска 1.10, docs/architecture.md,
+/* QUIC-соединение движка: тонкая обёртка над ngtcp2 (docs/architecture.md,
  * «Криптография»/«Туннели»: QUIC как слой).
  *
  * ЗАЧЕМ. Потребителей у слоя два, оба позже: DoQ в dnsd (1.11) и модуль hysteria2. Им нужно одно и
@@ -9,7 +9,8 @@
  * потребителя: это байты внутри потоков и датаграмм.
  *
  * МОДЕЛЬ ВЫПОЛНЕНИЯ — ОДНОПОТОЧНАЯ, ВНЕШНЯЯ ЛИНИЯ СОБЫТИЙ. Соединение владеет одним неблокирующим
- * UDP-сокетом (qc_fd) и ничего не запускает само:
+ * UDP-сокетом, а при смене локального порта ещё и предыдущим до следующего прыжка.
+ * qc_fd возвращает постоянный дескриптор готовности. Своего потока нет.
  *
  *     qc_open ─► регистрируем qc_fd() в своём epoll (EPOLLIN)
  *     готов сокет  ─► qc_on_readable()    (читает все дейтаграммы, отвечает, зовёт колбэки)
@@ -32,14 +33,16 @@
  * ЧТО ЗДЕСЬ НАМЕРЕННО ПРОСТО. Один путь (без миграции), одна пара адресов, без 0-RTT и билетов
  * сессии, без переупорядочения приёма потоков: данные передаются потребителю сразу, окно
  * приёма продлевается сразу (обратного давления на отправителя нет — потребитель, которому
- * нужно замедлить, закрывает поток). Отправка — по одной датаграмме UDP за системный вызов, без
- * GSO: на роутере узкое место — не вызовы, а шифр. */
+ * нужно замедлить, закрывает поток).
+ *
+ * ПАКЕТНЫЙ ВВОД-ВЫВОД UDP. Приём — recvmmsg (до 32 датаграмм за вызов), с UDP_GRO ядро склеивает
+ * подряд пришедшие датаграммы одного потока в одну, и слой режет их по размеру сегмента. Отправка —
+ * пачка ngtcp2 (ngtcp2_conn_write_aggregate_pkt) уходит одним sendmsg с UDP_SEGMENT, если датаграммы
+ * одного размера, иначе sendmmsg. Нет UDP_GRO или UDP_SEGMENT в ядре — слой молча остаётся на
+ * recvmmsg и sendmmsg; ошибка GSO при отправке (EIO — устройство без контрольной суммы, EINVAL)
+ * выключает GSO для этого сокета. Порядок, пейсинг и Brutal те же: пачку составляет ngtcp2. */
 #ifndef STEER_QUIC_H
 #define STEER_QUIC_H
-/* Optional host hook before connecting the outbound QUIC socket. Install before
- * starting QUIC consumers; zero accepts, nonzero rejects (socket is freed). */
-typedef int (*qc_socket_prepare_fn)(void *ctx,int fd);
-void qc_set_socket_prepare(qc_socket_prepare_fn prepare,void *ctx);
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -72,8 +75,10 @@ void qc_set_socket_prepare(qc_socket_prepare_fn prepare,void *ctx);
  * обычный QUIC его не задают. Ни того, ни другого фильтра слой не знает: он вызывает функции
  * и берёт длину результата.
  *   tx  — из src (n байт) в dst (вмещает n + 64), вернуть длину; 0 — не отправлять;
- *   rx  — из src в dst, dst МОЖЕТ совпадать с src (обработка на месте); вернуть длину; 0 —
- *         датаграмма не наша, отбросить. */
+ *   rx  — из src в dst (свой буфер соединения, вмещает QC_FILTER_RX_MAX — не слот приёма: собранный
+ *         из кусков пакет длиннее датаграммы, I-517); вернуть длину; 0 — датаграмма не наша,
+ *         отбросить. */
+#define QC_FILTER_RX_MAX 65536
 struct qc_filter {
     size_t (*tx)(void *user, uint8_t *dst, const uint8_t *src, size_t n);
     size_t (*rx)(void *user, uint8_t *dst, const uint8_t *src, size_t n);
@@ -117,9 +122,17 @@ struct qc_cfg {
      * не проверять ничего (как в hysteria2 с insecure: true). */
     int         insecure;
     /* pinSHA256: 32 байта SHA-256 листового сертификата. Задан — цепочка и имя НЕ проверяются
-     * (как у эталона), а после рукопожатия отпечаток сверяется, и несовпадение закрывает
+     * (правило steer), а после рукопожатия отпечаток сверяется, и несовпадение закрывает
      * соединение причиной QC_CLOSE_HANDSHAKE. Работает только с готовым cfg.tls == NULL. */
     const uint8_t *pin_sha256;
+    /* Клиентский сертификат (DER) и его ключ (SEC1 ECPrivateKey, DER): сервер узнаёт клиента по ключу
+     * (MASQUE у WARP — ключ, выданный при регистрации). NULL — без сертификата. Только со своим
+     * контекстом (cfg.tls == NULL). Ключ сервера в таком случае сверяет потребитель
+     * (qc_peer_cert в on_handshake, до первого запроса), а цепочку — никто: insecure = 1. */
+    const uint8_t *client_cert;
+    size_t      client_cert_n;
+    const uint8_t *client_key;
+    size_t      client_key_n;
     const uint8_t *ca_pem;
     size_t      ca_pem_n;
     const char *ca_file;
@@ -170,6 +183,15 @@ struct qc_cfg {
      * — с любого порта диапазона. hop_n = 0 — прыжков нет. */
     unsigned    hop_n, hop_ms;
     uint16_t    hop[QC_HOP_RANGES * 2];
+
+    /* ABI 1.9. Начальные окна по-прежнему задают max_data и max_stream_data.
+     * Нулевые потолки отключают рост. Единица измерения — байт. */
+    uint64_t    max_window, max_stream_window;
+    unsigned    hop_max_ms;     /* выбирать заново в [hop_ms, hop_max_ms], 0 — постоянный период */
+    uint8_t     hop_rebind;     /* новый локальный сокет при каждом прыжке */
+    uint8_t     no_pmtud;       /* отключить пробы MTU пути */
+    uint8_t     reno;           /* Reno при отсутствии Brutal, вместо BBR или CUBIC */
+    uint8_t     no_gso;         /* без UDP_SEGMENT, пачки через sendmmsg */
 };
 
 struct qc_stats {
@@ -181,6 +203,7 @@ struct qc_stats {
     int      handshake_done;
     int      brutal;            /* 1 — работает Brutal */
     uint64_t dg_dropped;        /* датаграмм выброшено из очереди (не влезли в пакет) */
+    uint64_t tx_calls, rx_calls;    /* системных вызовов отправки и приёма UDP (sendmsg/sendmmsg/recvmsg/recvmmsg) */
 };
 
 /* Контекст TLS отдельно от соединения: разбор корней (полторы сотни сертификатов) — не то, что
@@ -196,10 +219,17 @@ void qc_tls_early(struct qc_tls *t);
 /* Открыть соединение: сокет, TLS, первый пакет рукопожатия уходит сразу. 0 — успех, *out —
  * соединение; иначе QC_E*. ops копируется; user возвращается в колбэках. */
 int  qc_open(const struct qc_cfg *cfg, const struct qc_ops *ops, void *user, struct qc **out);
+/* Подготовка сокета хостом (по PR #12) — то же, что transport_set_socket_prepare (transport.h), для
+ * сокета qc_open и каждой его замены при прыжке. После socket(), до первого пакета. Не 0 — отказ, qc_open отдаёт QC_ESOCK и сокет
+ * закрывает сам (крючок его не закрывает). Сокет
+ * сервера (qc_listen) крючок не видит: он ничего не соединяет. */
+typedef int (*qc_socket_prepare_fn)(void *ctx, int fd);
+void qc_set_socket_prepare(qc_socket_prepare_fn fn, void *ctx);
 /* Закрыть: CONNECTION_CLOSE(app_err) серверу, затем on_closed(LOCAL). Память освобождает qc_free. */
 void qc_close(struct qc *q, uint64_t app_err);
 void qc_free(struct qc *q);
 
+/* Для ожидания EPOLLIN. С hop_rebind это epoll обоих сокетов, иначе сам сокет. */
 int  qc_fd(const struct qc *q);
 /* Мс до следующего срока: 0 — пора, -1 — сроков нет (соединение закрыто). Округляется вверх. */
 int  qc_timeout_ms(struct qc *q);
@@ -210,6 +240,8 @@ int  qc_on_timer(struct qc *q);
 int  qc_run(struct qc *q, int timeout_ms);
 
 int  qc_handshake_done(const struct qc *q);
+/* Листовой сертификат сервера (DER) в out[cap] — после рукопожатия: длина или -1. */
+int  qc_peer_cert(struct qc *q, uint8_t *out, size_t cap);
 /* 0-RTT возможен: рукопожатие ещё идёт, но потоки открывать и слать в них уже можно (cfg.early_data и
  * билет с разрешением early data). После рукопожатия — 0. */
 int  qc_early_ready(const struct qc *q);
@@ -224,12 +256,22 @@ int  qc_stream_open_uni(struct qc *q, int64_t *sid);
 ssize_t qc_stream_send(struct qc *q, int64_t sid, const uint8_t *d, size_t n, int fin);
 /* Не отправленное и не подтверждённое в потоке, байт. */
 size_t qc_stream_buffered(const struct qc *q, int64_t sid);
+/* Сколько байт ещё примет qc_stream_send в этом потоке сейчас (send_buf минус неподтверждённое): окно клиента
+ * у hysteria2 — это и есть это место. */
+size_t qc_stream_room(const struct qc *q, int64_t sid);
 /* Отменить поток (RESET_STREAM и STOP_SENDING с кодом). */
 int  qc_stream_reset(struct qc *q, int64_t sid, uint64_t app_err);
+/* Only available inside the matching on_stream_close callback. A reset can carry code 0. */
+#define QC_STREAM_TERMINAL_AVAILABLE 1u
+#define QC_STREAM_RX_RESET 2u
+#define QC_STREAM_TX_RESET 4u
+/* STOP_SENDING with code 0; a TX reset without this evidence is not clean. */
+#define QC_STREAM_TX_STOP_OK 8u
+unsigned qc_stream_terminal_flags(const struct qc *q, int64_t sid);
 /* Датаграмма: 0 — в очереди; QC_ETOOBIG — больше qc_datagram_max; QC_EAGAIN — очередь полна (64).
  * Датаграммы ненадёжны: отправленную можно потерять, повторять их — дело потребителя. */
 int  qc_datagram_send(struct qc *q, const uint8_t *d, size_t n);
-/* Наибольшая датаграмма, что влезает сейчас (0 — сервер датаграмм не принимает). */
+/* Наибольшая датаграмма, что влезает сейчас (0 — отправка сейчас невозможна). */
 size_t qc_datagram_max(const struct qc *q);
 
 /* Вернуть окна приёма (только при cfg.flow_manual): n байт потока sid отданы дальше. Ставит
@@ -245,6 +287,20 @@ void qc_flush_credit(struct qc *q);
 int  qc_set_cc(struct qc *q, uint64_t brutal_bps);
 
 void qc_stats_get(struct qc *q, struct qc_stats *st);
+
+/* Внутреннее, для стендов (в libsteer.map нет): включить и выключить пакетные пути сокета —
+ * gso: отправка одним вызовом с UDP_SEGMENT; gro: приём склеенных датаграмм (иначе recvmmsg). */
+void qc_io_force(struct qc *q, int gso, int gro);
+/* Сколько датаграмм из начала списка длин уходит одним вызовом с UDP_SEGMENT: первая задаёт размер
+ * сегмента, следующие — того же размера, меньшая — только последней; не больше 64 сегментов и
+ * 65507 байт. n == 0 — 0, иначе не меньше 1. */
+size_t qc_io_gso_run(const size_t *len, size_t n);
+/* Ошибка errno отправки с UDP_SEGMENT, после которой GSO для сокета выключается (ядро без него,
+ * устройство без контрольной суммы), а не обычная потеря (буфер полон). */
+int qc_io_gso_fatal(int err);
+/* Длина следующего куска склеенного приёма (UDP_GRO) длиной total и размером сегмента seg
+ * (0 — не склеен) начиная со смещения off; 0 — конец. */
+size_t qc_io_gro_next(size_t total, size_t seg, size_t off);
 
 #ifdef QC_WITH_SERVER
 /* Сервер ДЛЯ СТЕНДОВ (ключ QC_WITH_SERVER задают tests/qcloop.c и tests/qcserver.c, в libsteer его

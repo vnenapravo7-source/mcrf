@@ -19,9 +19,10 @@
 #include <time.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "awg.h"
+#include "plugin.h"
 #include "hwid.h"
-#include "obfs.h"
 #include "cli.h"
 #include "srs.h"
 #include "ctl.h"
@@ -34,6 +35,9 @@
 #include "fogroup.h"
 #include "fpseed.h"
 #include "recon.h"
+#include "nftdump.h"
+#include "rtnl.h"
+#include "torrent.h"
 
 static void iptables_masq_drop_all(void);   /* ниже, у apply_routing */
 static int table_has_default(int table);    /* ниже, у apply-commit */
@@ -49,13 +53,13 @@ static int table_has_default(int table);    /* ниже, у apply-commit */
  * но копятся с каждым переименованием и засоряют `ip rule show` ровно тогда,
  * когда по нему пытаются понять, куда ушёл трафик.
  *
- * Снимок прежнего реестра берётся ДО registry_assign — тот перезаписывает файл
- * текущими выходами, и после него сравнивать уже не с чем. Живой считается метка,
+ * Снимок прежнего реестра берётся до публикации новых назначений: иначе сравнивать
+ * уже не с чем. Живой считается метка,
  * которую несёт ЛЮБОЙ текущий недирект-выход: устройство здесь не проверяется
  * нарочно, у vless его создаёт сам процесс туннеля, и снять правило выхода за то,
  * что его устройство ещё не поднялось, значило бы обрубить туннель на ровном
  * месте. */
-struct oldreg { unsigned mark; int table; };
+struct oldreg { unsigned mark; int table; char name[32]; };
 
 /* Половина IPv6 выхода, которого больше нет (или всего движка при down): правило и таблица IPv6.
  * Снимается всегда, а не только у выходов с KC_IPV6: вид удалённого выхода по реестру не узнать, а
@@ -63,6 +67,16 @@ struct oldreg { unsigned mark; int table; };
 static void routing6_drop(unsigned mark, int table) {
     rule_drop6(mark, table);
     route6_flush(table);
+}
+/* Выход целиком: правило метки, таблица IPv4, затем половина IPv6. Порядок один для уборки
+ * прежнего реестра, down и снятия по списку drop. */
+static void routing_drop(unsigned mark, int table) {
+    char t[16];
+    snprintf(t, sizeof(t), "%d", table);
+    rule_drop(mark, table);
+    const char *flush[] = { "ip", "route", "flush", "table", t, NULL };
+    run(flush);
+    routing6_drop(mark, table);
 }
 /* Прежний реестр — по записи на выход, сколько их было; растёт (раньше — 16 записей, и хвост
  * реестра не убирался: правила выходов за шестнадцатым переживали удаление выхода). */
@@ -90,27 +104,50 @@ static void registry_snapshot(void) {
         }
         g_oldreg[g_oldreg_n].mark = mark;
         g_oldreg[g_oldreg_n].table = table;
+        snprintf(g_oldreg[g_oldreg_n].name, sizeof(g_oldreg[g_oldreg_n].name), "%s", name);
         g_oldreg_n++;
     }
     fclose(f);
 }
 
-static void cleanup_stale_routing(const struct spec *sp) {
+/* В новой раскладке общие с TS биты больше не различают выходы. */
+static const struct output *mark_owner(const struct spec *sp, unsigned old) {
+    unsigned mark = old & spec_mark_write_mask(sp);
+    for (size_t k = 0; k < sp->out_n; k++)
+        if (out_needs_mark(&sp->out[k]) && sp->out[k].mark == mark) return &sp->out[k];
+    return NULL;
+}
+
+/* После установки нового набора отличить записи прежнего владельца от новых
+ * будет нельзя. Ищем старое значение точно, не сужая маску до новой mesh-маски. */
+static void evict_reassigned_marks(const struct spec *sp) {
     for (size_t i = 0; i < g_oldreg_n; i++) {
-        int live = 0;
-        for (size_t k = 0; k < sp->out_n; k++)
-            if (out_needs_mark(&sp->out[k]) && sp->out[k].mark == g_oldreg[i].mark) {
-                live = 1;
-                break;
-            }
-        if (live) continue;
-        char table[16];
-        snprintf(table, sizeof(table), "%d", g_oldreg[i].table);
-        rule_drop(g_oldreg[i].mark, g_oldreg[i].table);
-        const char *flush[] = { "ip", "route", "flush", "table", table, NULL };
-        run(flush);
-        routing6_drop(g_oldreg[i].mark, g_oldreg[i].table);
+        const struct oldreg *old = &g_oldreg[i];
+        const struct output *o = mark_owner(sp, old->mark);
+        if (o && (o->mark != old->mark || strcmp(o->name, old->name)))
+            conntrack_evict(old->mark, STEER_MARK_MASK);
     }
+}
+
+/* Правило принадлежит паре (метка, таблица), маршруты — только таблице. При
+ * смене раскладки метки mesh номер таблицы остаётся прежним. */
+static void cleanup_old_pair(const struct spec *sp, unsigned mark, int table) {
+    if (!mark_owner(sp, mark)) conntrack_evict(mark, STEER_MARK_MASK);
+    for (size_t k = 0; k < sp->out_n; k++) {
+        const struct output *o = &sp->out[k];
+        if (!out_has_device(o) || o->table != table) continue;
+        if (o->mark != mark) {
+            rule_drop(mark, table);
+            rule_drop6(mark, table);
+        }
+        return;
+    }
+    routing_drop(mark, table);
+}
+
+static void cleanup_stale_routing(const struct spec *sp) {
+    for (size_t i = 0; i < g_oldreg_n; i++)
+        cleanup_old_pair(sp, g_oldreg[i].mark, g_oldreg[i].table);
 }
 
 /* ---- down: снять всё, что поставил движок ------------------------------------
@@ -128,8 +165,8 @@ static void cleanup_stale_routing(const struct spec *sp) {
  * разрешаться вовсе. То же с on_fail=drop: blackhole в таблице выхода пережил бы выключение
  * и держал трафик закрытым без всякой видимой причины.
  *
- * Все таблицы — в каждой раскладке: inet (обычное ядро), ip/ip6 (nat старого ядра, см.
- * nft_compat) и steer_obfs (правила обфускаторов). Какой таблицы нет — отказ nft молча
+ * Все таблицы: inet, ip и ip6 (остатки прежней раскладки для ядра 4.9) и steer_obfs (правила
+ * обфускаторов). Какой таблицы нет — отказ nft молча
  * значит «нечего снимать». Спека не читается: снимать надо и то, что поставила прежняя
  * спека, а реестр в состоянии — это и есть список того, что стоит в ядре. */
 int cmd_down(void) {
@@ -166,14 +203,10 @@ int cmd_down(void) {
                               tabs[i][1] ? tabs[i][1] : nft_table(), NULL };
         run(del);
     }
+    fw4_offload_update(0);
     registry_snapshot();
     for (size_t i = 0; i < g_oldreg_n; i++) {
-        char table[16];
-        snprintf(table, sizeof(table), "%d", g_oldreg[i].table);
-        rule_drop(g_oldreg[i].mark, g_oldreg[i].table);
-        const char *flush[] = { "ip", "route", "flush", "table", table, NULL };
-        run(flush);
-        routing6_drop(g_oldreg[i].mark, g_oldreg[i].table);
+        routing_drop(g_oldreg[i].mark, g_oldreg[i].table);
     }
     /* Правило и таблица пробы сторожа. Сторож снимает их сам при выходе, но init Android гасит
      * сервис SIGKILL (без gentle_kill — сразу, с ним — через 200 мс), и уборка при выходе может
@@ -232,28 +265,67 @@ static int ip6tables_nat_ok(void) {
     return ok;
 }
 
+/* Снять все наши правила MASQUERADE (метка в поле ядра steer) из nat POSTROUTING.
+ *
+ * Без пределов: прежде читалось не больше 64 правил и 31 слова на правило, и сверх того правила
+ * оставались висеть молча. Снимаются одним процессом `<tool>-restore --noflush` (все -D одной
+ * транзакцией) вместо отдельного iptables на каждое правило; не вышло (нет -restore, отказ) — по
+ * правилу, как прежде. */
 static void masq_drop_all_tool(const char *tool) {
     char mask[24], cmd[96];
     snprintf(mask, sizeof(mask), "/0x%x ", STEER_MARK_MASK);
     snprintf(cmd, sizeof(cmd), "%s -w -t nat -S POSTROUTING 2>/dev/null", tool);
     FILE *p = popen(cmd, "r");
     if (!p) return;
-    char line[512], lines[64][512];
-    int n = 0;
-    while (n < 64 && fgets(line, sizeof(line), p)) {
+    char **lines = NULL, *line = NULL;
+    size_t n = 0, cap = 0, lcap = 0;
+    ssize_t got;
+    while ((got = getline(&line, &lcap, p)) > 0) {
         if (strncmp(line, "-A POSTROUTING ", 15) || !strstr(line, mask) ||
             !strstr(line, "-j MASQUERADE")) continue;
-        snprintf(lines[n++], sizeof(lines[0]), "%s", line + 15);
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            char **g = realloc(lines, nc * sizeof(*g));
+            if (!g) break;
+            lines = g;
+            cap = nc;
+        }
+        char *d = strdup(line + 15);
+        if (!d) break;
+        d[strcspn(d, "\n")] = '\0';
+        lines[n++] = d;
     }
+    free(line);
     pclose(p);
-    for (int i = 0; i < n; i++) {
-        const char *argv[32] = { tool, "-w", "-t", "nat", "-D", "POSTROUTING" };
-        int k = 6;
-        for (char *t = strtok(lines[i], " \n"); t && k < 31; t = strtok(NULL, " \n"))
-            argv[k++] = t;
-        argv[k] = NULL;
-        run(argv);
+    if (!n) { free(lines); return; }
+
+    int done = 0;
+    snprintf(cmd, sizeof(cmd), "%s-restore -w --noflush >/dev/null 2>&1", tool);
+    FILE *r = popen(cmd, "w");
+    if (r) {
+        fputs("*nat\n", r);
+        for (size_t i = 0; i < n; i++) fprintf(r, "-D POSTROUTING %s\n", lines[i]);
+        fputs("COMMIT\n", r);
+        done = pclose(r) == 0;
     }
+    for (size_t i = 0; i < n; i++) {
+        if (!done) {
+            size_t words = 1;
+            for (const char *q = lines[i]; *q; q++) words += *q == ' ';
+            const char **argv = malloc((words + 8) * sizeof(*argv));
+            if (argv) {
+                size_t k = 0;
+                argv[k++] = tool; argv[k++] = "-w"; argv[k++] = "-t"; argv[k++] = "nat";
+                argv[k++] = "-D"; argv[k++] = "POSTROUTING";
+                for (char *t = strtok(lines[i], " "); t; t = strtok(NULL, " ")) argv[k++] = t;
+                argv[k] = NULL;
+                run(argv);
+                free(argv);
+            }
+        }
+        free(lines[i]);
+    }
+    free(lines);
 }
 
 static void iptables_masq_drop_all(void) {
@@ -333,23 +405,28 @@ static void iptables_masq_sync(const struct spec *sp) {
 /* Привязка одного выхода — тело прежнего цикла apply_routing. Одна функция на два пути: apply
  * подкомандой проходит все выходы, apply-commit демона — только те, чья часть маршрутизации
  * изменилась (apply-сверка, src/daemon/recon.c). */
-static void apply_routing_one(const struct output *o) {
-    if (!out_has_device(o)) return;
+static int apply_routing_one(const struct output *o, int watch_start) {
+    if (!out_has_device(o)) return 0;
     /* IPv6 выхода снят спекой (ipv6: off или выход рядом с донором — spec_v6_resolve): правило и
      * таблица IPv6, поставленные прежней спекой, снимаются. Вреда от них не было бы — IPv6 такого
      * выхода отвергает forward_v6 по метке, — но `ip -6 rule` с правилом выхода, который IPv6 не
      * несёт, путал бы того, кто по нему выясняет, куда уходит IPv6. */
     if (o->v6_denied) routing6_drop(o->mark, o->table);
+    /* Старт со сторожем: наличие шлюза в main не отменяет сохранённый отказ Ethernet-выхода.
+     * Даже при упавшем peer ядро может принять default via ... onlink. Возврат трафика решит
+     * первая проба (она пользуется своей таблицей, а не таблицей выхода). Устройствам без ARP
+     * оставляем прежнюю привязку прямо в устройство. */
+    if (watch_start && o->failed && iface_via_gateway(o)) return fo_fail_apply(o);
     /* Группа спеки v2, у которой по известным приговорам членов взять некого (у manual — не
      * работает выбранный член): подхват outputs_adopt_active_st принял то же решение, что примет
      * проход, и это решение — on_fail. Ставится сразу и тем же кодом, что у прохода, а не
      * устройство, которое проход через секунды сменит на запрет: иначе после старта (или
      * restart) трафик группы до первого прохода шёл бы через член, которого человек не
-     * выбирал. У выхода с одним устройством и у пула v1 `failed` — прошлый приговор пробы, и
-     * apply по-прежнему привязывает устройство: судить его может только новая проба. */
-    if (o->failed && group_named(out_group(o))) {
-        fo_fail_apply(o);
-        return;
+     * выбирал. В остальных случаях у одиночки и пула v1 apply по-прежнему привязывает
+     * устройство: `failed` у них — прошлый приговор пробы. */
+    int waiting_instance = out_derived_from(o) && (o->unavail || !device_present(o->device));
+    if (waiting_instance || o->verdict_ttl || (o->failed && group_named(out_group(o)))) {
+        return fo_fail_apply(o);
     }
     char table[16];
     snprintf(table, sizeof(table), "%d", o->table);
@@ -358,15 +435,15 @@ static void apply_routing_one(const struct output *o) {
      * каждом apply помеченный трафик выхода на миг оставался без правила и без маршрута,
      * то есть уходил напрямую, мимо туннеля, — подробно у table_bind. Маршрут первым: если
      * правила не было, появившееся должно найти в таблице устройство, а не пустоту. */
-    int rc = table_bind(o, o->device);
-    rule_ensure(o->mark, o->table);
-    /* Половина IPv6 (docs/architecture.md, «4б») — у выхода с KC_IPV6. Не встала при живом IPv4 —
-     * у устройства выключен IPv6: в таблице IPv6 запрет, и IPv6 правил выхода стоит. */
-    if (rc == 0 && route6_bind(o, o->device) != 0)
-        fprintf(stderr, LOG_W "output %s: маршрут IPv6 в %s не встал (IPv6 на устройстве "
-                        "выключен?) — IPv6 правил выхода остановлен\n", o->name, o->device);
-    if (rc != 0) {
-        fprintf(stderr, LOG_W "output %s: cannot route via %s — is the device up?\n",
+    enum table_bind_result rc = table_bind(o, o->device);
+    if (rule_ensure(o->mark, o->table)) {
+        fprintf(stderr, LOG_W "output %s: правило IPv4 не подтверждено\n", o->name);
+        return 1;
+    }
+    if (rc != TABLE_MAIN_FAILED && route6_bind(o, o->device)) return 1;
+    if (rc == TABLE_BACKSTOP_FAILED) return 1;
+    if (rc == TABLE_MAIN_FAILED) {
+        fprintf(stderr, LOG_W "выход %s: не проложить маршрут через %s — устройство поднято?\n",
                 o->name, o->device);
         /* Пустая таблица — это не «нет маршрута», а «ищи дальше»: помеченный
          * пакет провалится в следующую таблицу и уйдёт напрямую, то есть ровно
@@ -374,8 +451,9 @@ static void apply_routing_one(const struct output *o) {
          * тиком failover обязано быть закрыто, иначе защита работает не всегда,
          * а это хуже, чем не работает вовсе. */
         if (o->on_fail == FAIL_DROP) {
-            table_bind(o, NULL);
-            route6_bind(o, NULL);
+            int rc4 = table_bind(o, NULL);
+            int rc6 = route6_bind(o, NULL);
+            if (rc4 || rc6) return 1;
             fprintf(stderr, LOG_W "output %s: трафик остановлен до появления "
                             "рабочего устройства (on_fail=drop)\n", o->name);
         } else {
@@ -387,134 +465,38 @@ static void apply_routing_one(const struct output *o) {
              * прежнее устройство. */
             const char *flush[] = { "ip", "route", "flush", "table", table, NULL };
             run(flush);
+            tcp_redir_sync(o, NULL);
+            int rc6 = 0;
             if (out_route6(o)) {
-                /* IPv6 — тем же путём напрямую: правило на месте, таблица пуста. */
-                rule_ensure6(o->mark, o->table);
+                /* Политика direct не меняется при ошибке, но Apply о ней сообщает. */
+                rc6 = rule_ensure6(o);
                 route6_flush(o->table);
             }
             failopen_mark(o, 1);
+            if (rc6) return 1;
         }
     }
-}
-
-static void apply_routing(const struct spec *sp) {
-    for (size_t i = 0; i < sp->out_n; i++) apply_routing_one(&sp->out[i]);
-}
-
-/* Стоит ли в ядре таблица «<семейство> <наша таблица>». Один `nft list tables` на процесс:
- * спрашивают о двух семействах подряд, а перечень таблиц за это время не меняется. Не смогли
- * спросить — «нет»: лишний `delete` отверг бы весь набор правил, а пропущенный оставляет
- * только чужую теперь таблицу, о которой скажет diag. */
-static int nft_table_exists(const char *fam) {
-    static char list[4096];
-    static int loaded;
-    if (!loaded) {
-        loaded = 1;
-        FILE *p = popen("nft list tables 2>/dev/null", "r");
-        if (p) {
-            size_t n = fread(list, 1, sizeof(list) - 1, p);
-            list[n] = '\0';
-            pclose(p);
-        }
-    }
-    char want[96];
-    snprintf(want, sizeof(want), "table %s %s", fam, nft_table());
-    size_t wn = strlen(want);
-    for (const char *q = list; (q = strstr(q, want)) != NULL; q += wn)
-        if ((q == list || q[-1] == '\n') && (q[wn] == '\n' || q[wn] == '\0')) return 1;
     return 0;
 }
 
-/* ЧЕГО НЕ БУДЕТ НА СТАРОМ ЯДРЕ — вслух, при каждом apply в старой раскладке.
- *
- * Раскладка для 4.9 собирает всё, что ядро умеет, а без чего-то приходится обходиться. Молча
- * выбросить правило значило бы, что человек узнает о нём по симптому, — поэтому каждое
- * выброшенное называется здесь вместе с последствием. Строки идут в stderr и в журнал, как
- * остальные предупреждения apply. */
-static void report_legacy_gaps(const struct spec *sp, const struct groups *gr) {
-    if (!NFT_LEGACY) return;
-    fprintf(stderr, "steer[info] apply: ядро без nat в семействе inet — правила собраны для "
-                    "nftables старого ядра: таблицы inet и ip%s\n",
-            legacy_has_ip6(sp) ? " и ip6" : "");
-    if (zapret_present(sp) && !(g_nftc & NFTC_NOTRACK))
-        fprintf(stderr, LOG_W "ядро не знает notrack: порождённые обработчиком zapret пакеты "
-                        "(подделки, куски разрезанного) остаются на учёте conntrack. Где "
-                        "firewall отбрасывает ct state invalid, обход выходов kind=zapret "
-                        "может не срабатывать\n");
-    if (sp->traceroute_hops && has_domains(gr) && !(g_nftc & NFTC_NOTRACK))
-        fprintf(stderr, LOG_W "ядро не знает notrack: traceroute_hops на нём не действует, "
-                        "промежуточные узлы будут видны как прежде\n");
-    if (!prof()->no_resolver && !(g_nftc & NFTC_IP6NAT))
-        fprintf(stderr, LOG_W "ядро не умеет nat для IPv6: запросы DNS клиентов по IPv6 идут "
-                        "мимо резолвера ядра steer, и доменные каналы видят только тех, кто "
-                        "спрашивает по IPv4\n");
-    /* fake-IP v6 держится на dnat в ip6 (карта fakeip6): без него у доменных правил fake-IP
-     * половины IPv6 нет (dom6_ok), и AAAA их имён резолвер гасит. */
-    if (!(g_nftc & NFTC_IP6NAT) && has_fakeip(gr))
-        fprintf(stderr, LOG_W "ядро не умеет nat для IPv6: у доменных правил fake-IP нет IPv6 — "
-                        "на запросы AAAA их имён ответ пустой, и клиенты ходят к этим сайтам по "
-                        "IPv4\n");
-    if (plat()->local_channels && !(g_nftc & NFTC_IP6NAT) && has_local_domains(gr))
-        fprintf(stderr, LOG_W "ядро не умеет nat для IPv6: запросы DNS приложений телефона по "
-                        "IPv6 идут мимо резолвера ядра steer, и доменные каналы телефона их не "
-                        "видят\n");
-    /* На Android таблица nat iptables есть всегда, но PREROUTING в ней у netd — пустая
-     * oem_nat_pre, и предупреждать там не о чем (plat()->warn_iptables_nat). Почему это вообще
-     * важно — у legacy.c (шаг 4, «почему dstnat - 1»). */
-    FILE *t = plat()->warn_iptables_nat ? fopen("/proc/net/ip_tables_names", "r") : NULL;
-    if (t) {
-        char line[64];
-        int nat = 0;
-        while (fgets(line, sizeof(line), t)) if (!strncmp(line, "nat", 3)) nat = 1;
-        fclose(t);
-        if (nat)
-            fprintf(stderr, LOG_W "на этом ядре работает и nat iptables: для соединений, "
-                            "которые не забрало ядро steer, его правила PREROUTING (пробросы "
-                            "портов) не сработают — старое ядро не даёт двум таблицам nat "
-                            "поделить один хук\n");
-    }
+static int apply_routing(const struct spec *sp) {
+    for (size_t i = 0; i < sp->out_n; i++)
+        if (apply_routing_one(&sp->out[i], 0)) return 1;
+    return 0;
 }
 
-/* Умеет ли ЯДРО отдавать пакеты в очередь nfqueue.
- *
- * ЗАЧЕМ ОТДЕЛЬНАЯ ПРОВЕРКА. Без модуля nft_queue правило `queue num N` не отвергается
- * разбором — оно отвергается ядром, и nft говорит об этом так: «Could not process rule: No
- * such file or directory» с указателем на слово queue. Дословно проверено на роутере
- * (OpenWrt 25.12, nftables 1.1.6, kmod-nft-queue не установлен). Прочитать в этом «нет
- * пакета kmod-nft-queue» невозможно, а последствие — отказ ВСЕЙ транзакции: `nft -f`
- * атомарен, поэтому вместе с очередью не встают ни наборы, ни метки, ни перенаправление
- * DNS. То есть один незнакомый роутеру вид выхода снимает маршрутизацию целиком.
- *
- * Зависимость пакета этого не закрывает, и это главный довод. Движок ставят файлом из
- * GitHub Releases (install.sh), а файл зависимостей не разрешает — их проверяет только
- * менеджер пакетов. Объявить kmod-nft-queue в .apk нужно (и объявлено), но полагаться на
- * это как на единственную защиту значит защитить не тот путь установки.
- *
- * ПРОБА, А НЕ ПОИСК МОДУЛЯ. Спросить у ядра «есть ли nft_queue» нечем: /proc/modules врёт о
- * встроенном в ядро (=y вместо =m), а перечня поддерживаемых выражений nftables не отдаёт.
- * Поэтому спрашивается ровно то, что нам нужно: примет ли ядро правило с queue. Стоит это
- * одного запуска nft и только когда в спеке есть выход kind=zapret. */
-static int nfqueue_supported(void) {
-    char tmp[256];
-    steer_tmp_template(tmp, sizeof(tmp), "steer-qprobe");
-    int fd = mkstemp(tmp);
-    if (fd < 0) return 1;   /* не смогли проверить — не мешаем: решать будет сам nft */
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return 1; }
-    /* Своё имя таблицы: `nft -c` ничего не создаёт, но столкнуться именем с чужой живой
-     * таблицей всё равно нельзя — проверка тогда проверяла бы её содержимое. */
-    fprintf(f, "table inet %s_qprobe {\n"
-               "    chain c {\n"
-               "        type filter hook output priority mangle + 10; policy accept;\n"
-               "        meta mark and 0x%08x == 0x%08x queue num %d bypass\n"
-               "    }\n}\n", nft_table(), STEER_MARK_MASK, STEER_MARK_BASE, ZAPRET_QUEUE_BASE);
-    fclose(f);
-    const char *check[] = { "nft", "-c", "-f", tmp, NULL };
-    int rc = run_quiet(check);
-    unlink(tmp);
-    return rc == 0;
+/* Стоит ли в ядре таблица «<семейство> <наша таблица>» — вопрос ядру по netlink (nfd_table_exists),
+ * а не разбор текста `nft list tables` в буфере: перечень таблиц на коробке с чужими firewall
+ * длиннее любого буфера, и обрезанный перечень выдавал бы стоящую таблицу за отсутствующую.
+ * Не смогли спросить — «нет»: лишний `delete` отверг бы весь набор правил, а пропущенный
+ * оставляет только чужую теперь таблицу, о которой скажет diag. */
+static int nft_table_exists(const char *fam) {
+    return nfd_table_exists(!strcmp(fam, "ip6") ? NFD_IP6 : NFD_IP, nft_table());
 }
 
+static void report_reserved_device(const char *out, const char *dev) {
+    fprintf(stderr, LOG_W DEVICE_RESERVED_MSG "\n", out, dev);
+}
 
 /* IPv6 ОТ ХОСТА — что не так, вслух при apply (подробно и с приговором — diag, `ipv6_host`).
  * Ключ routed/nat там, где он не действует (телефон), и донор, префикс которого не узнать: без
@@ -551,49 +533,48 @@ static void report_v6_host(const struct spec *sp) {
 
 /* Общее начало: разбор, реестр, группы, проверки, раскладка. full=0 — только разбор, реестр и
  * выбор устройств (apply-commit без новых правил: ему нужны метки и таблицы выходов, а групп и
- * списков он не касается). nftc < 0 — раскладку спросить у ядра (nft_compat); иначе взять
- * готовую — её демон запомнил с первого плана и пробы ядра не повторяет. report — сказать о
- * том, чего не будет на старом ядре. */
+ * списков он не касается). nftc < 0 — раскладку (хук ingress) спросить у ядра; иначе взять
+ * готовую — её демон запомнил с первого плана и пробы ядра не повторяет. report — сказать вслух о
+ * том, что спека просит сверх возможного. */
 static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr, int full,
-                          int nftc, int report) {
+                          int nftc, int report, int strict) {
     /* Разбор спеки и компиляция возвращают отказ, а не завершают процесс сами (правило 5,
      * docs/architecture.md, раздел 2) — err_die здесь, в точке входа, довершает то же самое:
      * код 2, тот же текст, что раньше печатал die() изнутри load_spec/build_groups/generate. */
     struct err e = {0};
-    if (load_spec(spec, cfg, &e) < 0) err_die(&e);
-    /* Снимок реестра — строго до registry_assign: тот перезапишет файл текущими
-     * выходами, и метки удалённых/переименованных будут потеряны вместе с
-     * единственным способом снять их правила из ядра. */
+    /* ШАГ ПОДГОТОВКИ (kinds/plugprep.c): хуки плагинов check, expand, pre_apply — над спекой человека,
+     * до разбора. strict — apply и check из интерфейса: отказ хука — отказ всей спеки, и выход вида
+     * без плагина тоже отказ (LOAD_STRICT). Без strict — запуск и перезагрузка: сбой подготовки не
+     * роняет остальное, выходы, которые не подготовлены, уходят в on_fail как недоступные. Подготовка
+     * нужна и разбору без хуков — ничего не делает, пока хуков нет ни у одного плагина. */
+    if (full && spec_prepare(spec, &e) < 0) {
+        if (strict) err_die(&e);
+        fprintf(stderr, "steer[warn] подготовка спеки: %s\n", e.msg);
+        e.msg[0] = '\0';
+    }
+    if (load_spec_mode(spec, cfg, &e, strict ? LOAD_STRICT : LOAD_PREPARED) < 0) err_die(&e);
+    /* И проверка, и применение считают от прежнего реестра. Кандидат не должен
+     * вытеснять из него метки работающих выходов, пока его только проверяют. */
     registry_snapshot();
-    if (registry_assign(cfg, &e) < 0) err_die(&e);
+    if (registry_plan(cfg, &e) < 0) err_die(&e);
+    tcp_redir_learn(cfg);
     if (!full) {
         outputs_adopt_active(cfg);
         return;
     }
     /* Раскладка набора правил — до генерации и до dry-run: интерфейс проверяет спеку именно
-     * dry-run'ом, и печатать ему надо то, что реально встанет на этом ядре. И до build_groups:
-     * от неё зависит половина IPv6 доменных групп (fake-IP v6 — только где есть nat в ip6). */
-    g_nftc = nftc >= 0 ? nftc : nft_compat();
+     * dry-run'ом, и печатать ему надо то, что реально встанет на этом ядре. */
+    g_nftc = nftc >= 0 ? nftc : 0;
     /* Хук ingress (NFTC_INGRESS) — тем же разом, что раскладка, и ходит вместе с ней (--nftc):
      * проба `nft -c` на каждый apply была бы процессом на каждое сохранение настройки. Где
-     * ingress не будет всё равно — телефон с устройствами раздачи по требованию, поле метки без
-     * места под «разобран на ingress» (мини-сборка tgws), — ядро не спрашивается вовсе. */
-    if (nftc < 0 && !(g_nftc & NFTC_LEGACY) && plat()->lan_devs_persist &&
+     * ingress не будет всё равно — телефон с устройствами раздачи по требованию, — ядро не спрашивается вовсе. */
+    if (nftc < 0 && plat()->lan_devs_persist &&
         steer_ingress_seen_ok() && nft_ingress_ok())
         g_nftc |= NFTC_INGRESS;
     if (build_groups(cfg, gr, &e) < 0) err_die(&e);
-    /* ДОМЕННЫЙ КАНАЛ В МИНИ-СБОРКЕ — ОТКАЗ, А НЕ ПРЕДУПРЕЖДЕНИЕ.
-     *
-     * Домены маршрутизируются через резолвер движка, а мини-сборка его не поднимает и
-     * перенаправления DNS не ставит (см. генератор правил). Такая спека применилась бы и
-     * не работала: имена не разрешаются нами, fake-адрес не появляется, канал стоит
-     * пустым. Молчаливое применение здесь хуже отказа — искать причину пришлось бы на
-     * роутере. */
-    for (size_t i = 0; prof()->no_resolver && i < gr->n; i++)
-        if (gr->g[i].domains)
-            die("канал «%s» доменный, а эта сборка резолвера не поднимает: разрешать имена "
-                "ей нечем. Переведите канал на адресный список или поставьте полное ядро steer",
-                gr->g[i].name);
+    if (report)
+        for (size_t i = 0; i < cfg->out_n; i++)
+            out_report_reserved_devices(cfg, &cfg->out[i], report_reserved_device);
     /* Устройство выхода — то, что несёт трафик сейчас, а не первое в списке кандидатов.
      * Иначе применение настройки уводило бы таблицу с работающего запасного устройства на
      * неработающее основное, а при on_fail=drop ещё и ставило запрет — то есть каждое
@@ -609,7 +590,6 @@ static void apply_prepare(const char *spec, struct spec *cfg, struct groups *gr,
      * Значит человек узнает про не тот список сразу при сохранении, а не потом, когда
      * apply молча не подействует. */
     if (check_address_lists(gr, &e) < 0) err_die(&e);
-    if (report) report_legacy_gaps(cfg, gr);
 }
 
 /* ЗАСЕВ НАБОРОВ КАНАЛОВ fake-IP — вокруг печати текста для ядра (доводы — в шапке
@@ -655,24 +635,74 @@ static void seed_end(void) {
     fpseed_free();
 }
 
-/* Одна транзакция: проверка очереди zapret, файл «добавить — удалить — новая таблица», nft -f.
+/* Засев набора failopen: метки выходов, у которых таблица уже без маршрута по умолчанию — тот же
+ * предикат, что у failopen_mark и failopen_after_load. Элементы идут в тот же файл, что и таблица:
+ * между `nft -f` и failopen_after_load (миллисекунды запуска ip и nft) postrouting_guard иначе
+ * отбрасывала бы трафик выхода, пущенного напрямую. Только на загрузке; в --dry-run не зовётся. */
+static unsigned *failopen_seed_buf;
+
+static void failopen_seed_begin(const struct spec *cfg) {
+    if (!cfg->out_n) return;
+    failopen_seed_buf = malloc(cfg->out_n * sizeof(*failopen_seed_buf));
+    if (!failopen_seed_buf) return;   /* без засева: failopen_after_load поставит отметки позже */
+    size_t n = 0;
+    for (size_t i = 0; i < cfg->out_n; i++) {
+        const struct output *o = &cfg->out[i];
+        if (o->mark && out_releasable(o) && out_has_device(o) && !table_has_default(o->table))
+            failopen_seed_buf[n++] = o->mark;
+    }
+    g_failopen_seed = failopen_seed_buf;
+    g_failopen_seed_n = n;
+}
+
+static void failopen_seed_end(void) {
+    g_failopen_seed = NULL;
+    g_failopen_seed_n = 0;
+    free(failopen_seed_buf);
+    failopen_seed_buf = NULL;
+}
+
+struct nat_probe_ctx { const struct spec *sp; struct nat6_net net; };
+
+static struct nat_facts nat_probe(const char *dev, void *arg) {
+    const struct nat_probe_ctx *ctx = arg;
+    struct fwcheck fw = fw_check(dev);
+    const struct output *owner = device_owner(ctx->sp, dev);
+    return (struct nat_facts){ .masq4 = fw.masqueraded, .masq6 = fw.masq6,
+        .self_nat = owner && out_self_natting(owner),
+        .auto6 = (!owner || out_route6(owner)) && ctx->net.global && ctx->net.n >= 0 &&
+                 !nat6_uplink(&ctx->net, dev) };
+}
+
+/* Текст набора правил этого запуска: дерево и печать. На отказе в f
+ * не пишется ничего — дерево строится целиком до печати. */
+static int generate(const struct spec *sp, const struct groups *gr, FILE *f, int live_groups, struct err *e) {
+    struct nft_rs rs;
+    nft_rs_init(&rs);
+    struct nat_probe_ctx ctx = { .sp = sp };
+    if (plat()->fw4) ctx.net = nat6_net_read(sp);
+    int rc = nft_build(&rs, sp, gr, nat_probe, &ctx, live_groups, e);
+    free(ctx.net.uplinks);
+    if (rc != 0) err_fallback(e, "compile.error");     /* отказ без своего слова — текст в подстановке 1 */
+    if (rc == 0) nft_print(&rs, f);
+    nft_rs_free(&rs);
+    return rc;
+}
+
+/* Одна транзакция: файл «добавить — удалить — новая таблица», nft -f.
  * 0 — ядро приняло; 1 — отвергло (прежняя таблица стоит, причина в журнале). */
 static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
     struct err e = {0};
-    /* Отказываем ДО транзакции и НАЗЫВАЕМ причину: иначе человек получит отказ всей
-     * маршрутизации с сообщением про несуществующий файл. Пакет назван прямо — его же
-     * тянет за собой zapret, поэтому у тех, кто обходом уже пользуется, он стоит. */
-    if (zapret_present(cfg) && !nfqueue_supported())
-        die("в спеке есть выход kind=zapret, а ядро не принимает правило queue — "
-            "нужен пакет kmod-nft-queue (его ставит и сам zapret). Правила НЕ применены: "
-            "nft грузит набор целиком, и отказ на очереди снял бы заодно наборы, метки и "
-            "перенаправление DNS", NULL);
-
     char tmp[256];
     steer_tmp_template(tmp, sizeof(tmp), "steer-ruleset");
     int fd = mkstemp(tmp);
-    if (fd < 0) die("cannot create a temporary ruleset", NULL);
+    if (fd < 0) die("не создать временный файл набора правил", NULL);
     FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        die("не открыть поток для набора правил", NULL);
+    }
     /* Крупный буфер на чисто дозаписывающий поток: musl по умолчанию даёт
      * BUFSIZ в 1 КБ, и набор на сотни тысяч элементов дробился на тысячи
      * мелких write. Статический — чтобы не зависеть от кучи в момент,
@@ -708,40 +738,54 @@ static int ruleset_load(const struct spec *cfg, const struct groups *gr) {
      * В --dry-run эти две строки не печатаются: там выводится сам набор правил (его сверяют
      * стенды и интерфейс), а замена — дело применения. */
     fprintf(f, "table inet %s\ndelete table inet %s\n", nft_table(), nft_table());
-    /* Таблицы ip и ip6 — тем же приёмом и в той же транзакции. Их создаёт только старая
-     * раскладка (legacy.c), но УДАЛЯТЬ их обязана любая: ядро телефона обновится
-     * до нового (Android 17 — ядра новее 5.2), apply выберет современную раскладку, и
-     * оставшаяся от старой цепочка nat заворачивала бы DNS второй раз, а карта fakeip в ней
-     * отставала бы от резолвера. И наоборот, выход раскладки из ip6 (ядро перестало
-     * принимать nat в ip6) не должен оставлять прежнюю таблицу. Отсутствующую таблицу
-     * удалять нельзя — `delete` отверг бы весь файл, — поэтому для таблицы вне раскладки
-     * спрашиваем ядро, есть ли она (один `nft list tables` на apply). На роутере, где старой
-     * раскладки не было никогда, файл остаётся прежним, байт в байт. */
+    /* Таблицы ip и ip6 движка — остатки раскладки для Linux 4.9 (убрана, I-541): прежний apply
+     * мог поставить их на телефоне, и оставшаяся там цепочка nat заворачивала бы DNS второй раз, а
+     * карта fakeip в ней отставала бы от резолвера. Отсутствующую таблицу удалять нельзя —
+     * `delete` отверг бы весь файл, — поэтому спрашиваем ядро, есть ли она. Где остатков нет
+     * (роутер), файл остаётся прежним, байт в байт. */
     {
         static const char *const fams[2] = { "ip", "ip6" };
-        int want[2] = { legacy_has_ip(cfg), legacy_has_ip6(cfg) };
-        for (int k = 0; k < 2; k++) {
-            if (want[k])
-                fprintf(f, "table %s %s\ndelete table %s %s\n",
-                        fams[k], nft_table(), fams[k], nft_table());
-            else if (nft_table_exists(fams[k]))
+        for (int k = 0; k < 2; k++)
+            if (nft_table_exists(fams[k]))
                 fprintf(f, "delete table %s %s\n", fams[k], nft_table());
-        }
     }
     seed_begin(cfg, gr, 1);
-    if (generate(cfg, gr, f, &e) < 0) err_die(&e);
+    failopen_seed_begin(cfg);
+    int grc = generate(cfg, gr, f, 1, &e);
+    failopen_seed_end();
     seed_end();
-    fclose(f);
+    /* Ошибка может проявиться и при заполнении буфера, и на последнем
+     * сбросе. Начало файла само по себе уже удаляет прежнюю таблицу. */
+    int bad = ferror(f);
+    if (fclose(f) != 0 || bad || grc != 0) {
+        unlink(tmp);
+        if (grc != 0) err_die(&e);
+        fprintf(stderr, LOG_W "не записать набор правил во временный файл, прежний остаётся\n");
+        return 1;
+    }
 
     const char *load[] = { "nft", "-f", tmp, NULL };
     int rc = run(load);
     if (rc != 0) {
-        fprintf(stderr, LOG_W "nft refused the ruleset, the previous one stays (kept: %s)\n",
-                tmp);
-        const char *check[] = { "nft", "-c", "-f", tmp, NULL };
+        /* Отвергнутый набор остаётся для разбора — ОДНИМ файлом с постоянным именем, который
+         * следующий отказ перезаписывает. Раньше оставался файл mkstemp на каждый отказ: повтор
+         * применения (сверка сторожа, повтор при старте) складывал их в /tmp — в память роутера —
+         * по набору на попытку. Не переименовался — остаётся временный, как прежде. */
+        char kept[256];
+        steer_tmp_template(kept, sizeof(kept), "steer-ruleset");
+        char *x = strrchr(kept, '.');
+        const char *name = tmp;
+        if (x && (size_t)(x - kept) + sizeof(".rejected") <= sizeof(kept)) {
+            strcpy(x, ".rejected");
+            if (rename(tmp, kept) == 0) name = kept;
+        }
+        fprintf(stderr, LOG_W "nft отверг набор правил, прежний остаётся (файл набора: %s)\n",
+                name);
+        const char *check[] = { "nft", "-c", "-f", name, NULL };
         run(check);
         return 1;
     }
+    fwcheck_reset_cache();  /* Отчёты читают применённый ruleset, не снимок генератора. */
     unlink(tmp);
     /* ЭЛЕМЕНТЫ real-ip — СРАЗУ, а не с таблицей от демона.
      *
@@ -785,8 +829,16 @@ static void failopen_after_load(const struct spec *cfg) {
     }
 }
 
+static void apply_offload(const struct spec *cfg, const struct groups *gr) {
+    int torrent = torrent_used(gr, 0);
+    fw4_offload_update(torrent || plugin_queue_used(cfg));
+    if (torrent && firewall_flow_offload_unguarded())
+        fprintf(stderr, LOG_W "политика torrent может не сработать. %s\n", TORRENT_OFFLOAD_DETAIL);
+}
+
 /* Конец применения: снимок status, проверки чужого firewall, итоговая строка. */
-static void apply_done_reports(const struct spec *cfg) {
+static void apply_done_reports(const struct spec *cfg, const struct groups *gr) {
+    apply_offload(cfg, gr);
     /* Снимок состояния СНИМАЕТСЯ: он описывает то, что было применено до этой транзакции, и
      * `status --fast` отдавал бы его как нынешнее — то есть прежние выходы и прежние каналы
      * ровно в тот момент, когда человек нажал «Применить» и смотрит, подействовало ли.
@@ -814,7 +866,8 @@ int cmd_apply(const char *spec, int dry) {
     static struct spec cfg;
     static struct groups gr;
     struct err e = {0};
-    apply_prepare(spec, &cfg, &gr, 1, -1, 1);
+    /* `apply --dry-run` — та же проверка, что check интерфейса: строгая. Просто `apply` — запуск. */
+    apply_prepare(spec, &cfg, &gr, 1, -1, 1, dry);
     /* Снять накопленное ДО генерации: она вписывает эти значения в новые правила, иначе
      * каждый apply обнулял бы объёмы. Читаем и при --dry-run — так печатаемый текст остаётся
      * тем, что реально применится, а на машине без таблицы вывод не меняется вовсе. */
@@ -829,11 +882,13 @@ int cmd_apply(const char *spec, int dry) {
         awg_check_all(&cfg);
         /* Засев — и в --dry-run: интерфейс и стенды сверяют именно то, что встанет в ядро. */
         seed_begin(&cfg, &gr, 0);
-        if (generate(&cfg, &gr, stdout, &e) < 0) err_die(&e);
+        if (generate(&cfg, &gr, stdout, 0, &e) < 0) err_die(&e);
         seed_end();
         return 0;
     }
 
+    char *reg = registry_render(&cfg, &e);
+    if (!reg) err_die(&e);
     /* ПОРЯДОК: МАРШРУТИЗАЦИЯ ДО НАБОРА ПРАВИЛ.
      *
      * Прежде набор правил грузился первым, а правила fwmark и таблицы выходов ставились следом.
@@ -860,16 +915,17 @@ int cmd_apply(const char *spec, int dry) {
      * устройство, и устройства к этому мгновению обязаны быть (см. src/kinds/awg.c). Отказ одного
      * туннеля не отменяет применённых правил: его таблица получит то же, что у любого выхода
      * без устройства (blackhole при on_fail=drop), а причина уже названа в журнале. */
+    evict_reassigned_marks(&cfg);
     awg_apply_all(&cfg);
-    apply_routing(&cfg);
-    if (ruleset_load(&cfg, &gr) != 0) return 1;
+    if (apply_routing(&cfg)) { free(reg); return 1; }
+    if (ruleset_load(&cfg, &gr) != 0) { free(reg); return 1; }
+    registry_publish(&cfg, reg);
+    free(reg);
     failopen_after_load(&cfg);
-    /* Карта balance из набора правил — «все члены живы»; сразу к живым по подхвату, как её
-     * поставил бы проход (fog_balance_adopt в fogroup.c). */
-    fog_balance_adopt(&cfg);
+    tcp_redir_after_load(&cfg);
     if (plat()->iptables_masq) iptables_masq_sync(&cfg);
     cleanup_stale_routing(&cfg);
-    apply_done_reports(&cfg);
+    apply_done_reports(&cfg, &gr);
     return 0;
 }
 
@@ -888,8 +944,9 @@ int cmd_apply(const char *spec, int dry) {
 struct recon_args {
     const char *spec, *state_dir;
     int nftc;                  /* -1 — спросить ядро */
-    int ruleset, awg, masq, masq_ensure;
+    int ruleset, awg, masq, masq_ensure, fw4_only;
     int kelems;                /* apply-plan: сводка элементов статических наборов ядра */
+    int start;                 /* apply-plan: запуск и reload — недоступный вид не отказ (LOAD_STRICT) */
     const char *route, *drop;  /* через запятую; NULL — нет */
     const char *rule;          /* только правило выхода, таблицу не трогать (починка демона) */
 };
@@ -910,10 +967,12 @@ static void recon_args_parse(int argc, char **argv, struct recon_args *a, const 
         else {
             val = 0;
             if (!strcmp(k, "--ruleset")) a->ruleset = 1;
+            else if (!strcmp(k, "--fw4-offload-only")) a->fw4_only = 1;
             else if (!strcmp(k, "--awg")) a->awg = 1;
             else if (!strcmp(k, "--masq")) a->masq = 1;
             else if (!strcmp(k, "--masq-ensure")) a->masq_ensure = 1;
             else if (!strcmp(k, "--kernel-elems")) a->kelems = 1;
+            else if (!strcmp(k, "--start")) a->start = 1;
             else {
                 fprintf(stderr, "steer %s: непонятное слово %s\n", who, k);
                 exit(2);
@@ -955,6 +1014,11 @@ static unsigned long long out_route_sig(const struct spec *sp, const struct outp
     kind_sig_mix(&h, kn, strlen(kn));
     kind_sig_mix(&h, &o->mark, sizeof(o->mark));
     kind_sig_mix(&h, &o->table, sizeof(o->table));
+    if (o->verdict_ttl) {
+        kind_sig_mix(&h,&o->verdict_ttl,sizeof(o->verdict_ttl));
+        const struct output *owner = o->owner_out ? out_by_name(sp,o->owner_out) : NULL;
+        if(owner && owner->owner_keys) kind_sig_mix(&h,owner->owner_keys,strlen(owner->owner_keys));
+    }
     int of = (int)o->on_fail;
     kind_sig_mix(&h, &of, sizeof(of));
     size_t mn = out_members_n(sp, o);
@@ -994,9 +1058,13 @@ static unsigned long long out_watch_sig(const struct output *o, unsigned long lo
     return h;
 }
 
-/* apply-plan --spec ПУТЬ [--state-dir …] [--nftc N] [--kernel-elems]: всё, что делает `apply --dry-run` (те же
+/* apply-plan --spec ПУТЬ [--state-dir …] [--nftc N] [--kernel-elems] [--start]: всё, что делает `apply --dry-run` (те же
  * проверки, те же предупреждения в stderr, тот же код отказа), только набор правил не печатается,
- * а сворачивается в отпечаток. Счётчики из ядра не читаются нарочно: план не зовёт ни одного
+ * а сворачивается в отпечаток. --start — план стартового применения и reload демона: проверка не
+ * строгая (apply_prepare, strict), выход вида без плагина — недоступный (unavail) и живёт по on_fail,
+ * остальная спека применяется. Без него стартовое применение — тоже сверка через этот план — отвергало
+ * спеку целиком, и роутер после перехода с 2.0.x без плагина tgws (или vless) оставался вовсе без
+ * правил; строгость нужна только apply из интерфейса — там человек тут же видит отказ и причину. Счётчики из ядра не читаются нарочно: план не зовёт ни одного
  * процесса (раскладку демон передаёт готовой), а перенос счётчиков — дело apply-commit, который
  * пересобирает текст уже с ними. В stdout — план строками:
  *   nftc N                      раскладка набора правил (NFTC_*)
@@ -1015,7 +1083,7 @@ int cmd_apply_plan(int argc, char **argv) {
     static struct spec cfg;
     static struct groups gr;
     struct err e = {0};
-    apply_prepare(a.spec, &cfg, &gr, 1, a.nftc, 1);
+    apply_prepare(a.spec, &cfg, &gr, 1, a.nftc, 1, !a.start);
     awg_check_all(&cfg);
     unsigned long long h = 14695981039346656037ULL;
     /* Поток-отпечаток: fopencookie есть в glibc и musl, но в bionic его нет вовсе (даже с
@@ -1027,7 +1095,7 @@ int cmd_apply_plan(int argc, char **argv) {
     cookie_io_functions_t io = { .write = fnv_write };
     FILE *f = fopencookie(&h, "w", io);
 #endif
-    if (!f) die("cannot open a stream for the ruleset fingerprint", NULL);
+    if (!f) die("не открыть поток для отпечатка набора правил", NULL);
     static char buf[65536];
     setvbuf(f, buf, _IOFBF, sizeof(buf));
     /* Отпечаток — без засева карты fake-IP из файла состояния резолвера: файл растёт с каждым
@@ -1036,7 +1104,7 @@ int cmd_apply_plan(int argc, char **argv) {
      * Загрузка (apply-commit --ruleset, ruleset_load) печатает засев как прежде — план в ядро
      * не идёт и текста не хранит, так что другого читателя у этого флага здесь нет. */
     g_print_state_seed = 0;
-    if (generate(&cfg, &gr, f, &e) < 0) err_die(&e);
+    if (generate(&cfg, &gr, f, 0, &e) < 0) err_die(&e);
     fclose(f);
     printf("nftc %d\nruleset %016llx\ncounts %zu %zu\n", g_nftc, h, cfg.rule_n, cfg.out_n);
     for (size_t i = 0; i < cfg.out_n; i++) {
@@ -1049,7 +1117,8 @@ int cmd_apply_plan(int argc, char **argv) {
     for (size_t i = 0; i < g_oldreg_n; i++) {
         int live = 0;
         for (size_t k = 0; k < cfg.out_n; k++)
-            if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == g_oldreg[i].mark) live = 1;
+            if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == g_oldreg[i].mark &&
+                cfg.out[k].table == g_oldreg[i].table) live = 1;
         if (!live) printf("stale %x %d\n", g_oldreg[i].mark, g_oldreg[i].table);
     }
     if (a.kelems) {
@@ -1065,16 +1134,11 @@ int cmd_apply_plan(int argc, char **argv) {
 /* Есть ли в таблице выхода маршрут по умолчанию (устройство или запрет). Нет — выход пущен
  * напрямую (apply_failed в режиме direct/zapret или неудачная привязка выше). */
 static int table_has_default(int table) {
-    char cmd[64];
-    snprintf(cmd, sizeof(cmd), "ip -4 route show table %d 2>/dev/null", table);
-    FILE *p = popen(cmd, "r");
-    if (!p) return 1;
-    char line[512];
-    int yes = 0;
-    while (fgets(line, sizeof(line), p))
-        if (!strncmp(line, "default", 7) || strstr(line, " default ")) yes = 1;
-    pclose(p);
-    return yes;
+    /* Вопрос ядру по netlink, а не `ip -4 route show table N` через popen: apply спрашивает это
+     * про каждый выход дважды, и с десятками выходов это были сотни процессов sh и ip на apply.
+     * netlink отказал — как прежде при отказе popen: считаем, что маршрут есть. */
+    int r = rtnl_table_has_default(table);
+    return r < 0 ? 1 : r;
 }
 
 static int name_in_list(const char *list, const char *name) {
@@ -1098,8 +1162,8 @@ static int name_in_list(const char *list, const char *name) {
  *              принят — строка `recon-kernel НОМЕР ОТПЕЧАТОК` в stdout (ожидаемое сверки демона
  *              с ядром, снятое сразу после nft -f, — recon_kernel_print);
  *   --route    привязать таблицы и правила этих выходов (apply_routing_one);
- *   --drop     снять правило и таблицу меток, которых больше не несёт ни один выход (как
- *              cleanup_stale_routing);
+ *   --start    при старте со сторожем сохранить отказ Ethernet-выхода до первой пробы;
+ *   --drop     снять устаревшие пары метка/таблица; таблицу очищать только без владельца;
  *   --awg      настроить устройства kind=awg (awg_apply_all — поверх, живые сессии не рвутся) и
  *              снять устройства убранных выходов;
  *   --masq     masquerade выходов на телефоне (iptables_masq_sync);
@@ -1117,47 +1181,47 @@ int cmd_apply_commit(int argc, char **argv) {
     recon_args_parse(argc, argv, &a, "apply-commit");
     static struct spec cfg;
     static struct groups gr;
-    apply_prepare(a.spec, &cfg, &gr, a.ruleset, a.nftc, a.ruleset);
+    apply_prepare(a.spec, &cfg, &gr, a.ruleset, a.nftc, a.ruleset, 0);
+    if (a.fw4_only) {
+        apply_offload(&cfg, &gr);
+        printf("steer: applied %zu channel(s), %zu output(s)\n", cfg.rule_n, cfg.out_n);
+        return 0;
+    }
+    struct err e = {0};
+    char *reg = registry_render(&cfg, &e);
+    if (!reg) err_die(&e);
     /* Порядок — как у подкоманды (cmd_apply, «ПОРЯДОК»): устройства kind=awg, привязка выходов,
      * и только потом набор правил — чтобы новая метка не существовала без своего правила. Этим
      * путём идёт и старт демона (--apply: первый apply применяет всё). */
+    if (a.ruleset) evict_reassigned_marks(&cfg);
     if (a.awg) awg_apply_all(&cfg);
     for (size_t i = 0; i < cfg.out_n; i++)
-        if (name_in_list(a.route, cfg.out[i].name)) apply_routing_one(&cfg.out[i]);
+        if (name_in_list(a.route, cfg.out[i].name) && apply_routing_one(&cfg.out[i], a.start)) {
+            free(reg); return 1;
+        }
     if (a.ruleset) {
         counters_load();
-        if (ruleset_load(&cfg, &gr) != 0) return 1;
+        if (ruleset_load(&cfg, &gr) != 0) { free(reg); return 1; }
         /* Ожидаемое для сверки демона с ядром — сразу после nft -f: правка таблицы снаружи за то
          * время, что идёт остальное, иначе вошла бы в ожидаемое (шапка recon.c, «СВЕРКА С
          * ЯДРОМ»). Строка — в stdout; демон вырезает её из ответа. Вместе с отпечатком — сводка
          * элементов статических наборов, и это дамп всех элементов (на 200 тысячах подсетей —
          * около 0,5 с машины разработки); привязка выходов теперь идёт ДО загрузки, так что он её
-         * не задерживает, а откладывает только отметки «пущен напрямую» и карту balance ниже.
+         * не задерживает, а откладывает только сверку отметок «пущен напрямую» ниже.
          * Засеянные в набор правил поддельные адреса (fpseed.c) и элементы real-ip, которые
          * резолвер вернул по просьбе загрузчика внутри ruleset_load, в сводку не входят: у
          * доменного набора она берёт только элементы без срока вне пула fake-IP (recon.c). */
         recon_kernel_print(stdout);
-        /* Новый набор правил принёс пустой набор «пущен напрямую» и карты balance со всеми
-         * членами: отметки — по таблицам выходов (и тех, что привязаны выше: их отметку приняла
-         * прежняя таблица), карты — к живым, как у подкоманды. */
+        /* Новый набор правил принёс пустой набор «пущен напрямую»: отметки — по таблицам выходов (и тех, что привязаны выше: их отметку приняла
+         * прежняя таблица). Карты групп засеяны самой транзакцией. */
         failopen_after_load(&cfg);
-        fog_balance_adopt(&cfg);
+        tcp_redir_after_load(&cfg);
     }
     for (const char *p = a.drop; p && *p; ) {
         unsigned mark = 0;
         int table = 0;
         if (sscanf(p, "%x:%d", &mark, &table) == 2 && mark && !(mark & ~STEER_MARK_MASK)) {
-            int live = 0;
-            for (size_t k = 0; k < cfg.out_n; k++)
-                if (out_needs_mark(&cfg.out[k]) && cfg.out[k].mark == mark) live = 1;
-            if (!live) {
-                char t[16];
-                snprintf(t, sizeof(t), "%d", table);
-                rule_drop(mark, table);
-                const char *flush[] = { "ip", "route", "flush", "table", t, NULL };
-                run(flush);
-                routing6_drop(mark, table);
-            }
+            cleanup_old_pair(&cfg, mark, table);
         }
         const char *e = strchr(p, ',');
         if (!e) break;
@@ -1166,16 +1230,18 @@ int cmd_apply_commit(int argc, char **argv) {
     for (size_t i = 0; i < cfg.out_n; i++) {
         const struct output *o = &cfg.out[i];
         if (!name_in_list(a.rule, o->name) || !out_has_device(o)) continue;
-        rule_ensure(o->mark, o->table);
+        if (rule_ensure(o->mark, o->table)) { free(reg); return 1; }
         /* Правило IPv6 — тем же ходом (страж ловит и RTNLGRP_IPV6_RULE, см. rulewd.c). */
-        if (out_route6(o)) rule_ensure6(o->mark, o->table);
+        if (rule_ensure6(o)) { free(reg); return 1; }
     }
     if (a.masq && plat()->iptables_masq) iptables_masq_sync(&cfg);
     else if (a.masq_ensure && plat()->iptables_masq) iptables_masq_ensure(&cfg);
+    registry_publish(&cfg, reg);
+    free(reg);
     /* Починка (только --rule и --masq-ensure) — не применение: снимок status описывает то же, что
      * и до неё, а отчёты apply о зависимостях и итоговая строка в журнале демона были бы
      * повтором последнего apply. */
     if (!a.ruleset && !a.route && !a.drop && !a.awg && !a.masq) return 0;
-    apply_done_reports(&cfg);
+    apply_done_reports(&cfg, &gr);
     return 0;
 }

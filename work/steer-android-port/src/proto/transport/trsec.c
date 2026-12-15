@@ -1,9 +1,7 @@
 /* Безопасность связи: security=none, tls и reality — рукопожатие поверх сокета к узлу.
  *
- * Средний ярус транспорта (transport.h). Переехал из клиента VLESS (client.c), где одно и то же
- * рукопожатие было написано дважды — у основной связи и у второй связи xhttp, — и копии уже
- * различались мелочами (где живёт состояние Reality, какой ALPN просить). Теперь рукопожатие
- * одно, а различие — в параметре alpn, который приносит транспорт.
+ * Средний ярус транспорта (transport.h). Рукопожатие одно у основной связи и у второй связи
+ * xhttp; различие между ними — в параметре alpn, который приносит транспорт.
  *
  * Ключевая мысль, ради которой здесь так мало кода: у Reality нет отрицательного ответа.
  * Сервер, не узнавший клиента, не отвечает отказом — он проксирует соединение на настоящий
@@ -23,13 +21,10 @@
 
 #include "transport.h"
 #include "reality.h"
+#include "wipe.h"
 #include "roots.h"
 #include "certverify.h"
 #include "ech.h"
-#include "diag49.h"
-#ifdef MCRF_UTLS49
-#include "tls49.h"
-#endif
 
 /* security=none — голый поток, без TLS вообще. Полезен в доверенной сети, и именно поэтому он
  * не «частный случай reality», а отдельная ветка: ставить TLS там, где его нет, значило бы
@@ -60,20 +55,13 @@ static int sec_none(struct tr_link *l, const struct tr_node *n, const char *alpn
  * соединения до его закрытия было незачем. */
 static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *alpn,
                         int is_tls) {
-#ifdef MCRF_UTLS49
-    (void)is_tls;
-    int rc=tls49_open(l,n,alpn,l->timeout49_s);
-    mcrf_tls49(6,rc); /* numeric stage/result only, never profile or key */
-    return rc;
-#else
     const char *verify_host = n->sni[0] ? n->sni : n->host;
     struct reality_cfg cfg = {
         .sni = is_tls ? verify_host : n->sni,
-        .pbk = n->pbk, .sid = n->sid, .fp = n->fp,
-        /* ALPN просим ровно тогда, когда он нужен транспорту. Для tcp его нет — и Hello
-         * остаётся тем самым, который проверен на живых узлах. */
-        .alpn = alpn,
-        .profile_alpn = n->profile_alpn,
+        .pbk = is_tls ? NULL : n->pbk, .sid = n->sid, .fp = n->fp,
+        /* Транспорт требует h2 или HTTP/1.1, а список для Hello задаёт узел.
+         * Без явного списка сохраняем прежний профиль браузера. */
+        .alpn = is_tls ? n->alpn : alpn,
         .plain = is_tls,
         /* Гибрид X25519MLKEM768 в ClientHello — как у Chrome 131+, uTLS HelloChrome_Auto и Go 1.24+,
          * то есть у любого клиента Xray с fp=chrome и без fp. Без него наш Hello — «Chrome позапрошлого
@@ -81,7 +69,7 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
          * STEER_NOPQ=1 — для разбора: посредник, роняющий Hello больше одного сегмента.
          * Посредник, который роняет такой Hello молча, ловит tr_link_open: таймаут длинного Hello —
          * одна повторная попытка коротким, и узел запоминается (l->nopq). */
-        .pq = !getenv("STEER_NOPQ") && !l->nopq && reality_fp_pq(n->fp),
+        .pq = !getenv("STEER_NOPQ") && !l->nopq,
     };
     /* pqv: ключ ML-DSA-65, base64url. Разбирается ДО отправки Hello: испорченный ключ — отказ узла, а не
      * повод отправить Hello и потом молча не проверять подпись. Разбор подписки (sub.c) такой ключ
@@ -92,6 +80,14 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
     struct reality_state rst;
     unsigned char hello[2560];
     size_t hello_n = 0;
+    int hrc;
+    struct ech_heap {
+        struct ech_cfg cfg;
+        struct ech_state st;
+        unsigned char list[1100];
+        unsigned char outer[6144];
+        size_t outer_n;
+    } *eh = NULL;
     /* ws и httpupgrade просят в ALPN ТОЛЬКО http/1.1 — как Xray (WebsocketHandshakeContext у
      * uTLS переписывает ALPN отпечатка на один http/1.1) и как сам Chrome на соединении
      * веб-сокета. С обычной парой «h2, http/1.1» сервер за TLS вправе выбрать h2, и наш запрос
@@ -101,31 +97,23 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
     const int h11 = alpn && !strcmp(alpn, "http/1.1");
     int rc = h11 ? reality_build_hello_carry(&cfg, &rst, &car, hello, sizeof(hello), &hello_n)
                  : reality_build_hello(&cfg, &rst, hello, sizeof(hello), &hello_n);
-    if (rc) return rc;
+    if (rc) { hrc = rc; goto out; }
 
     /* ECH (security=tls, `ech=` узла): собранный выше Hello с настоящим SNI становится внутренним, по
      * проводу идёт внешний с public_name из ECHConfig (ech.h). Буферы — в куче: внешний Hello вмещает
      * зашифрованную копию внутреннего, то есть вдвое больше обычного, а стек рабочих потоков мал. */
-    struct ech_heap {
-        struct ech_cfg cfg;
-        struct ech_state st;
-        unsigned char list[1100];
-        unsigned char outer[6144];
-        size_t outer_n;
-    } *eh = NULL;
     struct tls13_ech te = { 0 };
     const unsigned char *send_hello = hello;
     size_t send_n = hello_n;
-    mcrf_tls49(5,((int)rst.pq<<16)|(int)hello_n);
     if (is_tls && n->ech && n->ech[0]) {
         eh = calloc(1, sizeof *eh);
-        if (!eh) return TR_EIO;
+        if (!eh) { hrc = TR_EIO; goto out; }
         int ln = ech_b64_decode(n->ech, eh->list, sizeof eh->list);
         int er = ln <= 0 ? ECH_EPARSE : ech_pick(eh->list, (size_t)ln, &eh->cfg);
         if (er == 0) er = ech_wrap(&eh->cfg, hello, hello_n, eh->outer, sizeof eh->outer, &eh->outer_n, &eh->st);
         if (er != 0) {
-            free(eh);
-            return er;                              /* причина — ECH_E* (transport.c, tr_strerror) */
+            hrc = er;                               /* причина — ECH_E* (transport.c, tr_strerror) */
+            goto out;
         }
         send_hello = eh->outer;
         send_n = eh->outer_n;
@@ -134,12 +122,16 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
         te.random = eh->st.random;
     }
 
-    size_t sent=0;
-    while(sent<send_n){
-        ssize_t w=send(l->fd,send_hello+sent,send_n-sent,MSG_NOSIGNAL);
-        if(w<0&&errno==EINTR)continue;
-        if(w<=0){free(eh);return TR_EIO;}
-        sent+=(size_t)w;
+    size_t sent = 0;
+    while (sent < send_n) {
+        /* MSG_NOSIGNAL: узел, закрывший соединение до ClientHello, — отказ записи, а не сигнал. */
+        ssize_t w = send(l->fd, send_hello + sent, send_n - sent, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            hrc = w < 0 && (errno == ECONNRESET || errno == EPIPE) ? TLS13_ECLOSED : TR_EIO;
+            goto out;
+        }
+        sent += (size_t)w;
     }
 
     /* Передаётся наш ПРИВАТНЫЙ ключ, а не готовый секрет: TLS-расписание строится на
@@ -157,16 +149,17 @@ static int sec_tls_like(struct tr_link *l, const struct tr_node *n, const char *
         if (pol.pcs || pol.pks || pol.vcn || pol.insecure) auth.policy = &pol;
     } else auth.reality_key = rst.authkey;
     if (rst.pq) auth.mlkem_dk = rst.mlkem_dk;
-    if(rst.p256)auth.p256_priv=rst.p256_priv;
-    auth.cert_compression=rst.cert_compression;
     auth.mldsa_pk = have_pqv ? pqv : NULL;
 
     if (eh) auth.ech = &te;
-    int hrc = tls13_handshake_auth(&l->tls, l->fd, send_hello, send_n, rst.priv, &auth);
-    mcrf_tls49(6,hrc);
+    hrc = tls13_handshake_auth(&l->tls, l->fd, send_hello, send_n, rst.priv, &auth);
+out:
+    /* Эфемерный приватный ключ, общий секрет Reality, ключ аутентификатора и ключ ML-KEM нужны только до
+     * конца рукопожатия: дальше их держит лишь стек, и стираем сразу — на ЛЮБОМ выходе, не только на
+     * удавшемся рукопожатии: отказ сборки Hello, ECH или записи оставлял их на стеке (I-543). */
+    steer_wipe(&rst, sizeof(rst));
     free(eh);
     return hrc;
-#endif
 }
 
 static int sec_tls(struct tr_link *l, const struct tr_node *n, const char *alpn) {
@@ -195,7 +188,7 @@ const struct security_ops *tr_security(const char *name) {
  * несёт постквантовый обмен и не влезает в один сегмент (около 1760 байт против 537). Сервер такого
  * Hello не видит, и рукопожатие кончается TLS13_ETIMEOUT без единого байта ответа. Поэтому: таймаут
  * Hello с гибридом — ОДНА повторная попытка на новом соединении с коротким Hello, и, если она удалась,
- * узел (хост:порт) запоминается — следующие соединения не платят таймаут каждый раз.
+ * профиль ClientHello запоминается — следующие соединения с теми же параметрами не платят таймаут каждый раз.
  *
  * Запоминается только после удавшейся короткой попытки: мёртвый узел молчит на любой Hello, и «длинный
  * не прошёл» про него ничего не доказывает. Срок памяти — час, а не до перезапуска: правила посредника
@@ -207,7 +200,10 @@ long tr_nopq_ttl_s = 3600;
 static pthread_mutex_t g_nopq_mu = PTHREAD_MUTEX_INITIALIZER;
 struct nopq_ent {
     char *host;
+    char *sni;
+    const struct security_ops *security;
     uint16_t port;
+    enum hello_alpn offer;
     long until;                /* CLOCK_MONOTONIC, секунды */
     int logged;                /* о решении по этому узлу уже сказано в журнале */
 };
@@ -220,30 +216,42 @@ static long nopq_now(void) {
     return (long)ts.tv_sec;
 }
 
-static struct nopq_ent *nopq_find(const char *host, uint16_t port) {
+static struct nopq_ent *nopq_find(const struct tr_node *n, const char *sni,
+                                 const struct security_ops *security, enum hello_alpn offer) {
     for (size_t i = 0; i < g_nopq_n; i++)
-        if (g_nopq[i].port == port && !strcmp(g_nopq[i].host, host)) return &g_nopq[i];
+        if (g_nopq[i].port == n->port && g_nopq[i].security == security &&
+            g_nopq[i].offer == offer && !strcmp(g_nopq[i].host, n->host) &&
+            !strcmp(g_nopq[i].sni, sni)) return &g_nopq[i];
     return NULL;
 }
 
-static int nopq_known(const struct tr_node *n) {
+static int nopq_known(const struct tr_node *n, const char *sni,
+                      const struct security_ops *security, enum hello_alpn offer) {
     pthread_mutex_lock(&g_nopq_mu);
-    struct nopq_ent *e = nopq_find(n->host, n->port);
+    struct nopq_ent *e = nopq_find(n, sni, security, offer);
     int r = e && e->until > nopq_now();
     pthread_mutex_unlock(&g_nopq_mu);
     return r;
 }
 
-static void nopq_remember(const struct tr_node *n) {
+static void nopq_remember(const struct tr_node *n, const char *sni,
+                          const struct security_ops *security, enum hello_alpn offer) {
     pthread_mutex_lock(&g_nopq_mu);
-    struct nopq_ent *e = nopq_find(n->host, n->port);
+    struct nopq_ent *e = nopq_find(n, sni, security, offer);
     if (!e) {
-        struct nopq_ent *g = realloc(g_nopq, (g_nopq_n + 1) * sizeof *g);
-        char *h = g ? strdup(n->host) : NULL;
-        if (!h) { if (g) g_nopq = g; pthread_mutex_unlock(&g_nopq_mu); return; }
+        char *host_copy = strdup(n->host);
+        char *sni_copy = strdup(sni);
+        struct nopq_ent *g = host_copy && sni_copy ? realloc(g_nopq, (g_nopq_n + 1) * sizeof *g) : NULL;
+        if (!g) {
+            free(host_copy);
+            free(sni_copy);
+            pthread_mutex_unlock(&g_nopq_mu);
+            return;
+        }
         g_nopq = g;
         e = &g_nopq[g_nopq_n++];
-        e->host = h; e->port = n->port; e->logged = 0;
+        *e = (struct nopq_ent){ .host = host_copy, .sni = sni_copy, .security = security,
+                               .port = n->port, .offer = offer };
     }
     e->until = nopq_now() + tr_nopq_ttl_s;
     if (!e->logged) {
@@ -256,11 +264,6 @@ static void nopq_remember(const struct tr_node *n) {
 }
 
 static int link_try(struct tr_link *l, const struct tr_node *n, const char *alpn, int timeout_s, int nopq) {
-#ifdef MCRF_UTLS49
-    memset(l,0,sizeof *l);l->timeout49_s=timeout_s;
-    l->fd=-1;
-    if(strcmp(n->security,"none")&&!n->runtime_epoch49)return -105;
-#endif
     l->fd = -1;
     l->nopq = nopq;
     int fd = tr_dial(n->host, n->port, timeout_s);
@@ -275,22 +278,21 @@ static int link_try(struct tr_link *l, const struct tr_node *n, const char *alpn
 }
 
 int tr_link_open(struct tr_link *l, const struct tr_node *n, const char *alpn, int timeout_s) {
-#ifdef MCRF_UTLS49
-    // Never shorten/PQ-downgrade an exact fingerprint after a timeout.
-    return link_try(l,n,alpn,timeout_s,0);
-#else
     /* Гибрид предлагается только у tls и reality и только если его не выключили (STEER_NOPQ). */
-    const int pq_able = strcmp(n->security, "none") != 0 && !getenv("STEER_NOPQ") && reality_fp_pq(n->fp);
-    const int known = pq_able && nopq_known(n);
+    const struct security_ops *security = tr_security(n->security);
+    const int pq_able = security != &tr_sec_none && !getenv("STEER_NOPQ");
+    const char *sni = security == &tr_sec_tls && !n->sni[0] ? n->host : n->sni;
+    enum hello_alpn offer = hello_alpn_of(security == &tr_sec_tls ? n->alpn : NULL,
+                                         alpn && !strcmp(alpn, "http/1.1"));
+    const int known = pq_able && nopq_known(n, sni, security, offer);
     int rc = link_try(l, n, alpn, timeout_s, known || !pq_able);
     if (rc == TLS13_ETIMEOUT && pq_able && !known) {
         /* Одна повторная попытка, не цикл: короткий Hello тоже без ответа — узел мёртв, и дальше
          * это дело вызывающего (сторож, пул), а не ещё одного круга здесь. */
         const int rc2 = link_try(l, n, alpn, timeout_s, 1);
-        if (rc2 == 0) { nopq_remember(n); return 0; }
+        if (rc2 == 0) { nopq_remember(n, sni, security, offer); return 0; }
         /* Причина — первая: сервер Reality 26.9 отдаёт Hello без гибрида на маскировочный сайт, и
          * ответом коротким был бы «не признал ключ», тогда как корень беды — потерянный длинный Hello. */
     }
     return rc;
-#endif
 }

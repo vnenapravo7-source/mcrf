@@ -13,15 +13,20 @@
  * ЧЕГО ТРИ ФАЙЛА НЕ ВЫРАЖАЮТ (и отвергается кодом 2): исключения («x.com, но не y.x.com»),
  * ограничение по клиенту (source_ip_cidr) и по приложению (package_name). Канал с `srs_files`
  * выражает и это — поэтому, а не ради команды, набор теперь подключается к каналу сам. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "output_file.h"
 
 #include "srs.h"
 #include "srsread.h"
 
-#define MAX_META_PORTS 32
 #define META_PORT_LEN  16
 
 struct out {
@@ -54,29 +59,14 @@ static int print_elem(void *ctx, const struct srs_elem *el) {
 }
 
 static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FILE *pfx,
-                        FILE *meta);
-
-static int srs_dump_to(const char *path, FILE *dom, FILE *pfx, FILE *meta) {
-    const struct srs_set *s;
-    struct err e = {0};
-    if (srs_open(path, &s, &e) != 0) {
-        fprintf(stderr, "steer: %s\n", e.msg);
-        return 1;
-    }
-    int rc = srs_dump_set(s, path, dom, pfx, meta);
-    srs_release(s);
-    return rc;
-}
-
-static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FILE *pfx,
                         FILE *meta) {
     struct err e = {0};
     /* Что тремя файлами не выражается — решается до печати: половина набора — не набор. */
     const char *why = NULL;
     int tcp = 0, udp = 0;
-    char ports[MAX_META_PORTS][META_PORT_LEN];
-    size_t ports_n = 0;
-    int ports_over = 0;
+    char (*ports)[META_PORT_LEN] = NULL;      /* различные порты набора: растёт по числу */
+    size_t ports_n = 0, ports_cap = 0;
+    int ports_over = 0;                       /* нет памяти */
     for (size_t i = 0; i < srs_clause_n(s) && !why; i++) {
         const struct srs_clause *c = srs_clause(s, i);
         if (c->flags & (SRS_F_XDOM | SRS_F_XCIDR))
@@ -101,13 +91,20 @@ static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FI
             size_t j = 0;
             while (j < ports_n && strcmp(ports[j], b) != 0) j++;
             if (j < ports_n) continue;
-            if (ports_n >= MAX_META_PORTS) { ports_over = 1; break; }
+            if (ports_n == ports_cap) {
+                size_t cap = ports_cap ? ports_cap * 2 : 32;
+                char (*v)[META_PORT_LEN] = realloc(ports, cap * sizeof(*v));
+                if (!v) { ports_over = 1; break; }
+                ports = v;
+                ports_cap = cap;
+            }
             snprintf(ports[ports_n++], META_PORT_LEN, "%s", b);
         }
     }
-    if (!why && ports_over) why = "портов в наборе больше, чем канал может сузить";
+    if (!why && ports_over) why = "нет памяти на список портов";
     if (why) {
         fprintf(stderr, "steer: srs: набор понят, но не выразим списком — %s\n", why);
+        free(ports);
         return 2;
     }
     /* Сужение есть, а печатать его некуда — это ОТКАЗ, а не мелочь. Отдать подсети Cloudflare
@@ -116,12 +113,14 @@ static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FI
     if (!meta && (tcp || udp || ports_n)) {
         fprintf(stderr, "steer: srs: набор сужен по протоколу или портам — нужен --meta-out, "
                         "иначе сужение потеряется, а подсети уедут в туннель целиком\n");
+        free(ports);
         return 2;
     }
     struct out o = { dom, pfx, 0 };
     int rc = srs_walk(s, SRS_EL_DOMAIN | SRS_EL_CIDR, NULL, print_elem, &o, &e);
     if (rc != 0) {
         fprintf(stderr, "steer: %s\n", e.msg);
+        free(ports);
         return 1;
     }
     /* Уровень обязателен: разбор УДАЛСЯ, значит это строка журнала во время работы, а не
@@ -141,42 +140,70 @@ static int srs_dump_set(const struct srs_set *s, const char *path, FILE *dom, FI
             fprintf(meta, "\n");
         }
     }
+    free(ports);
     return 0;
 }
 
-/* Открыть все выходы, разобрать, закрыть. Выходы открываются ДО разбора: файл, который не
- * удалось создать, надо назвать раньше, чем половина набора уехала в другой. */
 int srs_dump(const char *path, const char *dom_path, const char *pfx_path,
              const char *meta_path) {
-    FILE *dom = stdout, *pfx = stdout, *meta = NULL;
-    if (dom_path && !(dom = fopen(dom_path, "w"))) {
-        fprintf(stderr, "steer: srs: не создался %s\n", dom_path);
+    const struct srs_set *s;
+    struct err e = {0};
+    if (srs_open(path, &s, &e) != 0) {
+        fprintf(stderr, "steer: %s\n", e.msg);
         return 1;
     }
-    if (pfx_path && !(pfx = fopen(pfx_path, "w"))) {
-        fprintf(stderr, "steer: srs: не создался %s\n", pfx_path);
-        if (dom != stdout) fclose(dom);
+    /* EPIPE тоже должен пройти через обычную очистку временных файлов. */
+    struct sigaction ignore = { .sa_handler = SIG_IGN }, previous;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGPIPE, &ignore, &previous) != 0) {
+        fprintf(stderr, "steer: srs: не обработать SIGPIPE: %s\n", strerror(errno));
+        srs_release(s);
         return 1;
     }
-    if (meta_path && !(meta = fopen(meta_path, "w"))) {
-        fprintf(stderr, "steer: srs: не создался %s\n", meta_path);
-        if (dom != stdout) fclose(dom);
-        if (pfx != stdout && pfx != dom) fclose(pfx);
-        return 1;
+    struct output_file out[] = {
+        { .name = dom_path }, { .name = pfx_path }, { .name = meta_path },
+        { .file = dom_path && pfx_path ? NULL : stdout },
+    };
+    const size_t count = sizeof(out) / sizeof(*out);
+    int rc = 1;
+    for (size_t i = 0; i < count; i++)
+        if (out[i].name && output_open(&out[i], OUTPUT_SRS) != 0) {
+            fprintf(stderr, "steer: srs: не открыть %s: %s\n", out[i].name, strerror(errno));
+            goto done;
+        }
+    rc = srs_dump_set(s, path, dom_path ? out[0].file : stdout,
+                      pfx_path ? out[1].file : stdout, out[2].file);
+done:
+    srs_release(s);
+    for (size_t i = 0; i < count; i++)
+        if (output_close(&out[i], rc == 0) != 0) {
+            fprintf(stderr, "steer: srs: %s не записался до конца: %s\n",
+                    out[i].name ? out[i].name : "stdout", strerror(errno));
+            rc = 1;
+        }
+
+    /* Ничего не заменяем до конца чтения и записи всех потоков. Каждое имя
+     * заменяется одним rename, но это не общая транзакция нескольких имён. */
+    for (size_t i = 0; !rc && i < count; i++) {
+        if (output_publish(&out[i]) != 0) {
+            fprintf(stderr, "steer: srs: не заменить %s: %s\n", out[i].name, strerror(errno));
+            rc = 1;
+        }
     }
-    int rc = srs_dump_to(path, dom, pfx, meta);
-    /* Закрытие проверяется: на полном overlay ошибка приходит именно здесь, при сбросе буфера. */
-    if (dom != stdout && fclose(dom) != 0) {
-        fprintf(stderr, "steer: srs: %s не записался до конца\n", dom_path);
-        rc = rc ? rc : 1;
+    for (size_t i = 0; i < count; i++) {
+        /* fsync файла не сохраняет переименование. По одному сбросу на каталог,
+         * в том числе если следующее переименование не удалось. */
+        const char *dir = out[i].published_dir;
+        if (!dir) continue;
+        size_t j = 0;
+        while (j < i && (!out[j].published_dir || strcmp(dir, out[j].published_dir))) j++;
+        if (j < i) continue;
+        if (output_sync_dir(dir) != 0) {
+            fprintf(stderr, "steer: srs: не сохранить изменения каталога %s: %s\n", dir, strerror(errno));
+            rc = 1;
+        }
     }
-    if (pfx != stdout && pfx != dom && fclose(pfx) != 0) {
-        fprintf(stderr, "steer: srs: %s не записался до конца\n", pfx_path);
-        rc = rc ? rc : 1;
-    }
-    if (meta && fclose(meta) != 0) {
-        fprintf(stderr, "steer: srs: %s не записался до конца\n", meta_path);
-        rc = rc ? rc : 1;
-    }
+    for (size_t i = 0; i < count; i++) output_dispose(&out[i]);
+    (void)sigaction(SIGPIPE, &previous, NULL);
     return rc;
 }

@@ -137,7 +137,7 @@ static int run_fam(const char *url, int fam, int timeout_ms, long *took) {
     g_ms = -2;
     g_whyc[0] = '\0';
     fresh();
-    long t0 = loop_now_ms();
+    int64_t t0 = loop_now_ms();
     int ms = -2;
     struct urltest *u = urltest_start(g_l, url, fam, 0, NULL, timeout_ms, on_done, NULL, &ms);
     if (!u) snprintf(g_whyc, sizeof(g_whyc), "%s", urltest_why());
@@ -237,6 +237,10 @@ int main(void) {
     check("разбор: https без порта — 443", 0, urltest_url_parse("https://1.2.3.4/x?y=1", &u, why, sizeof(why)));
     check("  порт 443", 443, u.port);
     check_str("  путь с запросом", "/x?y=1", u.path);
+    check("разбор: запрос без пути", 0, urltest_url_parse("http://a?q=1", &u, why, sizeof(why)));
+    check_str("  запрос после добавленной косой черты", "/?q=1", u.path);
+    check("разбор: якорь после запроса без пути — отказ", -1,
+          urltest_url_parse("http://a?q=1#x", &u, why, sizeof(why)));
     check("разбор: ftp — отказ", -1, urltest_url_parse("ftp://a/b", &u, why, sizeof(why)));
     check("  текст отказа про схему", 1, strstr(why, "http://") != NULL);
     check("разбор: пустой хост — отказ", -1, urltest_url_parse("http:///x", &u, why, sizeof(why)));

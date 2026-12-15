@@ -35,6 +35,10 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <errno.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "output_file.h"
 #include <arpa/inet.h>
 
 /* An inclusive address range. Everything downstream of parsing works in ranges
@@ -57,7 +61,7 @@ static void list_push(struct list *l, uint32_t lo, uint32_t hi) {
     if (l->n == l->cap) {
         size_t nc = l->cap ? l->cap * 2 : 1024;
         struct range *nv = realloc(l->v, nc * sizeof(*nv));
-        if (!nv) die("out of memory");
+        if (!nv) die("не хватает памяти");
         l->v = nv;
         l->cap = nc;
     }
@@ -79,7 +83,7 @@ static int parse_addr(const char *s, const char *end, uint32_t *out) {
         v = (v << 8) | o;
         octets++;
         if (s == end) break;
-        if (*s != '.') return -1;
+        if (*s != '.' || s + 1 == end) return -1;
         s++;
     }
     if (octets != 4) return -1;
@@ -218,6 +222,14 @@ static void merge_lossless(struct list *l) {
     merge_sorted(l);
 }
 
+/* После слияния диапазоны не пересекаются. Вся IPv4 /0 занимает 2^32 адресов. */
+static uint64_t merged_addresses(const struct list *l) {
+    uint64_t total = 0;
+    for (size_t i = 0; i < l->n; i++)
+        total += (uint64_t)l->v[i].hi - l->v[i].lo + 1;
+    return total;
+}
+
 /* ---- exclusions ---------------------------------------------------------- */
 /* Addresses that must NOT be swallowed by a widening — in splify's case the RU/CN
  * list, because an address dragged into a tunnel-bound range loses its direct
@@ -239,10 +251,7 @@ static int excl_hits(uint32_t lo, uint32_t hi) {
 /* ---- density collapse ---------------------------------------------------- */
 /* One pass over the sorted list: for each /LEVEL network, count the entries that
  * fall entirely inside it; if there are at least MIN_COUNT of them and the network
- * holds nothing excluded, replace them all with the network itself.
- *
- * Returns the number of addresses added to the covered set (the "waste"), so the
- * caller can report the real cost instead of a reassuring element count. */
+ * holds nothing excluded, replace them all with the network itself. */
 /* What to do with a candidate network that holds excluded addresses. Measured on
  * the RU blocklist against the 44 095-prefix RU/CN exclusion:
  *
@@ -273,10 +282,9 @@ static void punch_record(uint32_t lo, uint32_t hi) {
     }
 }
 
-static uint64_t collapse_level(struct list *l, unsigned level, size_t min_count) {
-    if (level == 0 || level > 32 || l->n == 0) return 0;
+static void collapse_level(struct list *l, unsigned level, size_t min_count) {
+    if (level == 0 || level > 32 || l->n == 0) return;
     uint32_t mask = (uint32_t)(0xFFFFFFFFu << (32 - level));
-    uint64_t waste = 0;
 
     /* Уплотнение НА МЕСТЕ: каждая ветка записывает не больше диапазонов, чем
      * прочла (широкий — 1 за 1, схлопывание — 1 за j-i, сохранение — j-i за
@@ -296,20 +304,14 @@ static uint64_t collapse_level(struct list *l, unsigned level, size_t min_count)
             i++;
             continue;
         }
-        size_t j = i, count = 0;
-        uint64_t covered = 0;
-        while (j < l->n && l->v[j].lo >= net && l->v[j].hi <= net_end) {
-            covered += (uint64_t)l->v[j].hi - l->v[j].lo + 1;
-            count++;
-            j++;
-        }
+        size_t j = i;
+        while (j < l->n && l->v[j].lo >= net && l->v[j].hi <= net_end) j++;
         int blocked = excl_hits(net, net_end);
-        if (count >= min_count && (!blocked || g_excl_mode == EXCL_PUNCH)) {
+        if (j - i >= min_count && (!blocked || g_excl_mode == EXCL_PUNCH)) {
             if (blocked) punch_record(net, net_end);
             l->v[w].lo = net;
             l->v[w].hi = net_end;
             w++;
-            waste += ((uint64_t)net_end - net + 1) - covered;
         } else {
             for (size_t k = i; k < j; k++) l->v[w++] = l->v[k];
         }
@@ -318,7 +320,6 @@ static uint64_t collapse_level(struct list *l, unsigned level, size_t min_count)
     l->n = w;
     /* Выход упорядочен по построению — сортировка не нужна, только слияние. */
     merge_sorted(l);
-    return waste;
 }
 
 /* ---- output -------------------------------------------------------------- */
@@ -348,6 +349,28 @@ static size_t g_outbuf_n;
 
 static void out_flush(FILE *f) {
     if (g_outbuf_n) { fwrite(g_outbuf, 1, g_outbuf_n, f); g_outbuf_n = 0; }
+}
+
+static FILE *fit_open(struct output_file *out) {
+    if (output_open(out, OUTPUT_FIT) == 0) return out->file;
+    fprintf(stderr, "steer aggregate: %s: %s\n", out->name, strerror(errno));
+    output_dispose(out);
+    return NULL;
+}
+
+static int finish_output(struct output_file *out) {
+    const char *path = out->name ? out->name : (out->file == stdout ? "stdout" : "stderr");
+    int rc = -1;
+    if (output_close(out, 1) != 0)
+        fprintf(stderr, "steer fit: %s не записался до конца: %s\n", path, strerror(errno));
+    else if (output_publish(out) != 0)
+        fprintf(stderr, "steer fit: не заменить %s: %s\n", path, strerror(errno));
+    else if (out->published_dir && output_sync_dir(out->published_dir) != 0)
+        fprintf(stderr, "steer fit: не сохранить изменения каталога %s: %s\n", out->published_dir, strerror(errno));
+    else
+        rc = 0;
+    output_dispose(out);
+    return rc;
 }
 
 /* Место под самую длинную строку: два адреса, дефис и перевод строки — 32 байта с
@@ -463,7 +486,7 @@ static void v6_push(struct v6list *l, const char *line, const struct v6r *r) {
         size_t nc = l->cap ? l->cap * 2 : 16;
         char **ns = realloc(l->s, nc * sizeof(*ns));
         struct v6r *nr = realloc(l->r, nc * sizeof(*nr));
-        if (!ns || !nr) die("out of memory");
+        if (!ns || !nr) die("не хватает памяти");
         l->s = ns;
         l->r = nr;
         l->cap = nc;
@@ -472,7 +495,7 @@ static void v6_push(struct v6list *l, const char *line, const struct v6r *r) {
     while (*p == ' ' || *p == '\t') p++;
     size_t n = strcspn(p, " \t\r\n");
     char *c = malloc(n + 1);
-    if (!c) die("out of memory");
+    if (!c) die("не хватает памяти");
     memcpy(c, p, n);
     c[n] = '\0';
     l->s[l->n] = c;
@@ -494,15 +517,36 @@ static int v6_excluded(const struct v6r *r) {
 static void read_file(const char *path, struct list *l, unsigned long *bad, struct v6list *v6) {
     FILE *f = strcmp(path, "-") ? fopen(path, "r") : stdin;
     if (!f) { fprintf(stderr, "steer aggregate: %s: %s\n", path, strerror(errno)); exit(2); }
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
+    /* Нужна только первая колонка. Хвост длинного комментария не должен
+     * стать ещё одним адресом, а длина строки — определять расход памяти. */
+    for (;;) {
+        char line[256];
+        size_t n = 0;
+        int c;
+        do c = getc_unlocked(f); while (c == ' ' || c == '\t');
+        if (c == EOF) break;
+        while (c != EOF && c != '\n' && c != '\r' && c != ' ' && c != '\t') {
+            if (n < sizeof(line)) line[n++] = (char)c;
+            c = getc_unlocked(f);
+        }
+        while (c != EOF && c != '\n') c = getc_unlocked(f);
+        if (n == sizeof(line) || memchr(line, 0, n)) {
+            if (bad) (*bad)++;
+            continue;
+        }
+        line[n] = 0;
         uint32_t lo, hi;
         struct v6r r;
         if (parse_line(line, &lo, &hi) == 0) list_push(l, lo, hi);
-        else if (v6 && parse_v6(line + strspn(line, " \t"), &r) == 0) v6_push(v6, line, &r);
+        else if (v6 && parse_v6(line, &r) == 0) v6_push(v6, line, &r);
         else if (bad) (*bad)++;
     }
-    if (f != stdin) fclose(f);
+    int error = ferror(f) ? (errno ? errno : EIO) : 0;
+    if (f != stdin && fclose(f) && !error) error = errno;
+    if (error) {
+        fprintf(stderr, "steer fit: %s не прочитан до конца: %s\n", path, strerror(error));
+        exit(2);
+    }
 }
 
 /* Флаги фиттера печатает он сам, а не таблица в src/cli/cli.c: у fit свой разбор
@@ -527,8 +571,9 @@ void aggregate_usage_flags(FILE *out) {
  * роутера, о чём никто не узнает. Контракт обещает отказ на не-числе — вот он. */
 static unsigned long num_arg(const char *flag, const char *s) {
     char *end;
+    errno = 0;
     unsigned long v = strtoul(s, &end, 10);
-    if (!*s || *end) {
+    if (end == s || *end || errno == ERANGE || s[strspn(s, " \t\r\n\v\f")] == '-') {
         fprintf(stderr, "steer: fit: %s: нужно целое число, а не «%s»\n", flag, s);
         exit(2);
     }
@@ -597,10 +642,11 @@ int aggregate_main(int argc, char **argv) {
      * to spare must not route one extra address, which is why this never starts
      * from the widest level. */
     if (budget && l.n > budget) {
+        const uint64_t initial = merged_addresses(&l);
         const char *p = levels;
         while (*p && l.n > budget) {
             char *endp = NULL;
-            unsigned lvl = (unsigned)strtoul(p, &endp, 10);
+            unsigned long lvl = strtoul(p, &endp, 10);
             if (endp == p) break;
             p = endp;
             /* Optional per-level threshold, "24:2". A wider network MUST demand more
@@ -617,12 +663,15 @@ int aggregate_main(int argc, char **argv) {
             while (*p == ' ' || *p == ',') p++;
             if (lvl == 0 || lvl > 32) continue;
             size_t before = l.n;
-            waste += collapse_level(&l, lvl, mc);
+            collapse_level(&l, lvl, mc);
             /* Only a level that actually changed something gets reported — saying
              * "level 16" for a run where nothing collapsed reads as if the widest
              * rung had been used. */
             if (l.n != before) used_level = lvl;
         }
+        /* Каждая ступень сохраняет или расширяет объединение. Соседний
+         * диапазон может уже покрывать край кандидата, не входя в его j-i. */
+        waste = merged_addresses(&l) - initial;
     }
 
     /* Dropping the tail is a hole in coverage, not a smaller list, so it is OPT-IN:
@@ -642,6 +691,25 @@ int aggregate_main(int argc, char **argv) {
         if (l.n) covered_through = l.v[l.n - 1].hi;
     }
 
+    struct sigaction ignore = { .sa_handler = SIG_IGN }, previous;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGPIPE, &ignore, &previous) != 0) {
+        fprintf(stderr, "steer fit: не обработать SIGPIPE: %s\n", strerror(errno));
+        return 2;
+    }
+    int rc = 2;                         /* Ошибка записи, а не недостаточный бюджет. */
+    /* Сначала диапазоны, нужные вызывающему для исключений: без них основной
+     * результат применять нельзя. Не выдаём основной список и JSON при отказе. */
+    if (punch_path) {
+        merge_lossless(&g_punch);
+        struct output_file punch = { .name = punch_path };
+        FILE *pf = fit_open(&punch);
+        if (!pf) goto done;
+        for (size_t i = 0; i < g_punch.n; i++) emit_range(pf, g_punch.v[i].lo, g_punch.v[i].hi);
+        out_flush(pf);
+        if (finish_output(&punch) != 0) goto done;
+    }
+
     for (size_t i = 0; i < l.n; i++) emit_range(stdout, l.v[i].lo, l.v[i].hi);
     /* Свой буфер обязан быть сброшен явно: он не stdio, и его никто не допишет за нас
      * ни на exit, ни на fclose. Один забытый сброс здесь — это молча урезанный список. */
@@ -654,24 +722,15 @@ int aggregate_main(int argc, char **argv) {
         fputc('\n', stdout);
         v6_out++;
     }
-    fflush(stdout);
+    if (finish_output(&(struct output_file){ .file = stdout }) != 0) goto done;
 
-    /* The ranges a collapse swallowed. The caller MUST route these ahead of the
-     * fitted list, or the addresses it promised to keep direct ride the tunnel. */
-    if (punch_path) {
-        merge_lossless(&g_punch);
-        FILE *pf = fopen(punch_path, "w");
-        if (!pf) { fprintf(stderr, "steer aggregate: %s: %s\n", punch_path, strerror(errno)); return 2; }
-        for (size_t i = 0; i < g_punch.n; i++) emit_range(pf, g_punch.v[i].lo, g_punch.v[i].hi);
-        out_flush(pf);
-        fclose(pf);
-    }
-
-    FILE *rf = stderr;
+    struct output_file report = { .name = report_path };
     if (report_path) {
-        rf = fopen(report_path, "w");
-        if (!rf) { fprintf(stderr, "steer aggregate: %s: %s\n", report_path, strerror(errno)); return 2; }
+        if (!fit_open(&report)) goto done;
+    } else {
+        report.file = stderr;
     }
+    FILE *rf = report.file;
     fprintf(rf, "{\"source\":%zu,\"kept\":%zu,\"waste_addresses\":%" PRIu64
                 ",\"level\":%u,\"min_count\":%zu,\"malformed\":%lu,\"truncated\":%s",
             src_n, l.n, waste, used_level, min_count, bad, truncated ? "true" : "false");
@@ -684,6 +743,8 @@ int aggregate_main(int argc, char **argv) {
         fprintf(rf, ",\"covered_through\":\"%s\"", a);
     }
     fprintf(rf, "}\n");
-    if (rf != stderr) fclose(rf);
-    return fits ? 0 : 1;
+    if (finish_output(&report) == 0) rc = fits ? 0 : 1;
+done:
+    (void)sigaction(SIGPIPE, &previous, NULL);
+    return rc;
 }

@@ -12,10 +12,8 @@ struct loop;
 
 /* Срок одного запроса проверки — на весь замер члена, с DNS. */
 #define FOLAT_TIMEOUT_MS 5000
-/* Умолчания группы без tolerance и interval — числа sing-box (interval 3m, tolerance 50); значения
- * — у группы (kind.h), здесь прежние имена. Допуск и интервал группы с умолчаниями —
- * group_tolerance_ms и group_interval_s. */
-#define FOLAT_TOLERANCE_MS GROUP_TOL_DEFAULT_MS
+/* Интервал группы без interval — число sing-box (3m); значение — у группы (kind.h). Допуск и
+ * интервал группы с умолчаниями — group_tolerance_ms и group_interval_s. */
 #define FOLAT_INTERVAL_S   GROUP_INT_DEFAULT_S
 /* Первый повтор замера, когда у живого члена он не удался (DNS ещё не поднялся, туннель только
  * встал, часы без NTP у HTTPS): не ждать целого interval, а повторить через столько секунд, дальше
@@ -25,21 +23,24 @@ struct loop;
 
 /* ---- запись latency ------------------------------------------------------------------------
  *
- * Строка на член: `группа ключ мс отметка`, у группы, меренной по обоим семействам, ещё
- * ` мс4 мс6`. мс — задержка, по которой выбирает сторож (-1 — не измерилась); отметка —
- * CLOCK_MONOTONIC в секундах; ключ — fog_lat_key (имя именованного члена, устройство
- * безымянного). */
+ * Строка на член: `группа ключ мс отметка мс4 мс6 @отпечаток`. мс — задержка для выбора
+ * (-1 — не измерилась), отметка — CLOCK_MONOTONIC в секундах. Старые строки без отпечатка
+ * цели нельзя связать с текущей спекой, их заменит ближайший замер. */
 struct folat_rec {
     int ms;
     int ms4, ms6;       /* -2 — по семействам не мерили */
     long at;
+    unsigned long long target;
 };
-/* Замер члена key группы out. 1 — есть, *r заполнен. */
-int folat_rec_get(struct fo_store *st, const char *out, const char *key, struct folat_rec *r);
+unsigned long long folat_target(const struct output *go, const char *dev);
+/* 1 — есть замер по текущему URL через dev. NULL вместо dev — спека до прохода:
+ * у вложенной группы берём активное устройство, у листа — устройство из спеки. */
+int folat_rec_get(struct fo_store *st, const struct output *go, const struct output *m,
+                  const char *dev, struct folat_rec *r);
 /* Замеры n членов m группы out — вместо прежних строк группы, остальные группы на месте.
- * keep_failed = 0 — член без замера (ms < 0) строки не получает (прежняя запись `steer failover`,
- * байт в байт); 1 — получает строку с -1: демон так помнит, что член мерили и он не ответил, и
- * проход не меряет его заново до срока расписания. */
+ * keep_failed = 0 — член без замера (ms < 0) строки не получает (`steer failover`).
+ * При 1 получает строку с -1. Так демон помнит, что член не ответил, и проход
+ * не меряет его заново до срока расписания. */
 void folat_rec_put(struct fo_store *st, const char *out, const struct output *const *m,
                    const struct folat_rec *r, size_t n, int keep_failed);
 
@@ -85,7 +86,5 @@ struct folat *folat_new(const struct folat_conf *c);
 void folat_sync(struct folat *f);
 /* Сторож уснул (движок выключен): все таймеры и замеры сняты. folat_sync заводит их заново. */
 void folat_stop(struct folat *f);
-/* Сколько замеров групп сделано с начала (стенд и журнал). */
-unsigned long folat_rounds(const struct folat *f);
 
 #endif

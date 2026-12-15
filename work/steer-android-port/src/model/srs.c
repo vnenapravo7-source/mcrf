@@ -150,7 +150,6 @@ enum {
 #define LBL_ADG_OPEN 0x08  /* '\b' — adguard_domain без «^»: дальше целые метки     */
 
 #define MAX_KEY     512    /* ключ дерева: домен плюс метка; с запасом на UTF-8 */
-#define MAX_DEPTH   512    /* глубина обхода не больше длины ключа              */
 #define MAX_STR     4096   /* строка элемента (keyword, regex, пакет): длиннее — не наш файл */
 
 /* ---- причины снять правило ------------------------------------------------------------ */
@@ -172,8 +171,6 @@ static const struct { unsigned bit; const char *what; } DR_TEXT[] = {
     { DR_NET,     "транспорт не tcp и не udp" },
     { DR_PKGRE,   "шаблоны пакетов" },
     { DR_PORTS,   "портов больше, чем выражается" },
-    { DR_SRCOVER, "источников больше, чем выражается" },
-    { DR_PKGOVER, "приложений больше, чем выражается" },
     { DR_TOPINV,  "«всё, кроме …»" },
     { DR_LOGINV,  "логическое правило с invert" },
     { DR_ANDOR,   "«или» внутри «и»" },
@@ -266,7 +263,8 @@ static int file_open(const char *path, struct srs_file *f, struct stat *st, stru
     const unsigned char *z = f->map + 4;
     size_t zn = f->size - 4;
     unsigned cmf = z[0], flg = z[1];
-    if (zn < 6 || (cmf & 0x0F) != 8 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
+    if (zn < 6 || (cmf & 0x0F) != 8 || (cmf >> 4) > 7 ||
+        ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20)) {
         file_close(f);
         return errf(e, path, "тело сжато не zlib-ом (CMF %02x FLG %02x)", cmf, flg);
     }
@@ -342,10 +340,11 @@ static uint64_t rd_uvarint(struct rd *r) {
     for (;;) {
         const unsigned char *q = rd_take(r, 1);
         if (!q) return 0;
+        /* В десятом байте помещается только старший бит числа. */
+        if (shift == 63 && *q > 1) { r->err = 1; return 0; }
         v |= (uint64_t)(*q & 0x7F) << shift;
         if (!(*q & 0x80)) return v;
         shift += 7;
-        if (shift > 63) { r->err = 1; return 0; }  /* больше 64 бит — не наш файл */
     }
 }
 
@@ -368,6 +367,7 @@ static int rd_finish(struct rd *r, const char *path, struct err *e) {
         return errf(e, path, k > 0 ? "после разбора остались байты" : "тело не распаковалось");
     unsigned long at = r->ps.incnt;
     if (at + 4 > r->zlen) return errf(e, path, "нет контрольной суммы zlib");
+    if (at + 4 < r->zlen) return errf(e, path, "лишние байты после контрольной суммы zlib");
     const unsigned char *t = r->zbody + at;
     unsigned long want = ((unsigned long)t[0] << 24) | ((unsigned long)t[1] << 16) |
                          ((unsigned long)t[2] << 8) | t[3];
@@ -468,10 +468,10 @@ struct drule {
     unsigned drop;              /* DR_*: из-за чего правило не выражается */
     unsigned skip;              /* DR_*: что снято без снятия правила (adguard_domain) */
     struct srs_pfx4 *src;
-    size_t src_n;
+    size_t src_n, src_cap;
     int src_seen;               /* был ли source_ip_cidr вообще (v6-только — тоже был) */
     char **pkg;
-    size_t pkg_n;
+    size_t pkg_n, pkg_cap;
 };
 #define G_NET   1u
 #define G_PORT  2u
@@ -501,10 +501,12 @@ static void lnode_free(struct lnode *n) {
 struct src_ctx { struct drule *d; };
 static int src_add(void *ctx, struct u128 net, int plen) {
     struct drule *d = ((struct src_ctx *)ctx)->d;
-    if (d->src_n >= SRS_MAX_SRC) { d->drop |= DR_SRCOVER; return 0; }
-    if (!d->src) {
-        d->src = calloc(SRS_MAX_SRC, sizeof(*d->src));
-        if (!d->src) return 1;
+    if (d->src_n == d->src_cap) {
+        size_t cap = d->src_cap ? d->src_cap * 2 : 64;
+        struct srs_pfx4 *v = realloc(d->src, cap * sizeof(*v));
+        if (!v) return 1;
+        d->src = v;
+        d->src_cap = cap;
     }
     d->src[d->src_n].net = (uint32_t)net.lo;
     d->src[d->src_n].plen = plen;
@@ -759,15 +761,21 @@ static int scan_default(struct rd *r, struct drule *d) {
         }
         case IT_PACKAGE_NAME: {
             uint64_t n = rd_uvarint(r);
-            if (r->err || n > 100000u) { r->err = 1; return -1; }
+            /* Пустой фильтр приложения не должен стать правилом «весь трафик». */
+            if (r->err || !n || n > 100000u) { r->err = 1; return -1; }
             d->items |= G_PKG;
             for (uint64_t i = 0; i < n; i++) {
                 uint64_t l = rd_uvarint(r);
                 if (r->err || l > MAX_STR) { r->err = 1; return -1; }
                 const unsigned char *q = rd_take(r, (size_t)l);
-                if (!q) return -1;
-                if (d->pkg_n >= SRS_MAX_PKG || l >= 128) { d->drop |= DR_PKGOVER; continue; }
-                if (!d->pkg && !(d->pkg = calloc(SRS_MAX_PKG, sizeof(char *)))) { r->err = 1; return -1; }
+                if (!q || !l || memchr(q, 0, (size_t)l)) { r->err = 1; return -1; }
+                if (d->pkg_n == d->pkg_cap) {
+                    size_t cap = d->pkg_cap ? d->pkg_cap * 2 : 16;
+                    char **v = realloc(d->pkg, cap * sizeof(*v));
+                    if (!v) { r->err = 1; return -1; }
+                    d->pkg = v;
+                    d->pkg_cap = cap;
+                }
                 char *s = malloc((size_t)l + 1);
                 if (!s) { r->err = 1; return -1; }
                 memcpy(s, q, (size_t)l);
@@ -837,10 +845,25 @@ static int scan_default(struct rd *r, struct drule *d) {
     }
 }
 
-static struct lnode *scan_rule(struct rd *r, int depth, uint32_t *occ) {
+/* Бюджет узлов дерева одного правила верхнего уровня. Дерево правила строится в памяти целиком
+ * (norm_top нужна вся логика сразу), узел — около 250 байт, а пустое обычное правило в файле —
+ * три байта, которые zlib сжимает почти в ничто: набор 17 КБ из одного «или» на 4000 «или» по
+ * 1000 пустых правил требовал 1 ГБ. 131072 узла — около 34 МБ на пике, и это больше прежнего
+ * предела детей у одного логического правила (100000), так что всякое правило, которое читалось
+ * прежде без вложенности, читается и теперь. Настоящие наборы далеко от этого: geosite/geoip
+ * издателей — по одному обычному правилу на файл без логики (tests/srs: discord, telegram,
+ * youtube), логика в рукописных наборах — единицы детей. Узлы разных правил верхнего уровня
+ * не складываются: дерево освобождается до следующего. */
+#define SRS_TREE_NODES 131072
+#define SRS_STR_(x) #x
+#define SRS_STR(x) SRS_STR_(x)
+
+static struct lnode *scan_rule(struct rd *r, int depth, uint32_t *occ, size_t *left) {
     if (depth > 100) { r->err = 1; return NULL; }   /* тот же предел, что у sing-box */
     unsigned kind = rd_u8(r);
     if (r->err) return NULL;
+    if (!*left) { r->err = 4; return NULL; }
+    (*left)--;
     struct lnode *n = calloc(1, sizeof(*n));
     if (!n) { r->err = 1; return NULL; }
     if (kind == 0) {
@@ -851,13 +874,17 @@ static struct lnode *scan_rule(struct rd *r, int depth, uint32_t *occ) {
     }
     if (kind == 1) {
         n->logical = 1;
-        n->mode = rd_u8(r) ? 1 : 0;
+        n->mode = rd_u8(r);
+        if (n->mode > 1) { r->err = 1; lnode_free(n); return NULL; }
         uint64_t cnt = rd_uvarint(r);
         if (r->err || cnt > 100000u) { r->err = 1; lnode_free(n); return NULL; }
+        /* Каждый ребёнок — узел бюджета: объявленное число сверх остатка отвергается до calloc,
+         * иначе массивы указателей на детей, которых в файле нет, росли бы по 800 КБ на узел. */
+        if (cnt > *left) { r->err = 4; lnode_free(n); return NULL; }
         n->kids = calloc(cnt ? (size_t)cnt : 1, sizeof(*n->kids));
         if (!n->kids) { r->err = 1; lnode_free(n); return NULL; }
         for (uint64_t i = 0; i < cnt; i++) {
-            struct lnode *k = scan_rule(r, depth + 1, occ);
+            struct lnode *k = scan_rule(r, depth + 1, occ, left);
             if (!k) { lnode_free(n); return NULL; }
             n->kids[n->nkids++] = k;
         }
@@ -1029,7 +1056,6 @@ static unsigned pm_of(const struct drule *d) {
 
 /* ---- нормальная форма ---------------------------------------------------------------- */
 
-#define MAX_XOCC 64
 struct conj {
     unsigned pm;
     struct pset ps;
@@ -1038,8 +1064,8 @@ struct conj {
     const struct drule *pkg;
     const struct drule *first;      /* первое положительное правило */
     size_t npos, nneg;
-    const struct drule *x[MAX_XOCC];
-    size_t xn;
+    const struct drule **x;         /* исключения: растёт по числу «и не…» */
+    size_t xn, xcap;
     unsigned why;                   /* причина, если не выражается */
     int empty;                      /* выражается, но пусто — снимается молча */
 };
@@ -1052,6 +1078,9 @@ static void conj_init(struct conj *c) {
 
 static int conj_pos(struct conj *c, const struct drule *d) {
     if (d->drop) { c->why |= d->drop; return -1; }
+    /* Если из группы назначений сняты все элементы, правило невыполнимо.
+     * Без этой проверки один оставшийся package_name стал бы SRS_C_ALL. */
+    if (d->skip && !d->has) { c->why |= d->skip; return -1; }
     if (!c->npos++) c->first = d;
     c->pm &= pm_of(d);
     if (d->items & G_PORT) {
@@ -1083,7 +1112,13 @@ static int conj_neg(struct conj *c, const struct drule *d) {
     if (dims == 0) { c->empty = 1; return 0; }          /* «и не (всё)» — не совпадает ничто */
     if (dims > 1 || (d->items & (G_SRC | G_PKG))) { c->why |= DR_EXCL; return -1; }
     if (d->has) {
-        if (c->xn >= MAX_XOCC) { c->why |= DR_EXCL; return -1; }
+        if (c->xn == c->xcap) {
+            size_t cap = c->xcap ? c->xcap * 2 : 8;
+            const struct drule **v = realloc(c->x, cap * sizeof(*v));
+            if (!v) { c->why |= DR_EXCL; return -1; }
+            c->x = v;
+            c->xcap = cap;
+        }
         c->x[c->xn++] = d;
         return 0;
     }
@@ -1182,7 +1217,9 @@ static uint32_t clause_put(struct srs_set *s, struct srs_clause *c, int mergeabl
         s->cl = n;
         s->cl_cap = cap;
     }
-    struct srs_clause *d = &s->cl[s->cl_n];
+    /* С этого места set_free отвечает и за частично заполненную клаузу. */
+    uint32_t idx = (uint32_t)s->cl_n++;
+    struct srs_clause *d = &s->cl[idx];
     *d = *c;
     d->src = NULL;
     d->pkg = NULL;
@@ -1195,10 +1232,10 @@ static uint32_t clause_put(struct srs_set *s, struct srs_clause *c, int mergeabl
     if (c->pkg_n) {
         char **p = calloc(c->pkg_n, sizeof(*p));
         if (!p) return OCC_NONE;
-        for (size_t i = 0; i < c->pkg_n; i++) p[i] = strdup(c->pkg[i]);
         d->pkg = (const char *const *)p;
+        for (size_t i = 0; i < c->pkg_n; i++)
+            if (!(p[i] = strdup(c->pkg[i]))) return OCC_NONE;
     }
-    uint32_t idx = (uint32_t)s->cl_n++;
     if (mergeable) {
         if ((s->cl_n) * 2 > s->hash_cap && hash_grow(s) != 0) return OCC_NONE;
         size_t k = clause_hash(d) & (s->hash_cap - 1);
@@ -1310,19 +1347,26 @@ static int conj_emit(struct srs_set *s, struct conj *c, uint32_t rule) {
 static int norm_top(struct srs_set *s, const struct lnode *n, uint32_t rule) {
     struct conj c;
     conj_init(&c);
+    int rc;
     if (!n->logical) {
         if (n->invert) { drop_rule(s, DR_TOPINV); return 0; }
-        if (conj_pos(&c, &n->d) != 0) { drop_rule(s, c.why); return 0; }
-        return conj_emit(s, &c, rule);
-    }
-    if (n->invert) { drop_rule(s, DR_LOGINV); return 0; }
-    if (n->mode == 1) {
+        if (conj_pos(&c, &n->d) != 0) { drop_rule(s, c.why); rc = 0; }
+        else rc = conj_emit(s, &c, rule);
+    } else if (n->invert) {
+        drop_rule(s, DR_LOGINV);
+        return 0;
+    } else if (n->mode == 1) {
         for (size_t i = 0; i < n->nkids; i++)
             if (norm_top(s, n->kids[i], rule) != 0) return -1;
         return 0;
+    } else if (conj_and(&c, n) != 0) {
+        drop_rule(s, c.why);
+        rc = 0;
+    } else {
+        rc = conj_emit(s, &c, rule);
     }
-    if (conj_and(&c, n) != 0) { drop_rule(s, c.why); return 0; }
-    return conj_emit(s, &c, rule);
+    free(c.x);
+    return rc;
 }
 
 static int occ_reserve(struct srs_set *s, size_t need) {
@@ -1360,6 +1404,7 @@ static const char *rd_errtext(int code) {
     switch (code) {
     case 2: return "неизвестный тип элемента";
     case 3: return "неизвестный вид правила";
+    case 4: return "в правиле больше " SRS_STR(SRS_TREE_NODES) " вложенных правил";
     default: return "набор не разобран";
     }
 }
@@ -1385,7 +1430,8 @@ static struct srs_set *prescan(const char *path, struct err *e) {
     int bad = r->err || nrules > 100000u;
     uint32_t occ = 0;
     for (uint64_t i = 0; !bad && i < nrules; i++) {
-        struct lnode *n = scan_rule(r, 0, &occ);
+        size_t left = SRS_TREE_NODES;
+        struct lnode *n = scan_rule(r, 0, &occ, &left);
         if (!n) { bad = 1; break; }
         if (occ_reserve(s, occ) != 0 || norm_top(s, n, (uint32_t)i) != 0) {
             lnode_free(n);
@@ -1412,7 +1458,7 @@ static struct srs_set *prescan(const char *path, struct err *e) {
 /* ---- кэш разборов ------------------------------------------------------------------------
  * Один файл спрашивают несколько мест одного процесса — группы компилятора, имена наборов
  * (group_set_name), резолвер, проверка размеров. Разбор делается один раз, пока файл не
- * изменился: смену выдают размер, время изменения и inode (обновление списков пишет файл
+ * изменился: смену выдают устройство, inode, размер и время (обновление списков пишет файл
  * заново и переименовывает). */
 #define SRS_CACHE 128
 static struct srs_set *g_cache[SRS_CACHE];
@@ -1431,14 +1477,18 @@ void srs_cache_drop(void) {
     g_cache_n = 0;
 }
 
+static int same_file(const struct srs_set *s, const struct stat *st) {
+    return s->dev == st->st_dev && s->ino == st->st_ino && s->size == st->st_size &&
+           s->mtime.tv_sec == st->st_mtim.tv_sec && s->mtime.tv_nsec == st->st_mtim.tv_nsec;
+}
+
 int srs_open(const char *path, const struct srs_set **out, struct err *e) {
     struct stat st;
     if (stat(path, &st) != 0) return errf(e, path, "не открылся (%s)", strerror(errno));
     for (size_t i = 0; i < g_cache_n; i++) {
         struct srs_set *c = g_cache[i];
         if (strcmp(c->path, path) != 0) continue;
-        if (c->dev == st.st_dev && c->ino == st.st_ino && c->size == st.st_size &&
-            c->mtime.tv_sec == st.st_mtim.tv_sec && c->mtime.tv_nsec == st.st_mtim.tv_nsec) {
+        if (same_file(c, &st)) {
             c->refs++;
             *out = c;
             return 0;
@@ -1464,12 +1514,7 @@ size_t srs_clause_n(const struct srs_set *s) { return s->cl_n; }
 const struct srs_clause *srs_clause(const struct srs_set *s, size_t i) {
     return i < s->cl_n ? &s->cl[i] : NULL;
 }
-const char *srs_path(const struct srs_set *s) { return s->path; }
 const char *srs_skipped(const struct srs_set *s) { return s->skipped[0] ? s->skipped : NULL; }
-int srs_any_kind(const struct srs_set *s, unsigned kind) {
-    for (size_t i = 0; i < s->cl_n; i++) if (s->cl[i].kind == kind) return 1;
-    return 0;
-}
 int srs_any_flag(const struct srs_set *s, unsigned flag) {
     for (size_t i = 0; i < s->cl_n; i++) if (s->cl[i].flags & flag) return 1;
     return 0;
@@ -1664,10 +1709,14 @@ typedef int (*key_emit)(struct walk *w, uint32_t target, const unsigned char *ke
 
 static int succinct_walk(struct walk *w, uint32_t target, const struct succinct *s, key_emit emit) {
     size_t nbits = s->nbitmap * 64;
-    struct swalk *stack = malloc(MAX_DEPTH * sizeof(*stack));
+    /* Стек растёт по потребности: в него ложатся ВСЕ дети узла, и у корня большого набора их
+     * тысячи (метки первого уровня, TLD) — это ширина, а не глубина, и фиксированным числом её не
+     * ограничить. Глубину держит проверка e.plen >= MAX_KEY ниже. */
+    size_t cap = 1024;
+    struct swalk *stack = malloc(cap * sizeof(*stack));
     unsigned char key[MAX_KEY];
     if (!stack) return -1;
-    int sp = 0;
+    size_t sp = 0;
     stack[sp].node = 0; stack[sp].bm = 0; stack[sp].plen = 0; stack[sp].label = 0;
     sp++;
     int rc = 0;
@@ -1680,7 +1729,13 @@ static int succinct_walk(struct walk *w, uint32_t target, const struct succinct 
             if (zeros >= s->nlabels) { rc = -1; break; }        /* карта врёт про метки */
             uint32_t child = (uint32_t)zeros + 1;
             if ((size_t)child > s->nones) { rc = -1; break; }   /* нет позиции для узла */
-            if (sp >= MAX_DEPTH || e.plen >= MAX_KEY) { rc = -1; break; }
+            if (e.plen >= MAX_KEY) { rc = -1; break; }
+            if (sp >= cap) {
+                struct swalk *g = cap > SIZE_MAX / 2 / sizeof(*stack) ? NULL : realloc(stack, cap * 2 * sizeof(*stack));
+                if (!g) { rc = -1; break; }
+                stack = g;
+                cap *= 2;
+            }
             size_t pos = select1(s, child - 1);
             if (pos == (size_t)-1) { rc = -1; break; }
             stack[sp].node  = child;
@@ -1873,8 +1928,7 @@ int srs_walk(const struct srs_set *s, unsigned want, const uint8_t *sel,
     /* Файл сменился между проходами (обновление списков переименовало новый поверх) — номера
      * клауз первого прохода к нему не относятся, и отдать элементы по ним значило бы разложить
      * их не туда. Отказ; следующий вызов srs_open разберёт новый файл. */
-    if (st.st_ino != s->ino || st.st_size != s->size || st.st_mtim.tv_sec != s->mtime.tv_sec ||
-        st.st_mtim.tv_nsec != s->mtime.tv_nsec) {
+    if (!same_file(s, &st)) {
         file_close(&f);
         return errf(e, s->path, "файл изменился во время чтения — повторите");
     }
@@ -1961,33 +2015,63 @@ size_t l4_boxes(const struct l4match *m, struct l4box *out) {
     return n;
 }
 
-size_t l4_union_boxes(const struct l4match *const *ms, size_t n, struct l4box *out) {
+/* Слить диапазоны портов на месте: сортировка и объединение смежных. */
+static size_t pr_merge(struct port_range *r, size_t n) {
+    if (n < 2) return n;
+    qsort(r, n, sizeof(r[0]), pr_cmp);
+    size_t w = 0;
+    for (size_t i = 1; i < n; i++) {
+        if ((unsigned)r[i].lo <= (unsigned)r[w].hi + 1u) {
+            if (r[i].hi > r[w].hi) r[w].hi = r[i].hi;
+        } else {
+            r[++w] = r[i];
+        }
+    }
+    return w + 1;
+}
+
+struct l4box *l4_union_alloc(const struct l4match *const *ms, size_t n, size_t *nb) {
     /* «Без сужения» накрывает всё — один ящик. Иначе у каждого из двух протоколов свои порты,
-     * слитые в непересекающиеся диапазоны: ящики tcp и udp не пересекаются по протоколу. */
-    struct pset t = { .all = 0, .n = 0 }, u = { .all = 0, .n = 0 };
+     * слитые в непересекающиеся диапазоны: ящики tcp и udp не пересекаются по протоколу. Число
+     * ящиков растёт с числом сужений (по 16 диапазонов у каждого) — массивы по размеру входа. */
+    *nb = 0;
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += ms[i]->ports_n ? ms[i]->ports_n : 1;
+    struct port_range *t = malloc((total ? total : 1) * 2 * sizeof(*t));
+    if (!t) return NULL;
+    struct port_range *u = t + total;
+    size_t tn = 0, un = 0;
     for (size_t i = 0; i < n; i++) {
         const struct l4match *m = ms[i];
-        if (l4match_empty(m)) return l4_boxes(m, out);
-        struct pset p;
-        pset_from(&p, m->ports, m->ports_n);
-        if (p.all) { p.all = 0; p.r[0].lo = 0; p.r[0].hi = 65535; p.n = 1; }
+        if (l4match_empty(m)) {
+            free(t);
+            struct l4box *o = malloc(sizeof(*o));
+            if (o) *nb = l4_boxes(m, o);
+            return o;
+        }
         for (int k = 0; k < 2; k++) {
             if (k == 0 && m->proto == CH_PROTO_UDP) continue;
             if (k == 1 && m->proto == CH_PROTO_TCP) continue;
-            struct pset *d = k == 0 ? &t : &u;
-            for (size_t j = 0; j < p.n && d->n < sizeof(d->r) / sizeof(d->r[0]); j++)
-                d->r[d->n++] = p.r[j];
-            pset_norm(d);
+            struct port_range *d = k == 0 ? t : u;
+            size_t *dn = k == 0 ? &tn : &un;
+            if (!m->ports_n) { d[*dn].lo = 0; d[*dn].hi = 65535; (*dn)++; continue; }
+            for (size_t j = 0; j < m->ports_n; j++) d[(*dn)++] = m->ports[j];
         }
     }
+    tn = pr_merge(t, tn);
+    un = pr_merge(u, un);
+    struct l4box *out = malloc((tn + un ? tn + un : 1) * sizeof(*out));
+    if (!out) { free(t); return NULL; }
     size_t o = 0;
-    for (size_t j = 0; j < t.n && o < L4BOX_MAX; j++) {
-        out[o].plo = out[o].phi = 6; out[o].lo = t.r[j].lo; out[o].hi = t.r[j].hi; o++;
+    for (size_t j = 0; j < tn; j++) {
+        out[o].plo = out[o].phi = 6; out[o].lo = t[j].lo; out[o].hi = t[j].hi; o++;
     }
-    for (size_t j = 0; j < u.n && o < L4BOX_MAX; j++) {
-        out[o].plo = out[o].phi = 17; out[o].lo = u.r[j].lo; out[o].hi = u.r[j].hi; o++;
+    for (size_t j = 0; j < un; j++) {
+        out[o].plo = out[o].phi = 17; out[o].lo = u[j].lo; out[o].hi = u[j].hi; o++;
     }
-    return o;
+    free(t);
+    *nb = o;
+    return out;
 }
 
 void l4_box_text(const struct l4box *b, char *dst, size_t n) {
@@ -2025,19 +2109,19 @@ int l4_from_text(const char *s, size_t len, struct l4match *m) {
     else return -1;
     i = 3;
     while (i < len) {
-        if (s[i] != '/' && s[i] != '+') return -1;
+        if (s[i] != (m->ports_n ? '+' : '/')) return -1;
         i++;
-        unsigned long lo = 0, hi;
         size_t st = i;
-        while (i < len && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (unsigned long)(s[i++] - '0');
-        if (i == st || lo > 65535) return -1;
-        hi = lo;
+        while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+        long lo = port_text((const unsigned char *)s + st, i - st);
+        if (lo < 0) return -1;
+        long hi = lo;
         if (i < len && s[i] == '-') {
             i++;
             st = i;
-            hi = 0;
-            while (i < len && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (unsigned long)(s[i++] - '0');
-            if (i == st || hi > 65535 || hi < lo) return -1;
+            while (i < len && s[i] >= '0' && s[i] <= '9') i++;
+            hi = port_text((const unsigned char *)s + st, i - st);
+            if (hi < lo) return -1;
         }
         if (m->ports_n >= L4_PORTS_MAX) return -1;
         m->ports[m->ports_n].lo = (unsigned short)lo;

@@ -11,6 +11,7 @@
  * компоновщику. */
 
 #include <stdint.h>
+#include <netinet/in.h>
 #include <stddef.h>
 #include "spec.h"
 
@@ -40,6 +41,7 @@ struct route_facts {
     int rule;             /* правило `fwmark <метка> table <таблица>` в ядре есть */
     enum tbl_state table;
     char dev[32];          /* устройство из default, когда table == TBL_DEV */
+    char via[INET6_ADDRSTRLEN]; /* пусто — default dev без шлюза */
     int backstop;          /* запасной запрет (STEER_BACKSTOP_METRIC) на месте */
 };
 
@@ -49,24 +51,25 @@ int routing_live_ok(const struct route_facts *f, const char *dev);
 int routing_failed_ok(const struct route_facts *f, enum on_fail of);
 
 /* ---- лишние копии правила пробы/выхода (rule_copies_of) ---------------------------- */
-#define RULE_COPIES_MAX 8
+/* Приоритеты копий — в куче, сколько нашлось (раньше — не больше восьми каждого вида, и лишние
+ * копии сверх них не снимались никогда). Освобождает rule_copies_free. */
 struct rule_copies {
     int known;                      /* дамп прочитан (пустым он на живой коробке не бывает) */
     int n;                          /* верных копий */
-    unsigned long pref[RULE_COPIES_MAX];
+    unsigned long *pref;            /* их приоритеты, n штук */
     int wrong_n;                    /* копий на чужом приоритете */
-    unsigned long wrong[RULE_COPIES_MAX];
-    int legacy_n;                   /* прежняя форма без маски (см. rule_drop) */
-    unsigned long legacy[RULE_COPIES_MAX];
+    unsigned long *wrong;
+    int oom;                        /* не хватило памяти под список: снимать вслепую нельзя */
 };
 
 struct rule_copies rule_copies_of(const char *rules, uint32_t mark, int table);
+void rule_copies_free(struct rule_copies *c);
 
 /* on_fail выхода o — то, что проход делает при отказе (apply_failed с объявлением в журнале).
  * Наружу — ради команды select (fogroup.c): выбранный человеком член не работает, — и ради apply
  * (apply_routing_one): группа v2, у которой по известным приговорам членов живого нет, получает
  * on_fail сразу, а не устройство до первого прохода. */
-void fo_fail_apply(const struct output *o);
+int fo_fail_apply(const struct output *o);
 
 /* ---- прочее, что тест дёргает напрямую, в обход cmd_failover ----------------------- */
 void active_get(const char *out, char *dev, size_t n);
@@ -76,11 +79,18 @@ int device_present(const char *dev);
 /* Устройство выхода out по записи active памяти st ("" — записи нет, "-" — отказ). */
 struct fo_store;
 void active_get_st(struct fo_store *st, const char *out, char *dev, size_t n);
+/* dev и streak — выбор по здоровью и серия гистерезиса. Только пока привязка
+ * не подтверждена, why и from помнят причину и исходное состояние перехода. */
+struct fo_active_record {
+    char dev[32], from[32], why[16];
+    int streak;
+};
+void fo_active_read(struct fo_store *st, const char *out, struct fo_active_record *a);
 int revive(const struct spec *sp, const struct output *o, const char *dev, int verbose);
 void cleanup_probe_rule(void);
 int device_healthy_for(const struct spec *sp, const struct output *o, const char *dev);
-/* Швы здоровья/задержки: NULL в бою, стенд подставляет свою пробу — см. health_of в
- * failover.c. */
+/* Швы здоровья/задержки: NULL в бою, стенд подставляет свою пробу — см. hp_start в
+ * failover.c и folat_member в folat.c. */
 extern int (*g_health_probe)(const struct spec *, const struct output *, const char *);
 extern int (*g_latency_probe)(const struct spec *, const struct output *, const char *);
 /* Порог гистерезиса читает переменную окружения один раз и кэширует ответ — стенду нужно
@@ -106,6 +116,13 @@ extern int (*g_ip6_show)(int table, char *out, size_t n);
 int routing6_live_ok(const struct route_facts *f, const char *dev, int dev_v6);
 extern int (*g_icmp_probe)(const char *dev);
 extern int (*g_cmd_hook)(const char *const argv[]);
+/* Шов стенда для правил меток и запретов: вместо rtnetlink команда уходит сюда словами. */
+extern int (*g_route_hook)(const char *const argv[]);
 extern long (*g_revive_step)(void);
+/* Сомнение прохода (failover.c, «СОМНЕНИЕ») — стенду: есть ли у роутера путь наружу (вместо
+ * вопроса о маршруте ядру машины, на которой идёт стенд) и сколько байт приняло устройство (вместо
+ * /sys; -1 — свидетельства нет). */
+extern int (*g_upstream_probe)(void);
+extern long long (*g_dev_rx)(const char *dev);
 
 #endif

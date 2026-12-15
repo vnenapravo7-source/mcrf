@@ -1,16 +1,79 @@
 #include "dnsd_int.h"
 
+/* Вопрос IN с RD; номер при передаче назначит dup. */
+size_t dns_build_query(const char *name, uint16_t type, uint8_t *q, size_t cap) {
+    if (!*name || cap < 17) return 0;
+    size_t n = 12;
+    memset(q, 0, n);
+    q[2] = q[5] = 1;
+    while (*name) {
+        size_t len = strcspn(name, ".");
+        if (!len || len > 63 || n + len + 6 > cap || n + len + 6 > 12 + 255 + 4)
+            return 0;
+        q[n++] = (uint8_t)len;
+        memcpy(q + n, name, len);
+        n += len;
+        name += len;
+        if (*name) name++;
+    }
+    q[n++] = 0;
+    q[n++] = (uint8_t)(type >> 8);
+    q[n++] = (uint8_t)type;
+    q[n++] = 0;
+    q[n++] = 1;
+    return n;
+}
+
 /* ---------------------------------------------------------------------- */
 /* DNS wire-format parsing (read-only; never mutates the packet)          */
 /* ---------------------------------------------------------------------- */
+
+/* БАЙТ, КОТОРОМУ НЕ МЕСТО В МЕТКЕ ИМЕНИ, СТАНОВЯЩЕГОСЯ СТРОКОЙ.
+ *
+ * Провод DNS разрешает в метке любые байты (RFC 2181 §11), а дальше резолвера имя живёт строкой:
+ * ключ правил, таблицы fake-IP, кэша и строка файла состояния «домен\tподдельный\tнастоящий».
+ * Метка, скопированная как есть, ломала все четыре:
+ * - байт 0 обрывал строку: вопрос \x07youtube\x04com\x00\x08attacker\x07example — «youtube.com»
+ *   для правил и карты fake-IP, а для апстрима — имя в зоне нападающего, и адрес из ЕГО ответа
+ *   вставал в карту поддельного адреса youtube.com для всех клиентов;
+ * - точка внутри метки (\x0byoutube.com — одна метка) склеивалась в ту же строку, что две метки, и
+ *   NXDOMAIN на такое имя кэш отдавал всем, кто спрашивал настоящий youtube.com;
+ * - табуляция и перевод строки дописывали в файл состояния чужие строки, которые после перезапуска
+ *   резолвера переписывали элемент карты другого имени.
+ * Поэтому отвергается: 0x00-0x20 (управляющие, пробел — разделители строк и полей), '.' и 0x7F.
+ * Остальное проходит: буквы обоих регистров (регистр приводится позже, DNS-0x20 работает), цифры,
+ * '-', '_' (_dmarc, _sip._tcp), punycode IDN (xn--…), '*' и байты от 0x80 (сырые UTF-8 у
+ * локальных имён). Законные имена, которые теряют правила, — только с пробелом в метке
+ * (экземпляры DNS-SD: «My Printer._ipp._tcp…»): их вопрос не отвергается, а уходит наверх как
+ * есть, только без правил, кэша и fake-IP (proxy.c, dns_query: hit = -2). */
+static int label_byte_ok(uint8_t c) {
+    return c > 0x20 && c != '.' && c != 0x7F;
+}
+
+int dns_name_ok(const char *s) {
+    size_t n = strlen(s), lab = 0;
+    if (!n || n >= MAX_HOSTNAME) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = (uint8_t)s[i];
+        if (c == '.') {
+            if (!lab) return 0;                 /* пустая метка: «..», точка в начале или конце */
+            lab = 0;
+            continue;
+        }
+        if (!label_byte_ok(c) || ++lab > 63) return 0;
+    }
+    return lab != 0;
+}
 
 /* Decodes a (possibly compressed) name starting at pos into out (dot-joined,
  * NUL terminated), and returns via *next the stream position right after the
  * name (following RFC1035 compression-pointer semantics: only the FIRST
  * pointer counts toward the caller's next-field offset). */
+/* strict — имя станет строкой (вопрос): метка с байтом, которому в строке не место
+ * (label_byte_ok), — -1, как испорченное имя. Без strict имя только проходится (имена записей
+ * ответа: строкой их никто не читает, и отказ из-за них потерял бы адреса ответа за ними). */
 static int parse_name_adv(const uint8_t *pkt, size_t len, size_t pos, char *out,
-                           size_t outlen, size_t *next) {
-    size_t start = pos;
+                           size_t outlen, size_t *next, int strict) {
     size_t opos = 0;
     int jumps = 0;
     size_t cursor = pos;
@@ -25,6 +88,9 @@ static int parse_name_adv(const uint8_t *pkt, size_t len, size_t pos, char *out,
             break;
         }
         if ((lbl & 0xC0) == 0xC0) {
+            /* У первого вопроса нет предыдущих имён. Указатель за пределы вопроса
+             * остался бы без цели в собранном заново ответе. */
+            if (strict) return -1;
             if (cursor + 1 >= len) return -1;
             size_t target = ((size_t)(lbl & 0x3F) << 8) | pkt[cursor + 1];
             if (!pointer_taken) {
@@ -40,13 +106,15 @@ static int parse_name_adv(const uint8_t *pkt, size_t len, size_t pos, char *out,
         cursor++;
         if (cursor + label_len > len) return -1;
         if (opos + label_len + 1 >= outlen) return -1;
+        if (strict)
+            for (size_t i = 0; i < label_len; i++)
+                if (!label_byte_ok(pkt[cursor + i])) return -1;
         if (opos > 0) out[opos++] = '.';
         memcpy(out + opos, pkt + cursor, label_len);
         opos += label_len;
         cursor += label_len;
     }
     out[opos] = '\0';
-    (void)start;
     *next = advance_to;
     return 0;
 }
@@ -77,7 +145,7 @@ int parse_response(const uint8_t *pkt, size_t len, char *out_qname,
     if (qdcount != 1) return -1;
 
     size_t next = 0;
-    if (parse_name_adv(pkt, len, pos, out_qname, qname_len, &next) != 0)
+    if (parse_name_adv(pkt, len, pos, out_qname, qname_len, &next, 1) != 0)
         return -1;
     pos = next;
     if (pos + 4 > len) return -1;
@@ -86,19 +154,19 @@ int parse_response(const uint8_t *pkt, size_t len, char *out_qname,
     *out_qend = pos;
 
     int found = 0;
-    for (uint16_t a = 0; a < ancount && pos < len; a++) {
+    for (unsigned a = 0; a < ancount; a++) {
         char rrname[MAX_HOSTNAME];
-        if (parse_name_adv(pkt, len, pos, rrname, sizeof(rrname), &next) != 0)
-            break;
+        if (parse_name_adv(pkt, len, pos, rrname, sizeof(rrname), &next, 0) != 0)
+            return -1;
         pos = next;
-        if (pos + 10 > len) break;
+        if (pos + 10 > len) return -1;
         uint16_t rtype = (pkt[pos] << 8) | pkt[pos + 1];
         uint16_t rclass = (pkt[pos + 2] << 8) | pkt[pos + 3];
         uint32_t ttl = ((uint32_t)pkt[pos + 4] << 24) | ((uint32_t)pkt[pos + 5] << 16) |
                        ((uint32_t)pkt[pos + 6] << 8) | pkt[pos + 7];
         uint16_t rdlen = (pkt[pos + 8] << 8) | pkt[pos + 9];
         pos += 10;
-        if (pos + rdlen > len) break;
+        if (pos + rdlen > len) return -1;
         if (rtype == DNS_TYPE_A && rclass == 1 /* IN */ && rdlen == 4 &&
             found < max_ips) {
             uint32_t addr;
@@ -129,11 +197,53 @@ int parse_query(const uint8_t *pkt, size_t len, char *out_qname,
     uint16_t qdcount = (pkt[4] << 8) | pkt[5];
     if (qdcount != 1) return -1;
     size_t next = 0;
-    if (parse_name_adv(pkt, len, 12, out_qname, qname_len, &next) != 0) return -1;
+    if (parse_name_adv(pkt, len, 12, out_qname, qname_len, &next, 1) != 0) return -1;
     if (next + 4 > len) return -1;
     *out_qtype = (uint16_t)((pkt[next] << 8) | pkt[next + 1]);
     *out_qend = next + 4;
     return 0;
+}
+
+/* Вопрос на проводе пригоден для сравнения и при двоичных метках, которые
+ * не годятся для строковых правил (например, DNS-SD с пробелами). */
+size_t dns_question_end(const uint8_t *pkt, size_t len) {
+    if (len < 17 || pkt[4] || pkt[5] != 1) return 0;
+    size_t i = 12;
+    while (i < len && i < 12 + 255) {
+        uint8_t l = pkt[i++];
+        if (!l) return i + 4 <= len ? i + 4 : 0;
+        if (l > 63) return 0;
+        i += l;
+    }
+    return 0;
+}
+
+/* Сравниваем всю сохранённую секцию. Регистр может измениться только у букв
+ * имени, последние четыре байта — двоичные тип и класс. */
+int dns_answer_matches(const uint8_t *q, size_t qlen, uint8_t flags, const uint8_t *ans, size_t n) {
+    if (n < 12 || !(ans[2] & 0x80) || ((ans[2] ^ flags) & 0x78)) return 0;
+    if (!qlen) return 1;
+    if (qlen < 5 || n - 12 < qlen || ans[4] || ans[5] != 1) return 0;
+    const uint8_t *a = ans + 12;
+    if (!memcmp(q, a, qlen)) return 1;
+    if (memcmp(q + qlen - 4, a + qlen - 4, 4)) return 0;
+    for (size_t i = 0; i < qlen - 4; i++) {
+        if (q[i] == a[i]) continue;
+        unsigned c = q[i] | 32;
+        if (c < 'a' || c > 'z' || c != (unsigned)(a[i] | 32)) return 0;
+    }
+    return 1;
+}
+
+/* Единственная дополнительная запись — OPT версии 0. Длина включает все опции,
+ * но их содержимое в свой ответ переносить нельзя. */
+const uint8_t *dns_query_opt(const uint8_t *pkt, size_t len, size_t qend) {
+    if (qend < 12 || qend > len || len - qend < 11 ||
+        pkt[6] || pkt[7] || pkt[8] || pkt[9] || pkt[10] || pkt[11] != 1) return NULL;
+    const uint8_t *o = pkt + qend;
+    if (o[0] || o[1] || o[2] != 41 || o[5] || o[6] ||
+        len - qend - 11 != (size_t)((o[9] << 8) | o[10])) return NULL;
+    return o;
 }
 
 /* Есть ли в запросе опция EDNS «не пересылать» (DNSD_OPT_NOFORWARD, dnsd_int.h). Ищется в записи
@@ -207,6 +317,23 @@ size_t build_rewritten_response(const uint8_t *orig, size_t qend,
         pos += 4;
     }
     return pos;
+}
+
+/* Убрать из адресов ответа пустые (0.0.0.0, ::): так отвечает апстрим, блокирующий имя. Возврат —
+ * сколько адресов осталось; 0 — ответ состоял из одних пустых. */
+int answer_drop_empty4(struct answer_ip *ips, int n) {
+    int w = 0;
+    for (int k = 0; k < n; k++)
+        if (ips[k].addr) ips[w++] = ips[k];
+    return w;
+}
+
+int answer_drop_empty6(struct answer_ip6 *ips, int n) {
+    static const uint8_t zero6[16];
+    int w = 0;
+    for (int k = 0; k < n; k++)
+        if (memcmp(ips[k].addr, zero6, 16)) ips[w++] = ips[k];
+    return w;
 }
 
 /* То же с одной записью AAAA — поддельным адресом IPv6 (fake-IP v6). Голова и вопрос — как у

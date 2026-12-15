@@ -7,6 +7,7 @@
  * файла. */
 
 #include <stddef.h>
+#include <net/if.h>
 #include <stdio.h>
 
 struct spec;
@@ -27,7 +28,7 @@ struct groups;
  * зона, в `network` которой есть интерфейс устройства). Пусто — masq6 не найден или подмена стоит
  * правилом на самом устройстве, не в цепочке зоны. Устройство и зона называются по-разному
  * (wg0 в зоне wan), и предупреждение «у зоны wg0 включён masq6» называло бы не то, что править. */
-struct fwcheck { int in_firewall, masqueraded, masq6; char zone6[32]; };
+struct fwcheck { int in_firewall, masqueraded, masq6; int steer4, steer6; char zone6[32]; };
 
 struct fwcheck fw_check(const char *device);
 /* Каким ключом ipv6 судить IPv6 устройства dev выхода o: записанным у самого выхода, а если его
@@ -38,10 +39,26 @@ struct fwcheck fw_check(const char *device);
  * Возврат — значение enum out_ipv6 (spec.h; здесь int: заголовок спеки сюда не включается). */
 struct output;
 int out_ipv6_mode_dev(const struct spec *sp, const struct output *o, const char *dev);
+/* Один снимок LAN и IPv6 default main на проход, не на каждый выход. n < 0 —
+ * устройства аплинка неизвестны: не включать автоматический NAT66 наугад. */
+struct nat6_net { int global, n; char (*uplinks)[IF_NAMESIZE]; };
+struct nat6_net nat6_net_read(const struct spec *sp);
+int nat6_uplink(const struct nat6_net *net, const char *dev);
+int output_nat6_missing(const struct spec *sp, const struct output *o, struct fwcheck fw,
+                        const struct nat6_net *net);
 /* То же по готовому тексту набора правил в форме `nft -t list ruleset` — разбор, которым fw_check
  * судит текст от ядра (fwcheck.c); отдельно ради стенда tests/fwmatch.c (дампы с живого fw4). */
 struct fwcheck fw_check_dump(const char *dump, const char *device);
 int report_mark_overlap(void);
+int firewall_flow_offload_unguarded(void);
+/* Коды status пакетного помощника fw4-torrent. */
+enum fw4_offload_state {
+    FW4_OFFLOAD_GUARDED = 0, FW4_OFFLOAD_ERROR = 1, FW4_OFFLOAD_ABSENT = 10,
+    FW4_OFFLOAD_DISABLED = 11, FW4_OFFLOAD_UNGUARDED = 12
+};
+int fw4_offload_available(void);
+enum fw4_offload_state fw4_offload_status(void);
+void fw4_offload_update(int enable);
 /* Сброс кэшей дампа ruleset (fwcheck.c): стенд tests/fwmatch.c изображает им свежий процесс на
  * каждую пробу, демон — свежий ответ на каждый status и diag. */
 void fwcheck_reset_cache(void);
@@ -94,20 +111,26 @@ int cmd_apply_commit(int argc, char **argv);
 int cmd_status(const char *spec, int fast);
 int cmd_diag(const char *spec);
 /* Отчёт diag по готовой спеке и группам — в поток out; код подкоманды (diag.c). */
-int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out);
+enum dnsd_state { DNSD_UNSUPERVISED, DNSD_ABSENT, DNSD_RETRY, DNSD_PREVIOUS, DNSD_STARTING, DNSD_RUNNING };
+struct supd;
+enum dnsd_state supd_dnsd_state(const struct supd *s);
+int diag_emit(const struct spec *sp, const struct groups *gr, FILE *out, enum dnsd_state dnsd);
 int cmd_down(void);
 int cmd_supervise(const char *spec);
 /* Поднимать ли резолвер (ответ needs-dnsd; supd.c) — им же решает супервизор демона (supd.c). */
 int dnsd_wanted(void);
 int cmd_explain(const char *spec, const char *what);
-int failover_loop(const char *spec, int verbose, int period);
 /* События сети для сторожа (watch.c): сокет netlink на RTMGRP_LINK и адреса IPv4/IPv6
  * (-1 — не открылся) и дочитать накопленное (1 — было хоть одно событие). Ими же пользуется
  * сторож демона (watchd.c). WATCH_SETTLE_S — сколько ждать после события до внеочередного
- * прохода: смена сети приходит пачкой, см. failover_loop. */
+ * прохода: смена сети приходит пачкой, см. watchd.c. */
 int watch_nl_open(void);
 int watch_nl_drain(int fd);
 #define WATCH_SETTLE_S 5
+/* Через сколько сторож демона проходит снова, когда проход оставил выход в сомнении с начатой
+ * серией молчания (FO_PASS_RETRY; failover.c, «СОМНЕНИЕ» — там же, почему 15: три прохода серии
+ * укладываются в ≈45 с). */
+#define WATCH_RETRY_S 15
 /* masquerade на телефоне сторож возвращает не на каждом проходе (watch.c, watch_masq_due). */
 #define WATCH_MASQ_S 600
 int watch_masq_due(long *last, int force);

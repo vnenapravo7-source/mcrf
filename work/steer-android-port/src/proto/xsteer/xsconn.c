@@ -13,12 +13,10 @@
 #include "xsconn.h"
 #include "reality.h"     /* xc_random */
 
-#define TH_FIN 0x01
 #define TH_SYN 0x02
 #define TH_RST 0x04
 #define TH_PSH 0x08
 #define TH_ACK 0x10
-#define XSC_WIN 65535
 
 /* Своя структура заголовка, а не системная: имена полей в <netinet/tcp.h> зависят от libc и
  * от feature-макросов, и один и тот же файл собирался бы по-разному под glibc и musl. Тот же
@@ -272,7 +270,13 @@ uint8_t *xs_conn_ahead(struct xs_conn *c, uint8_t *row, size_t plen, size_t *seg
 }
 
 int xs_conn_on_seg(struct xs_conn *c, const struct obfs_seg *s, long long now) {
-    /* ВРЕМЯ ПРИЁМА ОБНОВЛЯЕТ ЧТО УГОДНО, КРОМЕ RST, и это не мелочь оформления.
+    /* Рукопожатие подтверждает именно отправленный SYN. Запоздалый ответ
+     * на старое соединение с тем же портом не продлевает срок нового. */
+    if (!(s->flags & TH_RST) && (c->state == XSC_SYN_SENT || c->state == XSC_SYN_RCVD)) {
+        if (!(s->flags & TH_ACK) || s->ack != c->isn_tx + 1) return 0;
+        if (c->state == XSC_SYN_SENT && !(s->flags & TH_SYN)) return 0;
+    }
+    /* Время приёма обновляет каждый принятый сегмент, кроме RST.
      *
      * RST здесь означает ровно одно: у той стороны нашей сессии НЕТ. Хаб, у которого сессия
      * ушла по простою или который перезапустился, отвечает им на каждый наш сегмент. Номер в
@@ -316,7 +320,6 @@ int xs_conn_on_seg(struct xs_conn *c, const struct obfs_seg *s, long long now) {
         return -1;
     }
     if (c->state == XSC_SYN_SENT) {
-        if ((s->flags & (TH_SYN | TH_ACK)) != (TH_SYN | TH_ACK)) return 0;
         c->isn_rx = s->seq;
         c->ack = s->seq + 1;
         c->state = XSC_EST;
@@ -327,7 +330,20 @@ int xs_conn_on_seg(struct xs_conn *c, const struct obfs_seg *s, long long now) {
     }
     if (c->state == XSC_SYN_RCVD && (s->flags & TH_ACK)) c->state = XSC_EST;
     if (!s->plen || c->state != XSC_EST) return 0;
-    c->ack = obfs_next_ack(c->ack, s->seq, s->plen);
+    /* Номер подтверждения здесь НЕ двигается: сегмент ещё не проверен. Двигает его xs_conn_rx_ok — после
+     * сошедшегося тега записи (или в фазах рукопожатия, где тега у сегмента нет вовсе).
+     *
+     * Прежде ack двигал любой сегмент с данными и верной четвёркой, а RST принимается ровно на ack (выше).
+     * Слепому этого хватало: четыре сегмента с номерами X, X+2^30, X+2^31, X+3·2^30 сводят ack к
+     * X+3·2^30+1 при ЛЮБОМ прежнем, и RST с этим номером снимал сессию — ~140 тысяч пакетов вне пути на
+     * перебор порта пира (аудит 2.1.0, PoC poc_xsrst; тестом — xsconnmatch). Теперь ack знает только тот,
+     * кто видит наш трафик или держит ключ. */
+    return 1;
+}
+
+void xs_conn_rx_ok(struct xs_conn *c, uint32_t seq, size_t plen) {
+    if (!plen || c->state != XSC_EST) return;
+    c->ack = obfs_next_ack(c->ack, seq, plen);
     c->unacked++;
     c->rx_since_ack++;
     /* Окно шевелим раз в восемь принятых сегментов: настоящий приёмник меняет его, когда
@@ -347,7 +363,6 @@ int xs_conn_on_seg(struct xs_conn *c, const struct obfs_seg *s, long long now) {
             c->last_bare_ns = ns;
         }
     }
-    return 1;
 }
 
 int xs_conn_tick(struct xs_conn *c, long long now, int sending) {

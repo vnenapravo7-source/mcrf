@@ -35,6 +35,9 @@
 
 #include "spec.h"
 #include "daemon.h"
+#include "rtnl.h"
+#include <arpa/inet.h>
+#include <linux/if_addr.h>
 
 static const char *g_ruleset;    /* что «вернёт» nft этому вызову */
 
@@ -44,10 +47,11 @@ FILE *popen(const char *cmd, const char *mode) {
 }
 int pclose(FILE *f) { return fclose(f); }
 
-static int g_fail;
+static int g_fail, g_checks;
 static int g_kernel_n;    /* сколько проб печати от ядра прошло */
 
 static void check(const char *what, int got, int want) {
+    g_checks++;
     if (got == want) return;
     fprintf(stderr, "fwmatch: %s: получено %d, ожидалось %d\n", what, got, want);
     g_fail++;
@@ -147,6 +151,22 @@ static const char RS_ONLY_STEER[] =
 "	chain forward {\n"
 "		oifname \"warp0\" counter accept\n"
 "		meta l4proto tcp oifname \"warp0\" masquerade\n"
+"	}\n"
+"}\n";
+
+/* Чужая таблица, чьё имя НАЧИНАЕТСЯ с имени нашей (inet steerbox): она не наша, и подмена в ней
+ * засчитывается. Прежде своя таблица узнавалась подстрокой «table inet steer», и такая таблица
+ * пропускалась целиком — выход получал «нет NAT» при работающей подмене. Следом снова наша
+ * таблица — она по-прежнему ничего не доказывает. */
+static const char RS_PREFIX_TABLE[] =
+"table inet steerbox {\n"
+"	chain srcnat {\n"
+"		oifname \"warp0\" masquerade\n"
+"	}\n"
+"}\n"
+"table inet steer {\n"
+"	chain forward {\n"
+"		oifname \"wg9\" masquerade\n"
 "	}\n"
 "}\n";
 
@@ -404,7 +424,55 @@ static void kernel_part(void) {
     if (system(cmd) != 0) { /* временный каталог остался — не повод проваливать стенд */ }
 }
 
+/* Данные адресов подставляем до настоящего отбора по ifindex и flags. */
+static const char *addr6;
+static unsigned flags6;
+int __real_rtnl_addrs6(struct rtnl_addr6 **out);
+int __wrap_rtnl_addrs6(struct rtnl_addr6 **out) {
+    if (!addr6) return __real_rtnl_addrs6(out);
+    *out = calloc(1, sizeof(**out));
+    if (!*out) abort();
+    (*out)->ifindex = (int)if_nametoindex("lo");
+    (*out)->flags = flags6;
+    if (inet_pton(AF_INET6, addr6, (*out)->a) != 1) abort();
+    return 1;
+}
+
+static void auto6(void) {
+    static struct spec sp;
+    char lan[][64] = { "lo" };
+    sp.lan_dev = lan;
+    sp.lan_dev_n = 1;
+    const char *cases[] = { "fc00::1", "fd76::1", "fe80::1", "fec0::1", "::1", "2001:db8::1" };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); i++) {
+        addr6 = cases[i];
+        check(addr6, lan_has_global_v6(&sp), i == 5);
+    }
+    flags6 = IFA_F_DEPRECATED;
+    check("префикс снят", lan_has_global_v6(&sp), 0);
+    addr6 = NULL;
+
+    char uplinks[][IF_NAMESIZE] = { "eth1" };
+    struct nat6_net net = { .global = 1, .n = 1, .uplinks = uplinks };
+    struct output o = { .kind = &kind_interface, .device = "eth1" };
+    struct fwcheck fw = { .in_firewall = 1 };
+    check("аплинк с GUA: не жаловаться", output_nat6_missing(&sp, &o, fw, &net), 0);
+    strcpy(o.device, "wg1");
+    check("нет установленного NAT66: предупредить", output_nat6_missing(&sp, &o, fw, &net), 1);
+    const char *ours = "table inet steer {\n chain postrouting_nat6 {\n"
+                       "  oifname \"wg1\" meta nfproto ipv6 counter masquerade\n }\n}\n";
+    fw = fw_check_dump(ours, "wg1");
+    check("своя цепочка: NAT66 установлен", fw.steer6, 1);
+    check("повторный apply: своя цепочка не masq6 зоны", fw.masq6, 0);
+    check("своя цепочка не доказывает зону", fw.in_firewall, 0);
+    fw.in_firewall = 1;
+    check("авто-NAT66 установлен: не жаловаться", output_nat6_missing(&sp, &o, fw, &net), 0);
+    probe6("не пропускать свой NAT из-за чужого VLAN", "table inet fw4 {\n chain srcnat {\n"
+           " oifname \"wg1.2\" masquerade comment \"wg1\"\n }\n}\n", "wg1", 0, 0);
+}
+
 int main(void) {
+    auto6();
     /* 1. Зона = имя устройства: и раньше засчитывалось, и обязано засчитываться дальше. */
     probe("зона названа как устройство", RS_ZONE_EQ_DEVICE, "warp0", 1, 1);
 
@@ -432,6 +500,8 @@ int main(void) {
 
     /* 8. Собственная таблица движка не доказывает ни зоны, ни NAT. */
     probe("только table inet steer", RS_ONLY_STEER, "warp0", 0, 0);
+    probe("чужая таблица inet steerbox — не наша", RS_PREFIX_TABLE, "warp0", 1, 1);
+    probe("наша таблица после чужой с похожим именем", RS_PREFIX_TABLE, "wg9", 0, 0);
 
     /* 9. Подмена по семействам: masq и masq6 зоны — разные вопросы. */
     probe6("зона только с masq6", RS_MASQ6_ONLY, "wg0", 0, 1);
@@ -452,6 +522,21 @@ int main(void) {
         check("masquerade на самом устройстве — зоны нет", z.zone6[0] == 0, 1);
         z = fw_check_dump(RS_ZONE_RENAMED, "warp0");
         check("без masq6 — зоны нет", z.zone6[0] == 0, 1);
+    }
+
+    /* 11. Зон больше прежних 16 цепочек: устройство в тридцатой, masquerade в цепочке той же зоны. */
+    {
+        static char rs[16384];
+        size_t o = (size_t)snprintf(rs, sizeof(rs), "table inet fw4 {\n\tchain srcnat {\n");
+        for (int i = 0; i < 40; i++)
+            o += (size_t)snprintf(rs + o, sizeof(rs) - o, "\t\toifname \"dev%d\" jump srcnat_z%d\n", i, i);
+        o += (size_t)snprintf(rs + o, sizeof(rs) - o, "\t}\n");
+        for (int i = 0; i < 40; i++)
+            o += (size_t)snprintf(rs + o, sizeof(rs) - o,
+                "\tchain srcnat_z%d {\n\t\tmeta nfproto ipv4 masquerade\n\t}\n", i);
+        snprintf(rs + o, sizeof(rs) - o, "}\n");
+        probe("30-я из 40 зон (прежний предел 16 цепочек)", rs, "dev29", 1, 1);
+        probe("40-я из 40 зон", rs, "dev39", 1, 1);
     }
 
     /* ---- чем объясняется совпадение в explain -----------------------------------
@@ -540,6 +625,18 @@ int main(void) {
             fwcheck_reset_cache();
             check(t[i].what, report_mark_overlap(), t[i].want);
         }
+        /* Таблиц с такой маской больше прежних восьми — названы все (и каждая по разу). */
+        {
+            static char many[8192];
+            size_t o = 0;
+            for (int i = 0; i < 12; i++)
+                o += (size_t)snprintf(many + o, sizeof(many) - o,
+                    "table inet nb%d {\n\tchain c {\n\t\tmeta mark & 0x00ff0000 == 0x00010000 return\n"
+                    "\t\tmeta mark & 0x00ff0000 == 0x00020000 return\n\t}\n}\n", i);
+            g_ruleset = many;
+            fwcheck_reset_cache();
+            check("12 таблиц с маской 16-23 — названы все 12", report_mark_overlap(), 12);
+        }
     }
 
     kernel_part();
@@ -548,7 +645,6 @@ int main(void) {
         fprintf(stderr, "fwmatch: провалено проверок: %d\n", g_fail);
         return 1;
     }
-    printf("fwmatch: 16/16 проверок пройдено плюс 7 про объяснение совпадения, 3 про соседей на битах "
-           "16-23 и %d проб печати набора правил от ядра\n", g_kernel_n);
+    printf("fwmatch: проверки прошли (%d сравнений, %d проб печати от ядра)\n", g_checks, g_kernel_n);
     return 0;
 }

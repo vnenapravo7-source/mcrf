@@ -73,6 +73,7 @@
 #include "obfs.h"
 #include "run.h"
 #include "evline.h"
+#include "sockmark.h"
 
 #define LOG_W "steer[warn] obfs: "
 #define LOG_I "steer[info] obfs: "
@@ -98,7 +99,6 @@ struct tcp_hdr {
     uint16_t win, sum, urp;
 };
 
-#define TH_FIN 0x01
 #define TH_SYN 0x02
 #define TH_RST 0x04
 #define TH_PSH 0x08
@@ -318,7 +318,8 @@ int obfs_parse(const uint8_t *pkt, size_t n, struct obfs_seg *s) {
     if ((ip->vhl >> 4) != 4) return -1;
     size_t ihl = (size_t)(ip->vhl & 0x0F) * 4;
     if (ihl < sizeof(struct ip4_hdr) || n < ihl + sizeof(struct tcp_hdr)) return -1;
-    if (ip->proto != 6) return -1;
+    /* RAW отдаёт уже собранный пакет. Не принимать обрезанный хвост за GRO. */
+    if (ip->proto != 6 || ntohs(ip->len) != n || (ntohs(ip->off) & 0x3fff)) return -1;
 
     const struct tcp_hdr *t = (const struct tcp_hdr *)(pkt + ihl);
     size_t thl = (size_t)(t->off >> 4) * 4;
@@ -368,6 +369,32 @@ uint32_t obfs_next_ack(uint32_t have, uint32_t seq, size_t plen) {
     return ((int32_t)(want - have) > 0) ? want : have;
 }
 
+int obfs_ack_take(uint32_t *ack, uint32_t seq, size_t plen) {
+    /* Конец сегмента должен быть впереди и не дальше окна, которое мы объявляем (OBFS_WIN << OBFS_WSCALE =
+     * 8 МиБ, масштаб — в SYN): проверка приемлемости настоящего приёмника TCP (RFC 793, 3.3). У obfs нет
+     * подписи на сегменте, и без неё номер подтверждения двигал любой сегмент с верной четвёркой — четыре
+     * сегмента с шагом 2^30 сводили его к известному числу, и RST по нему снимал сессию (аудит 2.1.0, тот
+     * же приём, что у xsteer). В окне слепому нужно угадать его положение: 2^32 / 8 МиБ = 512 попыток на
+     * порт клиента, а не четыре. Сегмент вне окна до WireGuard всё равно доходит — подлинность там. */
+    uint32_t ahead = seq + (uint32_t)plen - *ack;
+    if (!plen || (int32_t)ahead <= 0 || ahead > (uint32_t)OBFS_WIN << OBFS_WSCALE) return 0;
+    *ack = seq + (uint32_t)plen;
+    return 1;
+}
+
+/* RST с чужим номером отвергнут (RFC 5961 §3): сосчитать и сказать не чаще раза в десять секунд. */
+static unsigned long long g_rst_bad;
+static void rst_rejected(const char *who) {
+    static long long said;
+    g_rst_bad++;
+    long long t = now_ms();
+    if (t - said >= 10000) {
+        said = t;
+        fprintf(stderr, "steer[info] obfs: %s: RST с чужим номером отвергнут (всего %llu) — сессию снимает "
+                        "только RST с ожидаемым номером\n", who, g_rst_bad);
+    }
+}
+
 /* ---- отбор пакетов в ядре --------------------------------------------------
  *
  * Сырой сокет получает КОПИЮ каждого TCP-пакета, доставляемого локально, — и это не
@@ -402,7 +429,7 @@ static void raw_filter(int fd, struct sock_filter *code, unsigned short n) {
 void obfs_filter_quad(int fd, uint32_t server_be, uint16_t sport, uint16_t dport) {
     struct sock_filter code[] = {
         BPF_STMT(BPF_LD  | BPF_W   | BPF_ABS, 12),                  /* ip saddr */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(server_be), 0, 5),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(server_be), 0, 6),
         BPF_STMT(BPF_LDX | BPF_B   | BPF_MSH, 0),                   /* X = ihl */
         BPF_STMT(BPF_LD  | BPF_H   | BPF_IND, 0),                   /* tcp sport */
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, sport, 0, 3),
@@ -478,8 +505,7 @@ void obfs_set_sock_mark(uint32_t mark, int required) {
 }
 
 int obfs_mark_sock(int fd) {
-    if (!g_sock_mark) return 0;
-    if (setsockopt(fd, SOL_SOCKET, SO_MARK, &g_sock_mark, sizeof(g_sock_mark)) == 0) return 0;
+    if (steer_sock_mark(fd, g_sock_mark) == 0) return 0;
     if (!g_sock_mark_req) return 0;
     /* Одна строка на процесс: повторы соединения идут с нарастающей паузой, и журнал из
      * одинаковых строк ничего не прибавил бы к первой. Причина — почти всегда нет
@@ -618,6 +644,26 @@ static uint8_t *build_ahead(struct fconn *c, uint8_t *base, size_t plen, size_t 
     c->last_ack = now;
     c->unacked = 0;
     return seg;
+}
+
+/* Отбросить усечённые датаграммы до изменения seq и адреса возврата.
+ * Индекс записи k не опережает чтение, данные остаются на месте. */
+static int build_batch(struct fconn *c, int got, struct sockaddr_in *peer) {
+    long long t = now_ms();
+    int k = 0;
+    for (int i = 0; i < got; i++) {
+        if (g_mm[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
+        if (peer) *peer = g_from[i];
+        size_t len;
+        uint8_t *seg = build_ahead(c, g_bat_tx[i], g_mm[i].msg_len, &len, t);
+        g_iov[k].iov_base = seg;
+        g_iov[k].iov_len = len;
+        memset(&g_mm[k].msg_hdr, 0, sizeof(g_mm[k].msg_hdr));
+        g_mm[k].msg_hdr.msg_iov = &g_iov[k];
+        g_mm[k].msg_hdr.msg_iovlen = 1;
+        k++;
+    }
+    return k;
 }
 
 static int conn_send(int fd, struct fconn *c, uint8_t flags,
@@ -835,7 +881,11 @@ static int client_connect(struct fconn *c, int *raw_fd, uint32_t daddr, int dpor
     /* Фильтр ставится ДО первого SYN: между socket() и настройкой очередь успевает
      * набрать чужого, и на нагруженном роутере это тысячи пакетов. */
     obfs_filter_quad(*raw_fd, daddr, c->dport, c->sport);
-    if (conn_send(*raw_fd, c, TH_SYN, NULL, 0, OBFS_SYN_OPTS) != 0) return -1;
+    if (conn_send(*raw_fd, c, TH_SYN, NULL, 0, OBFS_SYN_OPTS) != 0) {
+        close(*raw_fd);
+        *raw_fd = -1;
+        return -1;
+    }
     c->state = ST_SYN_SENT;
     c->syn_tries = 1;
     c->last_rx = now_ms();
@@ -868,6 +918,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
         fprintf(stderr, LOG_W "%s: не занять %s:%d — %s\n", out_name, listen_addr,
                 listen_port, strerror(errno));
         evline_emit("down", "why", EVLINE_STR, "порт занят", (const char *)NULL);
+        close(udp);
         return 1;
     }
     int fl = fcntl(udp, F_GETFL, 0);
@@ -883,7 +934,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
      * respawn заодно не даёт молотить сеть, которой ещё нет. */
     if (client_connect(&c, &raw, sa.s_addr, server_port) != 0) {
         evline_emit("down", "why", EVLINE_STR, "сырой сокет недоступен", (const char *)NULL);
-        return 1;
+        goto done;
     }
     long long began = now_ms(), redial_at = 0;
     int redial_wait = REDIAL_MIN_MS;
@@ -907,7 +958,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
         if (n < 0 && errno != EINTR) break;
 
         /* Наружу: пачка датаграмм WireGuard → пачка сегментов, без копирования. */
-        if (n > 0 && (fds[0].revents & POLLIN)) {
+        if (n > 0 && (fds[0].revents & (POLLIN | POLLERR))) {
             for (;;) {
                 for (int i = 0; i < BATCH; i++) {
                     g_iov[i].iov_base = g_bat_tx[i] + HDR_ROOM;
@@ -922,22 +973,20 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                 if (got <= 0) break;
                 /* Отвечать надо тому, кто прислал последним: WireGuard может сменить
                  * исходный порт, и запомненный адрес обязан быть свежим. */
-                peer = g_from[got - 1];
-                peer_len = sizeof(struct sockaddr_in);
-                if (c.state != ST_EST) { dropped += (unsigned)got; continue; }
-
-                int k = 0;
-                long long tx_now = now_ms();     /* одно на пачку — см. build_ahead */
-                for (int i = 0; i < got; i++) {
-                    size_t seglen;
-                    uint8_t *seg = build_ahead(&c, g_bat_tx[i], g_mm[i].msg_len, &seglen, tx_now);
-                    g_iov[k].iov_base = seg;
-                    g_iov[k].iov_len = seglen;
-                    memset(&g_mm[k].msg_hdr, 0, sizeof(g_mm[k].msg_hdr));
-                    g_mm[k].msg_hdr.msg_iov = &g_iov[k];
-                    g_mm[k].msg_hdr.msg_iovlen = 1;
-                    k++;
+                if (c.state != ST_EST) {
+                    for (int i = got - 1; i >= 0; i--) {
+                        if (g_mm[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
+                        peer = g_from[i];
+                        peer_len = sizeof peer;
+                        break;
+                    }
+                    dropped += (unsigned)got;
+                    continue;
                 }
+                int k = build_batch(&c, got, &peer);
+                dropped += (unsigned)(got - k);
+                if (!k) continue;
+                peer_len = sizeof peer;
                 int sent = sendmmsg(raw, g_mm, (unsigned)k, 0);
                 if (sent < 0) {
                     /* Неудачная отправка — это потеря датаграммы, а НЕ повод рвать
@@ -970,7 +1019,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
 
         /* Обратно: пачка сегментов → пачка датаграмм, тоже без копирования: iovec
          * указывает прямо в нагрузку принятого пакета. */
-        if (n > 0 && (fds[1].revents & POLLIN)) {
+        if (n > 0 && (fds[1].revents & (POLLIN | POLLERR))) {
             for (;;) {
                 for (int i = 0; i < BATCH; i++) {
                     g_iov[i].iov_base = g_bat_rx[i];
@@ -992,9 +1041,13 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                     if (s.saddr != c.daddr || s.sport != c.dport ||
                         s.daddr != c.saddr || s.dport != c.sport) continue;
 
-                    c.last_rx = now_ms();
-
                     if (s.flags & TH_RST) {
+                        /* Только с номером, которого ждём (RFC 5961 §3): в рукопожатии — подтверждение нашего
+                         * ISN + 1 (c.seq после SYN), дальше — ровно c.ack. Свой «сессии нет» сервер шлёт именно
+                         * так (номер — поле подтверждения нашего сегмента). Прежде любой RST с четвёркой
+                         * обрывал сессию: слепому хватало перебора порта клиента. */
+                        int ok = c.state == ST_SYN_SENT ? (s.flags & TH_ACK) && s.ack == c.seq : s.seq == c.ack;
+                        if (!ok) { rst_rejected(out_name); continue; }
                         fprintf(stderr, LOG_W "%s: сервер оборвал сессию (RST)\n", out_name);
                         evline_emit("down", "why", EVLINE_STR, "сервер оборвал сессию (RST)",
                                      (const char *)NULL);
@@ -1002,7 +1055,10 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                         closed = 1;
                         break;
                     }
-                    if (c.state == ST_SYN_SENT && (s.flags & TH_SYN) && (s.flags & TH_ACK)) {
+                    if (c.state == ST_SYN_SENT && (!(s.flags & TH_SYN) || !(s.flags & TH_ACK) || s.ack != c.seq))
+                        continue;
+                    c.last_rx = now_ms();
+                    if (c.state == ST_SYN_SENT) {
                         c.ack = s.seq + 1;
                         c.state = ST_EST;
                         conn_send(raw, &c, TH_ACK, NULL, 0, 0);
@@ -1011,8 +1067,7 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                         continue;
                     }
                     if (s.plen && c.state == ST_EST) {
-                        c.ack = obfs_next_ack(c.ack, s.seq, s.plen);
-                        c.unacked++;
+                        if (obfs_ack_take(&c.ack, s.seq, s.plen)) c.unacked++;
                         /* Датаграмма отдаётся наверх в любом случае, даже вне порядка:
                          * за порядок и подлинность отвечает WireGuard, а не мы. */
                         g_iov[k].iov_base = (void *)(uintptr_t)s.payload;
@@ -1043,7 +1098,10 @@ int obfs_client(const char *out_name, const char *server, int server_port,
                 c.state = ST_CLOSED;
             } else {
                 c.seq -= 1;                     /* повтор SYN — тот же сегмент, тот же номер */
-                conn_send(raw, &c, TH_SYN, NULL, 0, OBFS_SYN_OPTS);
+                if (conn_send(raw, &c, TH_SYN, NULL, 0, OBFS_SYN_OPTS)) {
+                    c.seq++;
+                    c.last_tx = t;
+                }
                 c.syn_tries++;
             }
         }
@@ -1079,12 +1137,15 @@ int obfs_client(const char *out_name, const char *server, int server_port,
             if (client_connect(&c, &raw, sa.s_addr, server_port) != 0) {
                 evline_emit("down", "why", EVLINE_STR, "сырой сокет недоступен",
                              (const char *)NULL);
-                return 1;
+                goto done;
             }
             began = now_ms();
         }
     }
     evline_emit("down", "why", EVLINE_STR, "poll отказал", (const char *)NULL);
+done:
+    if (raw >= 0) close(raw);
+    close(udp);
     obfs_guard_down();
     return 1;
 }
@@ -1095,30 +1156,102 @@ int obfs_client(const char *out_name, const char *server, int server_port,
  * четвёрка, как в апстриме. Своего сокета UDP на сессию достаточно, чтобы ответы от
  * WireGuard возвращались тому, чьи они: connect() к цели фиксирует получателя, а ядро
  * само разводит ответы по сокетам. */
-#define MAX_SESS 64
+/* Сессий не «до 64», а сколько клиентов (аудит 2.1.0): таблица растёт вдвое по нужде, поиск — по хэшу
+ * четвёрки, а не перебором. Настоящий потолок — дескрипторы: у сессии их два (сырой сокет ответа и UDP к
+ * WireGuard), и отказ socket() называется в журнале числом сессий.
+ *
+ * ПОЛУОТКРЫТЫЕ — ОТДЕЛЬНО. Прежде любой SYN заводил сессию, а полная таблица вытесняла самую давнюю по
+ * приёму, то есть ЖИВУЮ: посторонний с 64 разными портами (подделывать адрес не нужно) выбивал всех клиентов
+ * по кругу (аудит, F5). Теперь SYN никогда не вытесняет установленную сессию. Полуоткрытых (SYN_RCVD) не
+ * больше HALF_MAX: законный клиент полуоткрыт один круг до сервера, а лавине SYN достаётся только этот пул —
+ * на пределе вытесняется самая давняя ПОЛУОТКРЫТАЯ. 256 — с запасом на одновременный переподъём всех
+ * клиентов большого сервера после его перезапуска; полуоткрытая без ACK живёт HALF_IDLE_MS (клиент за это
+ * время повторит SYN не раз). Вытеснение считается и называется в журнале. Ни одна полуоткрытая не держит
+ * установленные: те живут до SESS_IDLE_MS тишины. Полная защита от подделки (SYN-cookie) — не здесь: у obfs
+ * нет секрета, на котором её строить без изменения проводного формата. */
 #define SESS_IDLE_MS 180000
+#define HALF_MAX 256
+#define HALF_IDLE_MS 10000
 
 struct sess {
     struct fconn c;
     int udp;                    /* к локальному WireGuard */
     int tx;                     /* сырой сокет к этому клиенту */
     int used;
+    int hnext;
+    uint32_t local, client_isn;                  /* следующая в цепочке хэша, -1 — нет */
+    long long born;             /* когда пришёл SYN (для полуоткрытых) */
 };
 
-static struct sess g_sess[MAX_SESS];
+static struct sess *g_sess;
+static int g_sess_cap, g_sess_n, g_half_n;
+static int *g_sbucket;          /* голова цепочки по хэшу четвёрки; размер — g_sess_cap * 2 */
+static unsigned long long g_half_evicted;
 
-static struct sess *sess_find(uint32_t caddr, uint16_t cport) {
-    for (int i = 0; i < MAX_SESS; i++)
-        if (g_sess[i].used && g_sess[i].c.daddr == caddr && g_sess[i].c.dport == cport)
-            return &g_sess[i];
+static unsigned sess_hash(uint32_t caddr, uint16_t cport) {
+    uint32_t h = caddr ^ ((uint32_t)cport * 0x9E3779B1u);
+    h ^= h >> 15;
+    h *= 0x2545F491u;
+    h ^= h >> 13;
+    return h & (unsigned)(g_sess_cap * 2 - 1);
+}
+
+static struct sess *sess_find(uint32_t caddr, uint16_t cport, uint32_t local) {
+    if (!g_sess_cap) return NULL;
+    for (int i = g_sbucket[sess_hash(caddr, cport)]; i >= 0; i = g_sess[i].hnext)
+        if (g_sess[i].c.daddr == caddr && g_sess[i].c.dport == cport && g_sess[i].local == local) return &g_sess[i];
     return NULL;
 }
 
+static void sess_unlink(struct sess *s) {
+    int *p = &g_sbucket[sess_hash(s->c.daddr, s->c.dport)];
+    int me = (int)(s - g_sess);
+    while (*p >= 0 && *p != me) p = &g_sess[*p].hnext;
+    if (*p == me) *p = s->hnext;
+    s->hnext = -1;
+}
+
 static void sess_free(struct sess *s) {
+    if (s->used) {
+        sess_unlink(s);
+        g_sess_n--;
+        if (s->c.state == ST_SYN_RCVD) g_half_n--;
+    }
     if (s->udp >= 0) close(s->udp);
     if (s->tx >= 0) close(s->tx);
     s->udp = s->tx = -1;
     s->used = 0;
+}
+
+/* Сессия перешла из полуоткрытых в установленные. */
+static void sess_est(struct sess *s) {
+    if (s->c.state == ST_SYN_RCVD) g_half_n--;
+    s->c.state = ST_EST;
+}
+
+/* Свободный слот; таблица полна — вдвое больше (хэш строится заново). NULL — нет памяти. Указатели на
+ * сессии после роста недействительны: держат их только в пределах одного пакета. */
+static struct sess *sess_slot(void) {
+    for (int i = 0; i < g_sess_cap; i++) if (!g_sess[i].used) return &g_sess[i];
+    int nc = g_sess_cap ? g_sess_cap * 2 : 64;
+    struct sess *ns = realloc(g_sess, (size_t)nc * sizeof(*ns));
+    if (!ns) return NULL;
+    int *nb = malloc((size_t)nc * 2 * sizeof(*nb));
+    if (!nb) { g_sess = ns; return NULL; }
+    for (int i = g_sess_cap; i < nc; i++) { memset(&ns[i], 0, sizeof(ns[i])); ns[i].udp = ns[i].tx = -1; ns[i].hnext = -1; }
+    g_sess = ns;
+    free(g_sbucket);
+    g_sbucket = nb;
+    int old = g_sess_cap;
+    g_sess_cap = nc;
+    for (int i = 0; i < nc * 2; i++) g_sbucket[i] = -1;
+    for (int i = 0; i < old; i++) {
+        if (!g_sess[i].used) continue;
+        unsigned h = sess_hash(g_sess[i].c.daddr, g_sess[i].c.dport);
+        g_sess[i].hnext = g_sbucket[h];
+        g_sbucket[h] = i;
+    }
+    return &g_sess[old];
 }
 
 /* our_addr — адрес, НА КОТОРЫЙ клиент прислал SYN: с него и отвечаем (см. obfs_raw_open_from).
@@ -1128,24 +1261,37 @@ static void sess_free(struct sess *s) {
  * строки в журнале. Та же беда, что у хаба xsteer, и то же лекарство. */
 static struct sess *sess_alloc(uint32_t caddr, uint16_t cport, uint32_t our_addr,
                                uint16_t our_port, uint32_t fwd_addr, int fwd_port) {
-    struct sess *slot = NULL, *oldest = NULL;
-    for (int i = 0; i < MAX_SESS; i++) {
-        if (!g_sess[i].used) { slot = &g_sess[i]; break; }
-        if (!oldest || g_sess[i].c.last_rx < oldest->c.last_rx) oldest = &g_sess[i];
+    /* Полуоткрытых на пределе — уступает самая давняя ПОЛУОТКРЫТАЯ; установленные не трогаются. */
+    if (g_half_n >= HALF_MAX) {
+        struct sess *old = NULL;
+        for (int i = 0; i < g_sess_cap; i++)
+            if (g_sess[i].used && g_sess[i].c.state == ST_SYN_RCVD && (!old || g_sess[i].born < old->born))
+                old = &g_sess[i];
+        if (old) {
+            sess_free(old);
+            g_half_evicted++;
+            static long long said;
+            long long t = now_ms();
+            if (t - said >= 10000) {
+                said = t;
+                fprintf(stderr, LOG_W "сервер: полуоткрытых сессий %d (предел %d) — давняя без ACK уступила "
+                                      "новому SYN; всего уступило %llu (лавина SYN?)\n",
+                        HALF_MAX, HALF_MAX, g_half_evicted);
+            }
+        }
     }
-    /* Таблица полна — вытесняем самую старую. Отказать новому клиенту ради записи,
-     * которая молчит дольше всех, хуже: та либо жива и придёт снова, либо мертва. */
-    if (!slot) { sess_free(oldest); slot = oldest; }
-
+    struct sess *slot = sess_slot();
+    if (!slot) return NULL;
     memset(slot, 0, sizeof(*slot));
     slot->udp = slot->tx = -1;
+    slot->hnext = -1;
 
     slot->tx = obfs_raw_open_from(caddr, our_addr, &slot->c.saddr);
-    if (slot->tx < 0) return NULL;
+    if (slot->tx < 0) goto nofd;
     obfs_filter_none(slot->tx);
 
     slot->udp = socket(AF_INET, SOCK_DGRAM, 0);
-    if (slot->udp < 0) { sess_free(slot); return NULL; }
+    if (slot->udp < 0) goto nofd;
     struct sockaddr_in to;
     memset(&to, 0, sizeof(to));
     to.sin_family = AF_INET;
@@ -1159,12 +1305,32 @@ static struct sess *sess_alloc(uint32_t caddr, uint16_t cport, uint32_t our_addr
     fcntl(slot->udp, F_SETFL, fl | O_NONBLOCK);
 
     slot->used = 1;
+    slot->local = our_addr;
     slot->c.daddr = caddr;
     slot->c.dport = cport;
     slot->c.sport = our_port;
     slot->c.seq = rnd32();
     slot->c.last_rx = now_ms();
+    slot->c.state = ST_SYN_RCVD;
+    slot->born = slot->c.last_rx;
+    unsigned h = sess_hash(caddr, cport);
+    slot->hnext = g_sbucket[h];
+    g_sbucket[h] = (int)(slot - g_sess);
+    g_sess_n++;
+    g_half_n++;
     return slot;
+
+nofd:;
+    int er = errno;
+    sess_free(slot);
+    static long long said;
+    long long t = now_ms();
+    if (t - said >= 10000) {
+        said = t;
+        fprintf(stderr, LOG_W "сервер: сокет новой сессии не открылся (%s) при %d сессиях — SYN без ответа; "
+                              "поднимите предел открытых файлов (ulimit -n)\n", strerror(er), g_sess_n);
+    }
+    return NULL;
 }
 
 int obfs_server(int listen_port, const char *forward, int forward_port) {
@@ -1174,7 +1340,6 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
         fprintf(stderr, LOG_W "адрес назначения задаётся адресом: %s\n", forward);
         return 2;
     }
-    for (int i = 0; i < MAX_SESS; i++) { g_sess[i].udp = -1; g_sess[i].tx = -1; }
 
     /* Приём — один сырой сокет без connect: клиентов много и заранее они неизвестны.
      * Отвечает каждому свой сокет сессии, привязанный к её адресу. */
@@ -1208,22 +1373,32 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
             listen_port, forward, forward_port);
     evline_emit("up", (const char *)NULL);
 
+    /* Набор poll — по числу сессий, растёт вместе с таблицей. map — номер сессии, а не указатель: приём ниже
+     * может завести сессию, и таблица переедет (sess_slot). */
+    struct pollfd *fds = NULL;
+    int *map = NULL, fds_cap = 0;
     for (;;) {
-        struct pollfd fds[1 + MAX_SESS];
-        struct sess *map[1 + MAX_SESS];
+        if (fds_cap < 1 + g_sess_cap) {
+            int nc = 1 + g_sess_cap;
+            struct pollfd *nf2 = realloc(fds, (size_t)nc * sizeof(*fds));
+            int *nm = nf2 ? realloc(map, (size_t)nc * sizeof(*map)) : NULL;
+            if (nf2) fds = nf2;
+            if (nm) { map = nm; fds_cap = nc; }
+            if (!nf2 || !nm) { fprintf(stderr, LOG_W "сервер: нет памяти под набор poll\n"); break; }
+        }
         int nf = 0;
-        fds[nf].fd = rx; fds[nf].events = POLLIN; fds[nf].revents = 0; map[nf] = NULL; nf++;
-        for (int i = 0; i < MAX_SESS; i++)
+        fds[nf].fd = rx; fds[nf].events = POLLIN; fds[nf].revents = 0; map[nf] = -1; nf++;
+        for (int i = 0; i < g_sess_cap; i++)
             if (g_sess[i].used && g_sess[i].udp >= 0) {
                 fds[nf].fd = g_sess[i].udp; fds[nf].events = POLLIN; fds[nf].revents = 0;
-                map[nf] = &g_sess[i];
+                map[nf] = i;
                 nf++;
             }
 
         int n = poll(fds, (nfds_t)nf, TICK_MS * 5);
         if (n < 0 && errno != EINTR) break;
 
-        if (n > 0 && (fds[0].revents & POLLIN)) {
+        if (n > 0 && (fds[0].revents & (POLLIN | POLLERR))) {
           for (;;) {
             for (int i = 0; i < BATCH; i++) {
                 g_iov[i].iov_base = g_bat_rx[i];
@@ -1239,22 +1414,26 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                 if (obfs_parse(g_bat_rx[bi], g_mm[bi].msg_len, &s) != 0) continue;
                 if (s.dport != (uint16_t)listen_port) continue;
 
-                struct sess *ss = sess_find(s.saddr, s.sport);
+                struct sess *ss = sess_find(s.saddr, s.sport, s.daddr);
 
                 if ((s.flags & TH_SYN) && !(s.flags & TH_ACK)) {
-                    /* Повторный SYN по живой сессии — клиент, потерявший наш ответ:
-                     * отвечаем заново по той же записи, а не заводим вторую. */
+                    /* Запоздалый повтор не возвращает живую сессию в полуоткрытые.
+                     * У нового подключения с тем же портом свой сокет к WireGuard. */
+                    if (ss && ss->client_isn != s.seq) { sess_free(ss); ss = NULL; }
                     if (!ss) {
                         ss = sess_alloc(s.saddr, s.sport, s.daddr, (uint16_t)listen_port,
                                         fa.s_addr, forward_port);
                         if (!ss) continue;
-                    } else {
-                        ss->c.seq -= 1;         /* повтор того же SYN-ACK */
+                        ss->client_isn = s.seq;
+                    } else if (ss->c.state == ST_EST) {
+                        continue;
+                    } else if (ss->c.syn_tries) {
+                        ss->c.seq--;
                     }
                     ss->c.ack = s.seq + 1;
                     ss->c.state = ST_SYN_RCVD;
                     ss->c.last_rx = now_ms();
-                    conn_send(ss->tx, &ss->c, TH_SYN | TH_ACK, NULL, 0, OBFS_OPT_SCALE);
+                    ss->c.syn_tries = conn_send(ss->tx, &ss->c, TH_SYN | TH_ACK, NULL, 0, OBFS_OPT_SCALE) == 0;
                     continue;
                 }
                 if (!ss) {
@@ -1307,12 +1486,20 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                     }
                     continue;
                 }
+                if (s.flags & TH_RST) {
+                    /* Только с номером, которого ждём (RFC 5961 §3), — как у xsteer. Прежде любой RST с
+                     * четвёркой клиента снимал сессию: слепому хватало перебора порта клиента. */
+                    if (s.seq == ss->c.ack) sess_free(ss);
+                    else rst_rejected("сервер");
+                    continue;
+                }
+                if (ss->c.state == ST_SYN_RCVD) {
+                    if (!ss->c.syn_tries || !(s.flags & TH_ACK) || s.ack != ss->c.seq) continue;
+                    sess_est(ss);
+                }
                 ss->c.last_rx = now_ms();
-                if (s.flags & TH_RST) { sess_free(ss); continue; }
-                if (ss->c.state == ST_SYN_RCVD && (s.flags & TH_ACK)) ss->c.state = ST_EST;
                 if (s.plen && ss->c.state == ST_EST) {
-                    ss->c.ack = obfs_next_ack(ss->c.ack, s.seq, s.plen);
-                    ss->c.unacked++;
+                    if (obfs_ack_take(&ss->c.ack, s.seq, s.plen)) ss->c.unacked++;
                     send(ss->udp, s.payload, s.plen, MSG_NOSIGNAL);
                 }
             }
@@ -1321,8 +1508,9 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
         }
 
         for (int i = 1; i < nf; i++) {
-            if (!(fds[i].revents & POLLIN)) continue;
-            struct sess *ss = map[i];
+            if (!(fds[i].revents & (POLLIN | POLLERR))) continue;
+            struct sess *ss = &g_sess[map[i]];
+            if (!ss->used || ss->udp != fds[i].fd) continue;      /* закрыта или заменена приёмом выше */
             for (;;) {
                 /* Место под заголовок резервируется при чтении, поэтому датаграмма
                  * уходит клиенту с того места, куда её положило ядро, — без копии. */
@@ -1335,18 +1523,8 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
                 }
                 int got = recvmmsg(ss->udp, g_mm, BATCH, MSG_DONTWAIT, NULL);
                 if (got <= 0) break;
-                long long tx_now = now_ms();     /* одно на пачку — см. build_ahead */
-                for (int b = 0; b < got; b++) {
-                    size_t seglen;
-                    uint8_t *seg = build_ahead(&ss->c, g_bat_tx[b], g_mm[b].msg_len, &seglen,
-                                               tx_now);
-                    g_iov[b].iov_base = seg;
-                    g_iov[b].iov_len = seglen;
-                    memset(&g_mm[b].msg_hdr, 0, sizeof(g_mm[b].msg_hdr));
-                    g_mm[b].msg_hdr.msg_iov = &g_iov[b];
-                    g_mm[b].msg_hdr.msg_iovlen = 1;
-                }
-                if (sendmmsg(ss->tx, g_mm, (unsigned)got, 0) < 0 &&
+                int k = build_batch(&ss->c, got, NULL);
+                if (k && sendmmsg(ss->tx, g_mm, (unsigned)k, 0) < 0 &&
                     errno != ENOBUFS && errno != EAGAIN && errno != EWOULDBLOCK)
                     break;
                 if (got < BATCH) break;
@@ -1354,15 +1532,25 @@ int obfs_server(int listen_port, const char *forward, int forward_port) {
         }
 
         long long t = now_ms();
-        for (int i = 0; i < MAX_SESS; i++) {
+        for (int i = 0; i < g_sess_cap; i++) {
             if (!g_sess[i].used) continue;
             if (t - g_sess[i].c.last_rx > SESS_IDLE_MS) { sess_free(&g_sess[i]); continue; }
+            /* Полуоткрытая без ACK дольше HALF_IDLE_MS: клиент за это время повторил бы SYN. */
+            if (g_sess[i].c.state == ST_SYN_RCVD && t - g_sess[i].born > HALF_IDLE_MS) { sess_free(&g_sess[i]); continue; }
             if (g_sess[i].c.state == ST_EST && g_sess[i].c.unacked &&
                 (g_sess[i].c.unacked >= ACK_SEGS || t - g_sess[i].c.last_ack >= ACK_MS))
                 conn_send(g_sess[i].tx, &g_sess[i].c, TH_ACK, NULL, 0, 0);
         }
     }
     evline_emit("down", "why", EVLINE_STR, "poll отказал", (const char *)NULL);
+    for (int i = 0; i < g_sess_cap; i++) if (g_sess[i].used) sess_free(&g_sess[i]);
+    free(g_sess); g_sess = NULL;
+    free(g_sbucket); g_sbucket = NULL;
+    g_sess_cap = 0;
+    free(fds);
+    free(map);
+    close(rx);
+    if (tx0 >= 0) close(tx0);
     obfs_guard_down();
     return 1;
 }

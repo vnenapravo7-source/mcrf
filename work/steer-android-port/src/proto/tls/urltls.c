@@ -39,9 +39,11 @@
 
 #include "loop.h"
 #include "reality.h"
-#include "tls13.h"
+#include "tlswait.h"
+#include "wipe.h"
 #include "roots.h"
 #include "urltls.h"
+#include "sockmark.h"
 
 #ifndef STEER_VERSION
 #define STEER_VERSION "dev"
@@ -74,15 +76,8 @@ struct urltls_work {
     int timeout_ms;
 };
 
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
-
-/* Остаток срока — в SO_RCVTIMEO/SO_SNDTIMEO. 0 — поставлено; -1 — срок вышел. */
-static int set_timeo(int fd, long deadline) {
-    long left = deadline - mono_ms();
+static int set_timeo(int fd, int64_t deadline) {
+    int64_t left = deadline - steer_mono_ms();
     if (left <= 0) return -1;
     struct timeval tv = { left / 1000, (left % 1000) * 1000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -102,7 +97,8 @@ static int write_all(int fd, const unsigned char *p, size_t n) {
 }
 
 static int status_ok(const unsigned char *b, size_t n) {
-    if (n < 12 || memcmp(b, "HTTP/1.", 7) != 0 || b[8] != ' ') return 0;
+    if (n < 13 || memcmp(b, "HTTP/1.", 7) || b[7] < '0' || b[7] > '9' || b[8] != ' ' ||
+        (b[12] != ' ' && b[12] != '\r' && b[12] != '\n')) return 0;
     for (int i = 9; i < 12; i++)
         if (b[i] < '0' || b[i] > '9') return 0;
     int code = (b[9] - '0') * 100 + (b[10] - '0') * 10 + (b[11] - '0');
@@ -127,12 +123,13 @@ static size_t utf8_whole(const char *s, size_t n) {
 /* Весь замер — в потоке. Итог: мс или -1; при -1 в why — почему (одна строка). */
 #define WHY(...) snprintf(why, wn, __VA_ARGS__)
 static int measure(const struct urltls_work *w, char *why, size_t wn) {
-    long t0 = mono_ms(), deadline = t0 + w->timeout_ms;
+    struct reality_state rst;
+    int64_t t0 = steer_mono_ms(), deadline = steer_mono_after(t0, w->timeout_ms);
     int v6 = w->dst.ss_family == AF_INET6;
     why[0] = '\0';
     int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) { WHY("socket: %s", strerror(errno)); return -1; }
-    if (w->mark && setsockopt(fd, SOL_SOCKET, SO_MARK, &w->mark, sizeof(w->mark)) != 0) {
+    if (steer_sock_mark(fd, w->mark) != 0) {
         WHY("метка члена не поставилась: %s", strerror(errno));
         goto fail;
     }
@@ -145,10 +142,11 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     if (connect(fd, (const struct sockaddr *)&w->dst, dl) != 0) {
         if (errno != EINPROGRESS) { WHY("соединение: %s", strerror(errno)); goto fail; }
         struct pollfd p = { fd, POLLOUT, 0 };
-        long left = deadline - mono_ms();
-        if (left <= 0) { WHY("срок вышел до соединения"); goto fail; }
         int pr;
-        do pr = poll(&p, 1, (int)left); while (pr < 0 && errno == EINTR);
+        do {
+            int64_t left = deadline - steer_mono_ms();
+            pr = left > 0 ? poll(&p, 1, (int)left) : 0;
+        } while (pr < 0 && errno == EINTR);
         if (pr <= 0) { WHY("соединение не установилось за срок"); goto fail; }
         int err = 0;
         socklen_t el = sizeof(err);
@@ -160,11 +158,17 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     if (set_timeo(fd, deadline)) { WHY("срок вышел до рукопожатия TLS"); goto fail; }
 
+    /* В ALPN — только http/1.1 (alpn_http11): с обычной парой «h2, http/1.1» сервер вправе выбрать h2,
+     * и Google и Cloudflare его выбирают (www.google.com, cp.cloudflare.com, www.cloudflare.com —
+     * проверено 2026-10-12): замер по https:// к ним кончался отказом «сервер выбрал ALPN h2», а запрос
+     * у замера — HTTP/1.1. Стенд urlhttps.sh этого не ловил: его сервер на python ssl h2 не предлагает.
+     * Найдено модулем steer-warpbox (wbhttps.c): тот же Hello получал от Cloudflare кадры HTTP/2. */
     struct reality_cfg cfg = { .sni = w->host, .alpn = "http/1.1", .plain = 1 };
-    struct reality_state rst;
+    struct reality_carrier car = { .alpn_http11 = 1 };
+
     unsigned char hello[2048];
     size_t hello_n = 0;
-    if (reality_build_hello(&cfg, &rst, hello, sizeof(hello), &hello_n) != 0) {
+    if (reality_build_hello_carry(&cfg, &rst, &car, hello, sizeof(hello), &hello_n) != 0) {
         WHY("ClientHello не собрался");
         goto fail;
     }
@@ -175,6 +179,7 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
     struct tls13_auth auth = { .host = w->host, .roots = tls_cert_roots() };
     int res = -1;
     int hrc = tls13_handshake_auth(t, fd, hello, hello_n, rst.priv, &auth);
+    steer_wipe(&rst, sizeof rst);
     if (hrc != 0) {
         /* Сертификат не принят — самая частая причина, и она же самая непонятная снаружи: нет
          * пакета ca-bundle, часы без NTP (сертификат «ещё не действует»), страница плена или чужой
@@ -183,7 +188,7 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
             const char *vr = tls13_verify_reason();
             if (vr && vr[0]) WHY("сертификат не принят: %.*s", (int)utf8_whole(vr, strlen(vr)), vr);
             else WHY("сертификат не принят: причина не названа");
-        } else if (hrc == TLS13_ETIMEOUT) {
+        } else if (hrc == TLS13_ETIMEOUT || hrc == TLS13_EHS_TIMEOUT) {
             WHY("рукопожатие TLS не уложилось в срок");
         } else {
             WHY("рукопожатие TLS не удалось (код %d)", hrc);
@@ -207,24 +212,23 @@ static int measure(const struct urltls_work *w, char *why, size_t wn) {
                       "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: steer/%s\r\nAccept: */*\r\n"
                       "Connection: close\r\n\r\n", w->path, hh, STEER_VERSION);
     if (rn <= 0 || (size_t)rn >= sizeof(req)) { WHY("запрос не уместился в буфер"); goto done; }
+    if (set_timeo(fd, deadline)) { WHY("срок вышел до отправки запроса"); goto done; }
     if (tls13_write(t, (const unsigned char *)req, (size_t)rn) != 0) { WHY("запрос не отправился"); goto done; }
 
     /* Первый прикладной байт: пустые чтения — пропущенные NewSessionTicket и набивка. */
-    static __thread unsigned char buf[TLS13_MAX_PLAIN];
+    const unsigned char *buf;
     unsigned char line[64];
     size_t ln = 0;
-    long t_first = 0;
+    int64_t t_first = 0;
     for (;;) {
-        if (set_timeo(fd, deadline)) { WHY("срок вышел: ответа нет"); goto done; }
         size_t got = 0;
-        int rrc = tls13_read(t, buf, sizeof(buf), &got);
+        int rrc = tls_wait_data(t, fd, deadline, &buf, &got);
         if (rrc != 0) {
             if (rrc == TLS13_ETIMEOUT) WHY("срок вышел: ответа нет");
             else WHY("соединение закрыто до ответа (код %d)", rrc);
             goto done;
         }
-        if (!got) continue;
-        if (!t_first) t_first = mono_ms();
+        if (!t_first) t_first = steer_mono_ms();
         size_t take = got < sizeof(line) - ln ? got : sizeof(line) - ln;
         memcpy(line + ln, buf, take);
         ln += take;
@@ -243,6 +247,7 @@ done:
     close(fd);
     return res;
 fail:
+    steer_wipe(&rst, sizeof rst);
     close(fd);
     return -1;
 }

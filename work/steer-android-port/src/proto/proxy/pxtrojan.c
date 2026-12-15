@@ -7,6 +7,7 @@
  * (поток на пару адрес-порт), как у vless. */
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "pxdial.h"
 #include "pxwire.h"
@@ -14,7 +15,10 @@
 #include "scrypto.h"
 
 /* Состояние разбора UDP-пакета trojan от сервера: читаем адрес, затем длину, CRLF, данные. */
-enum { TJ_ADDR = 0, TJ_LEN, TJ_CRLF, TJ_DATA, TJ_SKIP };
+/* TJ_SKIP — дочитать имя в адресе и вернуться к длине; TJ_SKIPD — выбросить крупную датаграмму и начать
+ * следующий пакет с адреса (прежде оба кончались на TJ_LEN, и после выброшенной датаграммы адрес следующей
+ * читался как длина). */
+enum { TJ_ADDR = 0, TJ_LEN, TJ_CRLF, TJ_DATA, TJ_SKIP, TJ_SKIPD };
 
 struct trojan_sess {
     uint8_t header_sent;
@@ -27,21 +31,25 @@ struct trojan_sess {
     char pwhex[57];             /* hex(SHA224(пароль)), выводится один раз на соединение */
     struct transport t;
     unsigned char dg[UDP_DGRAM_MAX];
+    /* Датаграмма крупнее dg собирается в куче, при первой такой потока, и освобождается при закрытии
+     * сессии: платит только тот поток, по которому идёт крупное (I-528). */
+    unsigned char *dgbig;
 };
 
 static const char *tj_peer(const void *ctx) { return ((const struct px_node *)ctx)->vn.host; }
 static void tj_describe(const void *ctx, char *out, size_t n) {
     const struct px_node *nd = ctx;
-    snprintf(out, n, "%s (%s:%u trojan %s/%s)", nd->name, nd->vn.host, nd->vn.port,
+    snprintf(out, n, "%s (%s:%u trojan %s/%s)", nd->name, vless_host_fmt(nd->vn.host).s, nd->vn.port,
              nd->vn.security, nd->vn.type);
 }
 
-static void pw_hex(const char *pass, char out[57]) {
+static int pw_hex(const char *pass, char out[57]) {
     unsigned char h[28];
-    sc_hash(SC_SHA224, pass, strlen(pass), h);
+    if (sc_hash(SC_SHA224, pass, strlen(pass), h)) return -1;
     static const char hx[] = "0123456789abcdef";
     for (int i = 0; i < 28; i++) { out[2 * i] = hx[h[i] >> 4]; out[2 * i + 1] = hx[h[i] & 15]; }
     out[56] = '\0';
+    return 0;
 }
 
 static int tj_connect(const void *ctx, void *sess, int timeout_s) {
@@ -54,12 +62,18 @@ static void tj_take(void *dst, void *src) {
     memcpy(&d->t, &s->t, sizeof(d->t));
     transport_moved(&d->t);
 }
-static void tj_close(void *sess) { transport_close(&((struct trojan_sess *)sess)->t); }
+static void tj_close(void *sess) {
+    struct trojan_sess *s = sess;
+    transport_close(&s->t);
+    free(s->dgbig);
+    s->dgbig = NULL;
+}
 static void tj_clear(void *sess) {
     struct trojan_sess *s = sess;
     s->header_sent = 0;
     s->rx = 0; s->alen = 0; s->ahdr = 0; s->lenb_n = 0;
     s->dg_want = s->dg_have = 0; s->dg_skip = 0;
+    s->dgbig = NULL;
     s->t.link.fd = -1;
 }
 static int tj_fd(const void *sess) { return transport_fd(&((const struct trojan_sess *)sess)->t); }
@@ -69,20 +83,18 @@ static int tj_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
     (void)k; (void)udp;
     struct trojan_sess *s = sess;
     s->header_sent = 0;
-    pw_hex(((const struct px_node *)ctx)->pass, s->pwhex);
-    return 0;
+    return pw_hex(((const struct px_node *)ctx)->pass, s->pwhex);
 }
 
 /* Собрать заголовок запроса (hex пароля + CRLF + CMD + адрес + CRLF). */
 static size_t tj_header(struct trojan_sess *s, const struct flow_key *k, int udp,
                         unsigned char *out, size_t cap) {
-    if (cap < 56u + 2u + 1u + (flow_is6(k)?19u:7u) + 2u) return 0;
+    if (cap < 56 + 2 + 1 + PX_ADDR_MAX + 2) return 0;
     size_t o = 0;
     memcpy(out, s->pwhex, 56); o += 56;
     out[o++] = '\r'; out[o++] = '\n';
     out[o++] = udp ? 3 : 1;
-    size_t al=px_socks_addr_ip(out+o,cap-o,flow_is6(k)?k->dst6:(const unsigned char *)&k->dst,flow_is6(k)?6:4,k->dport);
-    if(!al)return 0;o+=al;
+    o += px_socks_addr(out + o, k->v6, flow_dst_bytes(k), k->dport);
     out[o++] = '\r'; out[o++] = '\n';
     return o;
 }
@@ -91,19 +103,44 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                    const unsigned char *data, size_t n) {
     (void)ctx;
     struct trojan_sess *s = sess;
-    static __thread unsigned char out[TUNNEL_BUF];
+    static __thread unsigned char small[TUNNEL_BUF];
+    unsigned char *out = small;
+    size_t cap = sizeof(small);
     size_t len = 0;
+    unsigned char *heap = NULL;
+    if (!udp && s->header_sent) {
+        int rc = transport_write(&s->t, data, n);
+        return rc == H2_EWINDOW ? SEND_AGAIN : rc ? SEND_FATAL : SEND_OK;
+    }
+    /* В пачке каждая датаграмма получает свой адрес и CRLF. */
+    size_t al = k->v6 ? 19 : 7;
+    if (udp) {
+        size_t need = s->header_sent ? 0 : 80;
+        for (size_t i = 0; i < n; ) {
+            if (n - i < 2) return SEND_FATAL;
+            size_t dl = ((size_t)data[i] << 8) | data[i + 1];
+            if (dl > n - i - 2 || need > SIZE_MAX - al - 4 - dl) return SEND_FATAL;
+            need += al + 4 + dl;
+            i += 2 + dl;
+        }
+        if (need > cap) {
+            cap = need;
+            heap = out = malloc(cap);
+            if (!out) return SEND_FATAL;
+        }
+    }
     if (!s->header_sent) {
-        len = tj_header(s, k, udp, out, sizeof(out));
-        if (!len) return SEND_FATAL;
+        len = tj_header(s, k, udp, out, cap);
+        if (!len) { free(heap); return SEND_FATAL; }
     }
     if (!udp) {
-        if (len + n > sizeof(out)) {
+        if (len + n > cap) {
             /* Заголовок уже собран, но данные с ним не влезают: отправим заголовок отдельно. */
-            if (transport_write(&s->t, out, len)) return SEND_FATAL;
+            int hr = transport_write(&s->t, out, len);
+            if (hr) return hr == H2_EWINDOW ? SEND_AGAIN : SEND_FATAL;
             s->header_sent = 1;
             int rc = transport_write(&s->t, data, n);
-            return rc ? SEND_FATAL : SEND_OK;
+            return rc == H2_EWINDOW ? SEND_AGAIN : rc ? SEND_FATAL : SEND_OK;
         }
         memcpy(out + len, data, n);
         len += n;
@@ -114,28 +151,29 @@ static int tj_send(const void *ctx, void *sess, const struct flow_key *k, int ud
         while (left >= 2) {
             size_t dl = ((size_t)p[0] << 8) | p[1];
             p += 2; left -= 2;
-            if (dl > left) return SEND_FATAL;
-            size_t need = (flow_is6(k)?19u:7u) + 2 + 2 + dl;
-            if (len + need > sizeof(out)) return SEND_FATAL;
-            size_t al=px_socks_addr_ip(out+len,sizeof(out)-len,flow_is6(k)?k->dst6:(const unsigned char *)&k->dst,flow_is6(k)?6:4,k->dport);
-            if(!al)return SEND_FATAL;len+=al;
+            if (dl > left) { free(heap); return SEND_FATAL; }
+            size_t need = al + 2 + 2 + dl;       /* адрес + длина + CRLF + данные */
+            if (len + need > cap) { free(heap); return SEND_FATAL; }
+            len += px_socks_addr(out + len, k->v6, flow_dst_bytes(k), k->dport);
             out[len++] = (unsigned char)(dl >> 8);
             out[len++] = (unsigned char)dl;
             out[len++] = '\r'; out[len++] = '\n';
             memcpy(out + len, p, dl); len += dl;
             p += dl; left -= dl;
         }
-        if (left) return SEND_FATAL;
+        if (left) { free(heap); return SEND_FATAL; }
     }
     int rc = transport_write(&s->t, out, len);
+    free(heap);
     if (rc == H2_EWINDOW) return SEND_AGAIN;
     if (rc) return SEND_FATAL;
     s->header_sent = 1;
     return SEND_OK;
 }
 
+/* Длина датаграммы в пакете trojan — два байта, но стек и UDP по IPv4 не несут больше UDP_DGRAM_ABS. */
 static size_t tj_dgram_frame(const unsigned char *p, size_t n, unsigned char *out, size_t cap) {
-    if (n > UDP_DGRAM_MAX || 2 + n > cap) return 0;
+    if (n > UDP_DGRAM_ABS || 2 + n > cap) return 0;
     out[0] = (unsigned char)(n >> 8);
     out[1] = (unsigned char)n;
     memcpy(out + 2, p, n);
@@ -174,27 +212,43 @@ static int tj_udp_down(struct trojan_sess *s, const unsigned char *d, size_t n,
             if (!s->dg_skip) { s->rx = TJ_LEN; s->lenb_n = 0; s->ahdr = 0; }
             break;
         }
+        case TJ_SKIPD: {
+            uint32_t take = s->dg_skip < n ? s->dg_skip : (uint32_t)n;
+            d += take; n -= take; s->dg_skip -= take;
+            if (!s->dg_skip) { s->rx = TJ_ADDR; s->ahdr = 0; s->dg_want = s->dg_have = 0; }
+            break;
+        }
         case TJ_LEN:
             if (!s->lenb_n) { s->lenb = d[0]; s->lenb_n = 1; d++; n--; if (!n) return 0; }
             s->dg_want = (uint16_t)((s->lenb << 8) | d[0]); d++; n--;
             s->lenb_n = 0; s->dg_have = 0;
             s->rx = TJ_CRLF; s->alen = 2;        /* CRLF */
-            if (s->dg_want > UDP_DGRAM_MAX) { s->dg_skip = s->dg_want + 2; s->rx = TJ_SKIP; }
+            if (s->dg_want > UDP_DGRAM_MAX) {
+                if (s->dg_want > UDP_DGRAM_ABS || !(s->dgbig || (s->dgbig = malloc(UDP_DGRAM_ABS)))) {
+                    s->dg_skip = s->dg_want + 2;           /* выбросить ровно по длине, поток остаётся */
+                    s->rx = TJ_SKIPD;
+                }
+            }
             break;
         case TJ_CRLF: {
             size_t take = s->alen < n ? s->alen : n;
+            if (memcmp(d, "\r\n" + (2 - s->alen), take)) return -1;
             d += take; n -= take; s->alen = (uint8_t)(s->alen - take);
-            if (!s->alen) s->rx = TJ_DATA;
+            if (!s->alen) {
+                s->rx = s->dg_want ? TJ_DATA : TJ_ADDR;
+                if (!s->dg_want && emit(arg, s->dg, 0)) return -1;
+            }
             break;
         }
         default: {                                /* TJ_DATA */
             size_t need = (size_t)s->dg_want - s->dg_have;
             size_t take = n < need ? n : need;
-            memcpy(s->dg + s->dg_have, d, take);
+            unsigned char *dg = s->dg_want <= sizeof s->dg ? s->dg : s->dgbig;
+            memcpy(dg + s->dg_have, d, take);
             s->dg_have = (uint16_t)(s->dg_have + take);
             d += take; n -= take;
             if (s->dg_have < s->dg_want) return 0;
-            if (emit(arg, s->dg, s->dg_want) != 0) return -1;
+            if (emit(arg, dg, s->dg_want) != 0) return -1;
             s->rx = TJ_ADDR; s->ahdr = 0; s->dg_want = s->dg_have = 0;
             break;
         }
@@ -211,15 +265,30 @@ static int tj_deliver(const void *ctx, void *sess, int udp, const unsigned char 
     return got ? tj_udp_down(s, rx, got, emit, arg) : 0;
 }
 
-static int tj_proxy_ready(const void *sess){return ((const struct trojan_sess *)sess)->header_sent!=0;}
+/* Место у узла: у голого транспорта предела нет, пока очередь живой записи не набралась (обратное давление, I-534). */
+static long tj_room(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_room(&((struct trojan_sess *)sess)->t);
+}
+/* Живая запись (dialer_ops.live, out_pending, out_flush; I-534). */
+static void tj_live(void *sess) { transport_live(&((struct trojan_sess *)sess)->t); }
+static size_t tj_out_pending(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_out_pending(&((struct trojan_sess *)sess)->t);
+}
+static int tj_out_flush(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_out_flush(&((struct trojan_sess *)sess)->t);
+}
+
 const struct dialer_ops proxy_trojan_dialer = {
-    .proxy_ready=tj_proxy_ready,
     .name = "trojan",
     .caps = DC_PRECONNECT,
     .sess_size = sizeof(struct trojan_sess),
     .peer = tj_peer, .describe = tj_describe, .strerror = px_strerror,
     .connect = tj_connect, .take = tj_take, .close = tj_close, .clear = tj_clear,
     .fd = tj_fd, .has_data = tj_has_data,
-    .flow_open = tj_flow_open, .send = tj_send, .dgram_frame = tj_dgram_frame,
+    .flow_open = tj_flow_open, .send = tj_send, .dgram_frame = tj_dgram_frame, .dgram_max = UDP_DGRAM_ABS,
     .read = tj_read, .deliver = tj_deliver,
+    .room = tj_room, .live = tj_live, .out_pending = tj_out_pending, .out_flush = tj_out_flush,
 };

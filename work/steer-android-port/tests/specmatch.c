@@ -91,7 +91,7 @@ static void reset_globals(void) {
  * сообщение die(). При провале конкретный текст, если он нужен для разбора, видно на
  * снимке apply --dry-run (tests/snapshot.sh). Код 2 — то же число, каким точка входа отвечает
  * на -1 от load_spec (err_die), а 0 — успешный разбор. */
-static int load_from_str(const char *spec) {
+static int load_bytes(const char *spec, size_t n) {
     reset_globals();
     /* Относительное имя во временной директории ОС: работает и на Linux (/tmp), и в
      * любой другой среде сборки. PID гарантирует уникальность, unlink — очистку.
@@ -101,13 +101,15 @@ static int load_from_str(const char *spec) {
     if (!td) td = "/tmp";
     snprintf(tmp, sizeof(tmp), "%s/specmatch.%d.json", td, (int)getpid());
     FILE *f = fopen(tmp, "w");
-    if (f) { fputs(spec, f); fclose(f); }
+    if (f) { if (fwrite(spec, 1, n, f) != n) exit(2); fclose(f); }
 
     struct err e = {0};
     int rc = load_spec(tmp, &g_spec, &e) < 0 ? 2 : 0;
     unlink(tmp);
     return rc;
 }
+
+static int load_from_str(const char *spec) { return load_bytes(spec, strlen(spec)); }
 
 /* Удобные конструкторы спек: from_default вынесен в обёртку, чтобы каждый тест-случай
  * оставался читаемым и описывал только то, что проверяет.
@@ -126,10 +128,26 @@ static int load_from_str(const char *spec) {
     "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"]," body "}"
 
 int main(void) {
+#ifdef SPECMATCH_EXT
+    /* Виды протоколов — из манифестов плагинов дерева (plugins/: стенд идёт из корня репозитория). */
+    setenv("STEER_PLUGINS_ROOT", "plugins", 1);
+    setenv("STEER_PLUGINS_ETC", "/nonexistent-steer-plugins-etc", 1);
+#endif
     /* Общий на все проверки ниже: registry_assign и прямые вызовы js_str не проверяют этот
      * стенд на отказ (тесты правила 5 — про load_spec, см. load_from_str), им нужен просто
      * struct err, чтобы позвать функцию новой сигнатуры. */
     struct err e = {0};
+    /* Ни первая цифра числа, ни первая буква слова не разрешают весь трафик. */
+#define V1_ALL(any, permit) SPEC("\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}}," \
+                                "\"channels\":[{\"name\":\"all\",\"out\":\"vpn\"," \
+                                "\"match\":{\"any\":" any ",\"allow_all\":" permit "}}]")
+    check("any=10 — не true", 2, load_from_str(V1_ALL("10", "true")));
+    check("allow_all=10 — не согласие", 2, load_from_str(V1_ALL("1", "10")));
+    check("allow_all=truex — не согласие", 2, load_from_str(V1_ALL("true", "truex")));
+    check("согласие jshn с пробелами", 0, load_from_str(V1_ALL("1 ", " 1\t\n")));
+    const char nul[] = V1_ALL("1", "1") "\0{\"schema\":1}";
+    check("нулевой байт скрывает хвост спеки v1", 2, load_bytes(nul, sizeof(nul) - 1));
+#undef V1_ALL
     {
         /* Минимальная валидная спека: один прямой выход, один доменный канал.
          * Заполняет g_spec.out_n=1, CH_N=1; выход — OUT_DIRECT, канал смотрит на «direct». */
@@ -378,9 +396,9 @@ int main(void) {
         {
             char n0[64], n1[64];
             group_set_name(&g_spec, n0, sizeof(n0), "wg", "ip", g_spec.lan.from, g_spec.lan.from_n, 0,
-                           &CH_LIST(0)->l4);
+                           &CH_LIST(0)->l4, 0);
             group_set_name(&g_spec, n1, sizeof(n1), "wg", "ip", g_spec.lan.from, g_spec.lan.from_n, 0,
-                           &CH_LIST(1)->l4);
+                           &CH_LIST(1)->l4, 0);
             /* Канал без сужения обязан сохранить ПРЕЖНЕЕ имя: на установленных роутерах от
              * имени набора зависит перенос счётчиков, и переименование стоило бы обнулённых
              * объёмов у каждого канала при обновлении движка. */
@@ -440,7 +458,7 @@ int main(void) {
         check("неизвестный kind: отказ", 2,
               load_from_str(SPEC("\"outputs\":{\"x\":{\"kind\":\"magic\"}}")));
 
-        /* Неизвестное on_fail: drop/direct/zapret — закрытое множество. */
+        /* Неизвестное on_fail: drop/direct/zapret (системный обход) — закрытое множество. */
         check("неизвестный on_fail: отказ", 2,
               load_from_str(SPEC("\"outputs\":{\"wg\":{\"kind\":\"interface\",\"device\":\"wg0\","
                                  "\"on_fail\":\"teleport\"}}")));
@@ -590,6 +608,14 @@ int main(void) {
             *p = ' ';
             over[big_sz - 1] = '}';
             check("спека больше 16 МиБ: отказ (защита от файла-не-спеки)", 2, load_from_str(over));
+            size_t limit = (size_t)16 << 20;
+            over[limit - 2] = '}';
+            over[limit + 1] = '\0';
+            check("спека на байт длиннее предела", 2, load_from_str(over));
+            over[limit] = '\0';
+            check("спека ровно 16 МиБ", 0, load_from_str(over));
+            over[limit - 1] = '\0';
+            check("спека на байт короче предела", 0, load_from_str(over));
             free(over);
         }
     }
@@ -714,58 +740,12 @@ int main(void) {
         check("без obfs: признак выключен", 0, g_spec.out[0].iface.obfs.on);
     }
 
-    /* ---- kind=zapret: выход без устройства, но с меткой -------------------------
-     *
-     * Проверяется в ОБЕИХ сборках, в отличие от vless и xsteer: обход DPI делает чужой
-     * процесс (nfqws), криптографии движка тут не нужно, и отказывать базовой сборке было
-     * бы отказом без причины. */
+    /* ---- kind=zapret убран из ядра: отказ называет замену ---------------------------- */
     {
         const char *s = SPEC(
             "\"outputs\":{\"yt\":{\"kind\":\"zapret\"}},"
             "\"channels\":[]}");
-        check("zapret: спека принята", 0, load_from_str(s));
-        check("zapret: вид zapret", 1, kind_of(&g_spec.out[0]) == OUT_ZAPRET);
-        /* Главное различие этого вида: устройства нет, а метка есть. Пока условие было
-         * одно на две надобности, такой выход получил бы правило канала и не получил
-         * метки — то есть в очередь не попал бы ни один пакет. */
-        check("zapret: устройства нет", 0, out_has_device(&g_spec.out[0]));
-        check("zapret: метка нужна", 1, out_needs_mark(&g_spec.out[0]));
-        check("zapret: устройство не названо", 0, g_spec.out[0].device[0]);
-        check_str("zapret: opts_file по умолчанию из имени выхода",
-                  "/etc/steer/zapret/yt.opts", g_spec.out[0].zp.opts);
-        /* Умолчание on_fail общее для всех выходов — drop, и здесь оно значит «нет обхода
-         * — нет трафика», то есть очередь без bypass. */
-        check("zapret: on_fail по умолчанию drop", FAIL_DROP, g_spec.out[0].on_fail);
-    }
-    {
-        const char *s = SPEC(
-            "\"outputs\":{\"yt\":{\"kind\":\"zapret\",\"opts_file\":\"/etc/y.opts\"}},"
-            "\"channels\":[]}");
-        check("zapret: явный opts_file принят", 0, load_from_str(s));
-        check_str("zapret: явный opts_file сохранён", "/etc/y.opts", g_spec.out[0].zp.opts);
-    }
-    {
-        /* Относительный путь «работал бы из шелла» и не работал бы у службы: процесс
-         * запускает procd со своим рабочим каталогом. Тот же барьер, что у conf у xsteer. */
-        const char *s = SPEC(
-            "\"outputs\":{\"yt\":{\"kind\":\"zapret\",\"opts_file\":\"y.opts\"}},"
-            "\"channels\":[]}");
-        check("zapret: относительный opts_file — отказ", 2, load_from_str(s));
-    }
-    {
-        /* Названное устройство — почти наверняка описка при копировании выхода-туннеля.
-         * Принять его молча значило бы обещать маршрутизацию, которой не будет. */
-        const char *s = SPEC(
-            "\"outputs\":{\"yt\":{\"kind\":\"zapret\",\"device\":\"wg0\"}},"
-            "\"channels\":[]}");
-        check("zapret: device — отказ", 2, load_from_str(s));
-    }
-    {
-        /* «При отказе обхода включить обход» — круг, который ничего не значит. */
-        const char *s = SPEC(
-            "\"outputs\":{\"yt\":{\"kind\":\"zapret\",\"on_fail\":\"zapret\"}},"
-            "\"channels\":[]}");
-        check("zapret: on_fail zapret у себя же — отказ", 2, load_from_str(s));
+        check("zapret: kind убран — отказ", 2, load_from_str(s));
     }
     {
         /* Поле, принятое молча у чужого вида выхода, — это «настроено», сказанное о том,
@@ -776,121 +756,75 @@ int main(void) {
             "\"channels\":[]}");
         check("opts_file у kind=interface — отказ", 2, load_from_str(s));
     }
-    {
-        /* Номер очереди выводится из метки, а не задаётся человеком: второй источник
-         * правды о том, какой процесс какой трафик разбирает, разошёлся бы молча.
-         * Проверяется именно ВЫВОД: первый недирект-выход получает младший бит. */
-        const char *s = SPEC(
-            "\"outputs\":{\"a\":{\"kind\":\"zapret\"},\"b\":{\"kind\":\"zapret\"}},"
-            "\"channels\":[]}");
-        check("zapret: две очереди, спека принята", 0, load_from_str(s));
-        g_spec.out[0].mark = STEER_MARK_BASE;
-        g_spec.out[1].mark = STEER_MARK_BASE << 1;
-        check("zapret: очередь первого выхода", ZAPRET_QUEUE_BASE,
-              out_zapret_queue(&g_spec.out[0]));
-        check("zapret: очередь второго выхода", ZAPRET_QUEUE_BASE + 1,
-              out_zapret_queue(&g_spec.out[1]));
-    }
 
-    /* ---- виды выходов, существующие только в расширенной сборке ------------------
+    /* ---- виды протоколов в спеке v1: только из манифестов плагинов -------------------
      *
-     * Этот же файл собирается ДВАЖДЫ: build/specmatch без видов расширенной части и
-     * build/specmatch-ext с ними (и с ключом стенда SPECMATCH_EXT). Иначе положительные
-     * случаи kind=vless и kind=xsteer недостижимы вовсе — базовая сборка отвергает такую
-     * спеку реестром видов, — и до появления второго бинарника vless не был проверен здесь
-     * ни одной строкой. Прецедент тот же, что у build/diagsim: один исходник, два бинарника. */
+     * Этот же файл собирается ДВАЖДЫ: build/specmatch без плагинов и build/specmatch-ext (ключ
+     * SPECMATCH_EXT), которому стенд называет каталог манифестов дерева (plugins/, STEER_PLUGINS_ROOT).
+     * Видов vless и xsteer в ядре нет: спека v1 переводит их в виды плагинов tunnel:vless и xsteer
+     * (model/v1.c, V1_PLUGIN_KIND) с ключами по схеме манифеста. Без плагинов — отказ парсером, а не
+     * при подъёме: иначе правила и метки встают, устройства не создаёт никто. */
     {
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"xsteer\"}},"
             "\"channels\":[]}");
 #ifdef SPECMATCH_EXT
         check("xsteer: спека принята", 0, load_from_str(s));
-        check("xsteer: вид xsteer", 1, kind_of(&g_spec.out[0]) == OUT_XSTEER);
-        /* Устройство и путь к конфигурации выводятся из имени выхода: держать их
-         * отдельными полями значило бы позволить двум именам разойтись. */
-        check_str("xsteer: устройство из имени выхода", "vpn", g_spec.out[0].device);
+        check("xsteer: вид плагина xsteer", 1, kind_of(&g_spec.out[0])->plugin != NULL &&
+              !strcmp(kind_of(&g_spec.out[0])->name, "xsteer"));
         check("xsteer: один кандидат в devices", 1, cand_n(&g_spec.out[0]));
-        check_str("xsteer: conf по умолчанию", "/etc/steer/xsteer/vpn.conf", g_spec.out[0].xs.conf);
         check("xsteer: считается выходом с устройством", 1, out_has_device(&g_spec.out[0]));
         check("xsteer: устройство создаёт наш процесс", 1, out_engine_managed(&g_spec.out[0]));
         check("xsteer: masquerade не нужен", 1, out_self_natting(&g_spec.out[0]));
+        /* Умолчание conf ({etc}/xsteer/<выход>.conf) — у программы плагина, а не в ключах. */
+        check_str("xsteer: ключи вида пусты", "{}", out_plugin_keys(&g_spec.out[0]));
 #else
-        /* Базовая сборка обязана отказать ПАРСЕРОМ, а не при подъёме: иначе правила и
-         * метки встают, устройства не создаёт никто, и человек видит рабочую с виду
-         * конфигурацию, из которой не выходит ни один пакет. */
-        check("xsteer: базовая сборка отвергает вид", 2, load_from_str(s));
+        /* Вид официального плагина без самого плагина — недоступный выход, а не отказ всей спеки: остальные
+         * выходы работают, а этот живёт по своему on_fail и называет плагин, который нужно поставить. */
+        check("xsteer: без плагина спека читается", 0, load_from_str(s));
+        check("xsteer: без плагина выход недоступен и называет плагин xsteer", 1, out_unavail(&g_spec.out[0]) != NULL &&
+              g_spec.out[0].unavail_plugin && !strcmp(g_spec.out[0].unavail_plugin, "xsteer"));
 #endif
     }
+#ifdef SPECMATCH_EXT
     {
-        /* То же обещание для vless — до второго бинарника оно не проверялось нигде. */
+        /* Число приводилось к int ДО проверки диапазона: 4294967739 (= 2^32 + 443) становилось портом 443,
+         * а 4294967297 — номером узла 1. Отказ обязан быть и на значении за границей long→int. */
+        check("v1 stream_port 443 — принят", 0, load_from_str(SPEC(
+            "\"outputs\":{\"x\":{\"kind\":\"xsteer\",\"stream\":true,\"stream_port\":443}},\"channels\":[]}")));
+        check_str("v1 stream и stream_port — в ключах вида", "{\"stream\":true,\"stream_port\":443}",
+                  out_plugin_keys(&g_spec.out[0]));
+        check("v1 stream_port 65536 — отказ", 2, load_from_str(SPEC(
+            "\"outputs\":{\"x\":{\"kind\":\"xsteer\",\"stream\":true,\"stream_port\":65536}},\"channels\":[]}")));
+        check("v1 stream_port 4294967739 — отказ", 2, load_from_str(SPEC(
+            "\"outputs\":{\"x\":{\"kind\":\"xsteer\",\"stream\":true,\"stream_port\":4294967739}},\"channels\":[]}")));
+        check("v1 node 2 — принят", 0, load_from_str(SPEC(
+            "\"outputs\":{\"x\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/s\",\"node\":2}},\"channels\":[]}")));
+        check("v1 node 4294967297 — отказ", 2, load_from_str(SPEC(
+            "\"outputs\":{\"x\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/s\",\"node\":4294967297}},\"channels\":[]}")));
+        check("v1 node 2147483648 — отказ", 2, load_from_str(SPEC(
+            "\"outputs\":{\"x\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/s\",\"node\":2147483648}},\"channels\":[]}")));
+    }
+#endif
+    {
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\"}},"
             "\"channels\":[]}");
 #ifdef SPECMATCH_EXT
         check("vless: спека принята", 0, load_from_str(s));
-        check("vless: вид vless", 1, kind_of(&g_spec.out[0]) == OUT_VLESS);
+        check("vless: вид плагина tunnel:vless", 1, kind_of(&g_spec.out[0])->plugin != NULL &&
+              !strcmp(kind_of(&g_spec.out[0])->name, "vless"));
         check("vless: устройство создаёт наш процесс", 1, out_engine_managed(&g_spec.out[0]));
+        check_str("vless: sub_file — ключ subscription", "{\"subscription\":\"/tmp/sub.txt\"}",
+                  out_plugin_keys(&g_spec.out[0]));
 #else
-        check("vless: базовая сборка отвергает вид", 2, load_from_str(s));
+        /* Вид официального плагина без самого плагина — недоступный выход, а не отказ всей спеки: остальные
+         * выходы работают, а этот живёт по своему on_fail и называет плагин, который нужно поставить. */
+        check("vless: без плагина спека читается", 0, load_from_str(s));
+        check("vless: без плагина выход недоступен и называет плагин vless", 1, out_unavail(&g_spec.out[0]) != NULL &&
+              g_spec.out[0].unavail_plugin && !strcmp(g_spec.out[0].unavail_plugin, "vless"));
 #endif
     }
-
-    /* ---- выбор узлов подписки: список кандидатов, а не один номер ---------------------
-     *
-     * У выхода kind=vless был ровно один `node`, и выбрать три локации из двадцати шести
-     * было нечем: либо зашитый номер, либо -1 «первый рабочий среди всех». Просьба
-     * интерфейса — то же самое, что `devices` у kind=interface, только кандидаты называются
-     * номерами узлов, поэтому и форма та же: `nodes` списком, `node` — сокращение для одного,
-     * пустой список — прежнее умолчание.
-     *
-     * Проверяется здесь и разбор, и ЗНАЧЕНИЕ поля (out_node_list): порядок перебора решает,
-     * через какую страну пойдёт трафик, а стенда на подъём туннеля нет — он требует и
-     * криптобиблиотеки, и сети. Функции живут в src/kinds/vless.c, то есть только в
-     * расширенной сборке. */
-#ifdef SPECMATCH_EXT
-    {
-        /* Развёртка выбора в порядок перебора. Собирается прямо в структуре: это чистая
-         * функция от поля спеки и размера подписки, спека для неё не нужна. */
-        struct output o = {0};
-        int dst[16];
-        check("nodes пуст: перебирается вся подписка", 4,
-              (int)out_node_list(&o, 4, dst, 16));
-        check("nodes пуст: порядок подписки", 1, dst[0] == 0 && dst[3] == 3);
-
-        int sel3[3] = { 6, 7, 12 };
-        o.vless.nodes = sel3;
-        o.vless.nodes_n = 3;
-        check("выбор из трёх: кандидатов трое", 3, (int)out_node_list(&o, 26, dst, 16));
-        check("выбор из трёх: порядок предпочтения сохранён", 1,
-              dst[0] == 6 && dst[1] == 7 && dst[2] == 12);
-        /* Подписка обновилась и стала короче: устаревший номер пропускается, а не выключает
-         * локации, которые на месте. */
-        check("номер вне подписки пропущен", 2, (int)out_node_list(&o, 8, dst, 16));
-        check("после пропуска остались выбранные", 1, dst[0] == 6 && dst[1] == 7);
-        /* А вот когда за пределы уехали ВСЕ, перебирать вместо выбранного что попало нельзя:
-         * это увело бы трафик в локацию, которую человек не выбирал, и молча. Ноль здесь —
-         * приговор для клиента, а не «значит, перебираем всё». */
-        check("выбор целиком вне подписки — кандидатов нет", 0,
-              (int)out_node_list(&o, 3, dst, 16));
-    }
-    /* ---- нужен ли перебор: кто назвал узел, а не сколько кандидатов осталось ----------
-     *
-     * Клиент vless пропускал проверку узла, когда кандидат оставался один, — а один он
-     * остаётся и без всякого выбора человека: подписка из единственного узла, или из трёх
-     * выбранных уцелел один после её обновления. Туннель поднимался на непроверенном узле, и
-     * вместо приговора «ни один узел подписки не отвечает» человек получал обратно то самое
-     * «устройства нет», ради снятия которого перебор и стал виден (I-100). */
-    {
-        struct output o = {0};
-        check("подписка из одного узла: узел никем не назван", 0, out_node_named(&o));
-        int sel3b[3] = { 6, 7, 12 }, sel1[1] = { 4 };
-        o.vless.nodes = sel3b; o.vless.nodes_n = 3;
-        check("из трёх выбранных уцелел один: выбор всё равно не именной", 0,
-              out_node_named(&o));
-        o.vless.nodes = sel1; o.vless.nodes_n = 1;
-        check("номер написан в спеке: узел назван", 1, out_node_named(&o));
-    }
-#endif
     {
         /* Выбор узлов есть только у подписки. У kind=interface кандидаты — устройства, и
          * принять здесь `nodes` молча значило бы сказать «настроено», не настроив ничего. */
@@ -901,56 +835,51 @@ int main(void) {
         check("nodes на kind=interface — отказ", 2, load_from_str(s));
     }
 #ifdef SPECMATCH_EXT
+    /* ---- выбор узлов подписки v1: node и nodes → ключ nodes вида плагина ---------------------
+     *
+     * Значение поля (порядок перебора, «назван ли узел») — у программы плагина (src/plugkit/pktun.c,
+     * стенд tests/pkmatch.c); здесь — перевод формата v1 и его отказы. */
     {
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"nodes\":[6,7,12]}},"
             "\"channels\":[]}");
         check("nodes: спека принята", 0, load_from_str(s));
-        check("nodes: кандидатов трое", 3, (int)g_spec.out[0].vless.nodes_n);
-        check("nodes: порядок как написан", 1,
-              g_spec.out[0].vless.nodes[0] == 6 && g_spec.out[0].vless.nodes[1] == 7 && g_spec.out[0].vless.nodes[2] == 12);
+        check_str("nodes: порядок как написан", "{\"subscription\":\"/tmp/sub.txt\",\"nodes\":[6,7,12]}",
+                  out_plugin_keys(&g_spec.out[0]));
     }
     {
-        /* Одиночная форма — сокращение для списка из одного, дальше по коду путь один. */
+        /* Одиночная форма — сокращение для списка из одного. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"node\":4}},"
             "\"channels\":[]}");
         check("node: спека принята", 0, load_from_str(s));
-        check("node: один кандидат", 1, (int)g_spec.out[0].vless.nodes_n);
-        check("node: номер сохранён", 4, g_spec.out[0].vless.nodes[0]);
+        check_str("node: один кандидат", "{\"subscription\":\"/tmp/sub.txt\",\"nodes\":[4]}",
+                  out_plugin_keys(&g_spec.out[0]));
     }
     {
-        /* Прежнее «первый рабочий» записывается пустым списком: спека, написанная до
-         * появления перечня, обязана значить ровно то, что значила. */
+        /* Прежнее «первый рабочий» — без выбора: спека, написанная до появления перечня, обязана
+         * значить ровно то, что значила. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"node\":-1}},"
             "\"channels\":[]}");
         check("node -1: спека принята", 0, load_from_str(s));
-        check("node -1: кандидатов не выбрано", 0, (int)g_spec.out[0].vless.nodes_n);
+        check_str("node -1: кандидатов не выбрано", "{\"subscription\":\"/tmp/sub.txt\"}",
+                  out_plugin_keys(&g_spec.out[0]));
     }
     {
-        const char *s = SPEC(
-            "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\"}},"
-            "\"channels\":[]}");
-        check("без node: спека принята", 0, load_from_str(s));
-        check("без node: кандидатов не выбрано", 0, (int)g_spec.out[0].vless.nodes_n);
-    }
-    {
-        /* Пустой список — та же «вся подписка», а не «узлов нет»: отказывать на нём значило бы
-         * запретить интерфейсу писать поле всегда, в том числе когда человек ничего не выбрал. */
+        /* Пустой список — та же «вся подписка», а не «узлов нет». */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"nodes\":[]}},"
             "\"channels\":[]}");
         check("nodes пустой список принят", 0, load_from_str(s));
-        check("nodes пустой список: кандидатов не выбрано", 0, (int)g_spec.out[0].vless.nodes_n);
+        check_str("nodes пустой список: кандидатов не выбрано", "{\"subscription\":\"/tmp/sub.txt\"}",
+                  out_plugin_keys(&g_spec.out[0]));
     }
     {
-        /* Обе формы сразу — отказ, ровно как lan_device вместе с lan_devices: взять одну молча
-         * значило бы, что половина написанного человеком не действует. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"node\":4,\"nodes\":[6,7]}},"
@@ -958,7 +887,6 @@ int main(void) {
         check("node вместе с nodes — отказ", 2, load_from_str(s));
     }
     {
-        /* Дубликат делает перебор бессмысленным так же, как дубликат устройства в devices. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"nodes\":[6,7,6]}},"
@@ -966,7 +894,7 @@ int main(void) {
         check("узел в nodes дважды — отказ", 2, load_from_str(s));
     }
     {
-        /* Выбранных узлов — сколько написано (раньше «не больше 16»). */
+        /* Выбранных узлов — сколько написано. */
         char *many = malloc(16384);
         int mn = snprintf(many, 16384,
                           "%s\"outputs\":{\"vpn\":{\"kind\":\"vless\","
@@ -975,14 +903,11 @@ int main(void) {
             mn += snprintf(many + mn, 16384 - (size_t)mn, "%s%d", i ? "," : "", i);
         snprintf(many + mn, 16384 - (size_t)mn, "]}},\"channels\":[]}");
         check("500 номеров в nodes: принимается", 0, load_from_str(many));
-        const struct vless_cfg *vc = out_vless(&g_spec.out[0]);
-        check("500 номеров в nodes: сосчитаны все", 500, vc ? (int)vc->nodes_n : -1);
-        check("500 номеров в nodes: последний цел", 499, vc && vc->nodes_n == 500 ? vc->nodes[499] : -1);
+        const char *kj = out_plugin_keys(&g_spec.out[0]);
+        check("500 номеров в nodes: последний цел", 1, kj && strstr(kj, ",498,499]") != NULL);
         free(many);
     }
     {
-        /* Отрицательный номер здесь не «первый рабочий»: в списке кандидатов он не значит
-         * ничего, а прочитанный молча дал бы пропущенного кандидата. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"nodes\":[6,-1]}},"
@@ -990,8 +915,6 @@ int main(void) {
         check("отрицательный номер в nodes — отказ", 2, load_from_str(s));
     }
     {
-        /* Номер строкой: js_num на не-числе не продвигает указатель, и цикл без этой проверки
-         * встал бы навсегда — то же семейство, что trailing comma в str_list. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"vless\",\"sub_file\":\"/tmp/sub.txt\","
             "\"nodes\":[\"6\"]}},"
@@ -1005,26 +928,17 @@ int main(void) {
             "\"channels\":[]}");
         check("хвостовая запятая в nodes — отказ", 2, load_from_str(s));
     }
-#endif
-#ifdef SPECMATCH_EXT
     {
-        /* Явный conf побеждает умолчание, но обязан быть абсолютным: процесс запускает
-         * procd со своим рабочим каталогом, и относительный путь «работал бы из шелла». */
+        /* Явный conf — в ключах вида; относительный — от каталога спеки ядра (x-path: etc). */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"xsteer\",\"conf\":\"/etc/hub.conf\"}},"
             "\"channels\":[]}");
         check("xsteer: явный conf принят", 0, load_from_str(s));
-        check_str("xsteer: явный conf сохранён", "/etc/hub.conf", g_spec.out[0].xs.conf);
+        check_str("xsteer: явный conf сохранён", "{\"conf\":\"/etc/hub.conf\"}", out_plugin_keys(&g_spec.out[0]));
     }
     {
-        const char *s = SPEC(
-            "\"outputs\":{\"vpn\":{\"kind\":\"xsteer\",\"conf\":\"hub.conf\"}},"
-            "\"channels\":[]}");
-        check("xsteer: относительный conf — отказ", 2, load_from_str(s));
-    }
-    {
-        /* У xsteer свой транспорт и своя маскировка внутри движка: obfs здесь означал бы
-         * обфускацию поверх обфускации, то есть «настроено», не настроив ничего. */
+        /* У xsteer свой транспорт и своя маскировка: obfs здесь означал бы обфускацию поверх
+         * обфускации, то есть «настроено», не настроив ничего. */
         const char *s = SPEC(
             "\"outputs\":{\"vpn\":{\"kind\":\"xsteer\","
             "\"obfs\":{\"server\":\"203.0.113.10:4567\",\"listen\":\"127.0.0.1:51820\"}}},"
@@ -1054,11 +968,11 @@ int main(void) {
             "\"outputs\":{\"vpn\":{\"kind\":\"xsteerr\"}},"
             "\"channels\":[]}");
         check("неизвестный kind — отказ", 2, load_from_str(s));
-        /* Реестр знает вид и тогда, когда его нет в сборке (запись отказа): `--kind xsteer` в
-         * базовой сборке — пустой список, а не «нет такого вида». */
-        check("kind_by_name: xsteer известен", 1, kind_by_name("xsteer") != NULL);
+        /* Реестр видов ядра знает только виды ядра: xsteer — вид плагина (манифест), не ядра. */
+        check("kind_by_name: awg известен", 1, kind_by_name("awg") != NULL);
+        check("kind_by_name: xsteer — не вид ядра", 1, kind_by_name("xsteer") == NULL);
         check("kind_by_name: опечатка неизвестна", 1, kind_by_name("xsteerr") == NULL);
-        check_str("kind_by_name: имя xsteer", "xsteer", kind_by_name("xsteer")->name);
+        check_str("kind_by_name: имя awg", "awg", kind_by_name("awg")->name);
         check_str("kind_of: имя interface", "interface", kind_of(&(struct output){ .kind = OUT_INTERFACE })->name);
     }
 
@@ -1166,26 +1080,24 @@ int main(void) {
         free(many);
         registry_assign(&g_spec, &e);
 
-        int no_mark = 0, off_mask = 0, dup_mark = 0, dup_table = 0, dup_queue = 0;
+        int no_mark = 0, off_mask = 0, dup_mark = 0, dup_table = 0;
         int bad_table = 0;
         for (size_t i = 0; i < g_spec.out_n; i++) {
             if (!g_spec.out[i].mark) { no_mark++; continue; }
             if (g_spec.out[i].mark & ~STEER_MARK_MASK) off_mask++;
-            /* Ряд: 300.. без 316 (там таблица мини-сборки tgws), места — nslots штук. */
-            if (g_spec.out[i].table < 300 || g_spec.out[i].table > 300 + (int)nslots || g_spec.out[i].table == 316)
+            /* Ряд: 300.. подряд, места — nslots штук. */
+            if (g_spec.out[i].table < 300 || g_spec.out[i].table >= 300 + (int)nslots)
                 bad_table++;
             for (size_t j = 0; j < i; j++) {
                 if (g_spec.out[j].mark == g_spec.out[i].mark) dup_mark++;
                 if (g_spec.out[j].table == g_spec.out[i].table) dup_table++;
-                if (out_zapret_queue(&g_spec.out[j]) == out_zapret_queue(&g_spec.out[i])) dup_queue++;
             }
         }
         check("метку получили все выходы (места метки заняты целиком)", 0, no_mark);
         check("метка каждого внутри маски контракта", 0, off_mask);
         check("метки не повторяются", 0, dup_mark);
         check("номера таблиц не повторяются", 0, dup_table);
-        check("номера таблиц в своём ряду (300.., без 316)", 0, bad_table);
-        check("номера очередей обхода не повторяются", 0, dup_queue);
+        check("номера таблиц в своём ряду (300.. подряд)", 0, bad_table);
 
         /* РЕЕСТР С ПРЕЖНЕЙ СБОРКИ. Там метки одинокими битами, и старший из них — база,
          * умноженная на 128, — новой раздачей не выдаётся никому. Выход обязан сохранить
@@ -1219,6 +1131,30 @@ int main(void) {
         check("новый выход метку получил", 1, fresh_mark != 0);
         check("новый выход не занял чужую метку", 1, fresh_mark != old_mark);
         check("новый выход не занял чужую таблицу", 1, fresh_table != old_table);
+
+        /* Одно старое значение уже безопасно; второе пересекает поле TS. status
+         * рассчитывает ту же пару, но не публикует её раньше успешного apply. */
+        g_spec.dns.mesh_clients = 1;
+        check("mesh: переход с существующим реестром", 0, registry_assign(&g_spec, &e));
+        const struct output *a = out_by_name(&g_spec, "old"), *b = out_by_name(&g_spec, "fresh");
+        check("mesh: прежняя безопасная метка сохранена", old_mark, a->mark);
+        check("mesh: прежняя таблица сохранена", fresh_table, b->table);
+        unsigned moved = b->mark;
+        check("mesh: новая метка переживает ts-forward", moved,
+              ((moved & ~STEER_MARK_NEIGHBOURS) | 0x40000u) & STEER_MARK_MASK);
+        check("mesh: безопасные метки ненулевые и разные", 1, moved && moved != a->mark && !(moved & STEER_MARK_NEIGHBOURS));
+        rf = fopen(rpath, "r");
+        char on_disk[256] = {0}, before[96];
+        if (rf) { size_t nr = fread(on_disk, 1, sizeof(on_disk)-1, rf); on_disk[nr] = 0; fclose(rf); }
+        snprintf(before, sizeof(before), "fresh %x %d\n", fresh_mark, fresh_table);
+        check("mesh: status оставил старую пару для уборки", 1, strstr(on_disk, before) != NULL);
+        char *new_reg = registry_render(&g_spec, &e);
+        if (new_reg) { registry_publish(&g_spec, new_reg); free(new_reg); }
+        check("mesh: после apply план стабилен", 0, registry_plan(&g_spec, &e));
+        check("mesh: повтор не переназначил метку", moved, b->mark);
+        g_spec.dns.mesh_clients = 0;
+        check("mesh: выключение сохраняет действующий выход", 0, registry_plan(&g_spec, &e));
+        check("mesh: таблица после выключения", fresh_table, b->table);
 
         unlink(rpath);
         snprintf(rpath, sizeof(rpath), "%s/steer.conf", rdir);
@@ -1310,6 +1246,24 @@ int main(void) {
                              (long)getpid(), (long)time(NULL) - 3600); fclose(f); }
             check("устаревшая запись — не знаем", PROBE_NONE, probe_read("vl").state);
             unlink(path);
+        }
+
+        if (d) {
+            /* Различается только хвост имени за прежними 255 байтами пути. */
+            char longdir[249];
+            snprintf(longdir, sizeof(longdir), "%s/", d);
+            size_t off = strlen(longdir);
+            memset(longdir + off, 'x', sizeof(longdir) - off - 1);
+            longdir[sizeof(longdir) - 1] = 0;
+            steer_set_state_dir(longdir);
+            probe_report("vl1", PROBE_RUNNING, 1, 5);
+            probe_report("vl2", PROBE_RUNNING, 2, 5);
+            check("длинный путь: свои данные у первого выхода", 1, probe_read("vl1").node);
+            probe_clear("vl1");
+            check("длинный путь: не стёрт соседний выход", 2, probe_read("vl2").node);
+            probe_clear("vl2");
+            steer_set_state_dir(d);
+            rmdir(longdir);
         }
 
         /* Узел потерян живым клиентом (слежка под демоном) — только из окружения детей демона:
@@ -1582,12 +1536,10 @@ int main(void) {
     check("via: на direct — отказ", 2, load_from_str(SPEC(
         "\"outputs\":{\"a\":" OBFS("wg0") ",\"via\":\"d\"},"
         "\"d\":{\"kind\":\"direct\"}},\"channels\":[]}")));
-    check("via: на zapret — отказ", 2, load_from_str(SPEC(
-        "\"outputs\":{\"a\":" OBFS("wg0") ",\"via\":\"z\"},"
-        "\"z\":{\"kind\":\"zapret\"}},\"channels\":[]}")));
-    check("via: на tgws — отказ", 2, load_from_str(SPEC(
+    /* Цель без устройства (block; прежде здесь стоял мост tgws, с 2.1 — вид плагина). */
+    check("via: на выход без устройства — отказ", 2, load_from_str(SPEC(
         "\"outputs\":{\"a\":" OBFS("wg0") ",\"via\":\"t\"},"
-        "\"t\":{\"kind\":\"tgws\",\"domain\":\"example.com\"}},\"channels\":[]}")));
+        "\"t\":{\"kind\":\"block\"}},\"channels\":[]}")));
     check("via: круг a → b → a — отказ", 2, load_from_str(SPEC(
         "\"outputs\":{\"a\":" OBFS("wg0") ",\"via\":\"b\"},"
         "\"b\":" OBFS("wg1") ",\"via\":\"a\"}},\"channels\":[]}")));

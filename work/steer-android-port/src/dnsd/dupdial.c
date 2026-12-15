@@ -27,13 +27,17 @@
 
 #define _GNU_SOURCE
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "dupint.h"
 #include <poll.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include "tls13.h"
 #include "reality.h"
+#include "wipe.h"
 #include "dupq.h"
+#include "thrstack.h"
+#include "sockmark.h"
 
 /* Контекст TLS соединений DoQ (корни разбираются один раз на процесс) готовит шов dupq.h — здесь,
  * в потоке установки: разбор файла корней блокирует, а цикл резолвера — нет. Корни те же, что у DoT:
@@ -59,11 +63,7 @@ int dup_have_tls(void) {
 
 const char *g_dup_ca_file;
 
-static long mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t mono_ms(void) { return steer_mono_ms(); }
 
 static int sa_len(const struct sockaddr_storage *a) {
     return a->ss_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in);
@@ -110,7 +110,7 @@ static size_t put_qname(uint8_t *b, size_t cap, const char *host) {
 /* Один вопрос одному серверу bootstrap. Возвращает число найденных адресов A (или AAAA при
  * qtype 28), -1 — сервер не ответил или ответил не то. */
 static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const char *host, int qtype,
-                    long deadline, struct sockaddr_storage *out, size_t max, long *ttl) {
+                    int64_t deadline, struct sockaddr_storage *out, size_t max, long *ttl) {
     uint8_t q[300], r[1500];
     uint16_t id = 0;
     if (getrandom(&id, sizeof(id), 0) != (ssize_t)sizeof(id)) id = (uint16_t)(rand() ^ time(NULL));
@@ -125,27 +125,36 @@ static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const cha
     q[qn++] = 0; q[qn++] = 1;
     int fd = socket(srv->ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (mark && setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) { close(fd); return -1; }
+    if (steer_sock_mark(fd, mark) != 0) { close(fd); return -1; }
     int found = -1;
     if (connect(fd, (const struct sockaddr *)srv, (socklen_t)sa_len(srv)) == 0 &&
         send(fd, q, qn, MSG_NOSIGNAL) == (ssize_t)qn) {
         for (;;) {
-            long left = deadline - mono_ms();
+            int64_t left = deadline - mono_ms();
             if (left <= 0) break;
             struct pollfd p = { fd, POLLIN, 0 };
             int pr = poll(&p, 1, (int)left);
             if (pr < 0 && errno == EINTR) continue;
             if (pr <= 0) break;
-            ssize_t n = recv(fd, r, sizeof(r), 0);
-            if (n < 12 || r[0] != q[0] || r[1] != q[1] || !(r[2] & 0x80)) continue;
+            ssize_t n = recv(fd, r, sizeof(r), MSG_TRUNC);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) break;
+            if (n < 12 || r[0] != q[0] || r[1] != q[1]) continue;
+            /* Не запоминать вместо сервера адрес другого имени либо
+             * неполный набор адресов из обрезанной датаграммы. */
+            if ((size_t)n > sizeof(r) || (r[2] & 2)) break;
+            if (!dns_answer_matches(q + 12, qn - 12, q[2], r, (size_t)n)) continue;
             if ((r[3] & 0x0F) != 0) break;
             char qn_[MAX_HOSTNAME];
             uint16_t qt = 0;
             size_t qend = 0;
-            struct answer_ip ips[8];
-            struct answer_ip6 ips6[8];
+            /* Ответ — не больше sizeof(r) байт, а запись A — не меньше 15: больше 99 не будет. */
+            struct answer_ip ips[(sizeof(r) - 12) / 15 + 1];
+            struct answer_ip6 ips6[(sizeof(r) - 12) / 15 + 1];
             int n6 = 0;
-            int na = parse_response(r, (size_t)n, qn_, sizeof(qn_), &qt, &qend, ips, 8, ips6, 8, &n6);
+            int na = parse_response(r, (size_t)n, qn_, sizeof(qn_), &qt, &qend, ips,
+                                    (int)(sizeof(ips) / sizeof(ips[0])), ips6,
+                                    (int)(sizeof(ips6) / sizeof(ips6[0])), &n6);
             if (na < 0) break;
             size_t k = 0;
             if (qtype == 1)
@@ -174,7 +183,7 @@ static int boot_ask(const struct sockaddr_storage *srv, unsigned mark, const cha
 
 int dup_bootstrap(const char *host, const char (*boot)[46], size_t boot_n, unsigned mark,
                   int timeout_ms, struct sockaddr_storage *out, size_t max, long *ttl) {
-    long end = mono_ms() + timeout_ms;
+    int64_t end = mono_ms() + timeout_ms;
     *ttl = 0;
     for (size_t i = 0; i < boot_n; i++) {
         struct sockaddr_storage srv;
@@ -194,17 +203,17 @@ int dup_bootstrap(const char *host, const char (*boot)[46], size_t boot_n, unsig
 
 /* ---- соединение и рукопожатие ---------------------------------------------------------------- */
 
-static int connect_to(const struct sockaddr_storage *a, unsigned mark, long deadline) {
+static int connect_to(const struct sockaddr_storage *a, unsigned mark, int64_t deadline) {
     int fd = socket(a->ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (mark && setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) != 0) goto fail;
+    if (steer_sock_mark(fd, mark) != 0) goto fail;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     if (connect(fd, (const struct sockaddr *)a, (socklen_t)sa_len(a)) != 0) {
         if (errno != EINPROGRESS) goto fail;
         struct pollfd p = { fd, POLLOUT, 0 };
         for (;;) {
-            long left = deadline - mono_ms();
+            int64_t left = deadline - mono_ms();
             if (left <= 0) goto fail;
             int pr = poll(&p, 1, (int)left);
             if (pr < 0 && errno == EINTR) continue;
@@ -221,8 +230,8 @@ fail:
     return -1;
 }
 
-static void set_timeo(int fd, long deadline) {
-    long left = deadline - mono_ms();
+static void set_timeo(int fd, int64_t deadline) {
+    int64_t left = deadline - mono_ms();
     if (left < 1) left = 1;
     struct timeval tv = { left / 1000, (left % 1000) * 1000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -240,8 +249,70 @@ static int write_all(int fd, const unsigned char *p, size_t n) {
     return 0;
 }
 
+/* ---- ClientHello в две записи ------------------------------------------------------------------- */
+
+/* Имя SNI в Hello: смещение первого байта имени и его длина; 0 — нет. Разбор по длинам, с проверкой
+ * границ на каждом шаге: Hello строит наш же код, но функция берёт любые байты. */
+static size_t hello_sni(const unsigned char *h, size_t n, size_t *len) {
+    if (n < 5 + 4 + 2 + 32 + 1 || h[0] != 0x16 || h[5] != 0x01) return 0;
+    size_t o = 5 + 4 + 2 + 32;
+    if (o + 1 > n) return 0;
+    o += 1 + h[o];                                      /* session_id */
+    if (o + 2 > n) return 0;
+    o += 2 + (((size_t)h[o] << 8) | h[o + 1]);          /* cipher_suites */
+    if (o + 1 > n) return 0;
+    o += 1 + h[o];                                      /* compression */
+    if (o + 2 > n) return 0;
+    size_t ext_end = o + 2 + (((size_t)h[o] << 8) | h[o + 1]);
+    o += 2;
+    if (ext_end > n) ext_end = n;
+    while (o + 4 <= ext_end) {
+        size_t type = ((size_t)h[o] << 8) | h[o + 1], l = ((size_t)h[o + 2] << 8) | h[o + 3];
+        o += 4;
+        if (o + l > ext_end) return 0;
+        if (type == 0) {                                /* server_name: список 2, тип 1, длина 2, имя */
+            if (l < 5 || h[o + 2] != 0) return 0;
+            size_t nl = ((size_t)h[o + 3] << 8) | h[o + 4];
+            if (5 + nl > l) return 0;
+            *len = nl;
+            return o + 5;
+        }
+        o += l;
+    }
+    return 0;
+}
+
+size_t dup_hello_split(const unsigned char *h, size_t n, unsigned rnd) {
+    if (n < 5 + 4 || h[0] != 0x16) return 0;
+    size_t nl = 0, at = hello_sni(h, n, &nl);
+    if (at && nl >= 2) return at + 1 + rnd % (nl - 1);          /* внутри имени: обе части непусты */
+    if (n < 5 + 80 + 1) return 0;
+    return 5 + 30 + rnd % 51;                                   /* 30..80 байт сообщения */
+}
+
+int dup_hello_send(int fd, const unsigned char *h, size_t n, int frag) {
+    unsigned rnd = 0;
+    if (frag && getrandom(&rnd, sizeof(rnd), 0) != (ssize_t)sizeof(rnd)) rnd = (unsigned)(rand() ^ time(NULL));
+    size_t at = frag ? dup_hello_split(h, n, rnd) : 0;
+    if (!at || at <= 5 || at >= n) return write_all(fd, h, n);
+    /* Запись как есть режется на две: заголовок (тип, версия) тот же, длина своя. */
+    unsigned char rec[5 + 2048];
+    if (n > sizeof(rec)) return write_all(fd, h, n);
+    size_t p1 = at - 5, p2 = n - at;
+    memcpy(rec, h, 3);
+    rec[3] = (unsigned char)(p1 >> 8); rec[4] = (unsigned char)p1;
+    memcpy(rec + 5, h + 5, p1);
+    if (write_all(fd, rec, 5 + p1) != 0) return -1;
+    struct timespec ts = { 0, 2 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+    memcpy(rec, h, 3);
+    rec[3] = (unsigned char)(p2 >> 8); rec[4] = (unsigned char)p2;
+    memcpy(rec + 5, h + at, p2);
+    return write_all(fd, rec, 5 + p2);
+}
+
 static void dial_run(struct dial *d) {
-    long deadline = mono_ms() + d->timeout_ms;
+    int64_t deadline = mono_ms() + d->timeout_ms;
     d->rc = -1;
     d->fd = -1;
     d->tls = NULL;
@@ -251,7 +322,7 @@ static void dial_run(struct dial *d) {
     }
     /* 1. Адреса. */
     struct sockaddr_storage list[DIAL_MAXADDR];
-    int ln = 0, from_res = 0;
+    int ln = 0;
     struct sockaddr_storage lit;
     if (sa_from(d->u.host, d->u.port, &lit) == 0) {
         list[ln++] = lit;
@@ -275,7 +346,6 @@ static void dial_run(struct dial *d) {
                     list[ln++] = a;
                 }
                 d->res_ttl = ttl < 60 ? 60 : ttl > 3600 ? 3600 : ttl;
-                from_res = 1;
             } else if (d->cached_n) {
                 for (int i = 0; i < d->cached_n; i++) list[ln++] = d->cached[i];      /* устаревшие */
             } else {
@@ -299,22 +369,19 @@ static void dial_run(struct dial *d) {
         return;
     }
     /* 2. connect. */
-    int fd = -1, at = -1;
+    int fd = -1;
     for (int i = 0; i < ln && fd < 0; i++) {
-        long left = deadline - mono_ms();
+        int64_t left = deadline - mono_ms();
         if (left <= 0) break;
         /* Каждому адресу — доля срока: первый молчащий не должен съедать рукопожатие остальных. */
         long slice = left / (ln - i);
         if (slice < 500 && left > 500) slice = 500;
         fd = connect_to(&list[i], d->mark, mono_ms() + slice);
-        if (fd >= 0) at = i;
     }
     if (fd < 0) {
         snprintf(d->err, sizeof(d->err), "нет соединения с %.60s:%u", d->u.host, d->u.port);
         return;
     }
-    d->peer_i = at;
-    d->peer_from_res = from_res;
     /* 3. TLS. */
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     set_timeo(fd, deadline);
@@ -334,7 +401,7 @@ static void dial_run(struct dial *d) {
     unsigned char hello[2048];
     size_t hello_n = 0;
     if (reality_build_hello_carry(&cfg, &rst, d->doh ? &car : NULL, hello, sizeof(hello), &hello_n) != 0 ||
-        write_all(fd, hello, hello_n) != 0) {
+        dup_hello_send(fd, hello, hello_n, d->u.frag) != 0) {
         snprintf(d->err, sizeof(d->err), "ClientHello не ушёл");
         close(fd);
         return;
@@ -344,6 +411,9 @@ static void dial_run(struct dial *d) {
     const char *roots = d->ca[0] ? d->ca : (tls_cert_roots ? tls_cert_roots() : NULL);
     struct tls13_auth auth = { .host = d->u.host, .roots = roots };
     int rc = tls13_handshake_auth(t, fd, hello, hello_n, rst.priv, &auth);
+    /* Эфемерный приватный ключ, общий секрет Reality, ключ аутентификатора и ключ ML-KEM нужны только до
+     * конца рукопожатия: дальше их держит лишь стек, и стираем сразу. */
+    steer_wipe(&rst, sizeof(rst));
     if (rc != 0) {
         const char *why = tls13_verify_reason ? tls13_verify_reason() : NULL;
         snprintf(d->err, sizeof(d->err), "рукопожатие TLS с %.50s не удалось (%d%s%.30s)", d->u.host, rc,
@@ -386,7 +456,7 @@ int dial_launch(struct dial *d) {
     int attr_ok = pthread_attr_init(&at) == 0;
     if (attr_ok) {
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&at, 256 * 1024);
+        pthread_attr_setstacksize(&at, thread_stack(256 * 1024));
     }
     pthread_t th;
     int rc = pthread_create(&th, attr_ok ? &at : NULL, dial_thread, d);

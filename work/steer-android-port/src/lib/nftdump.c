@@ -77,10 +77,7 @@ static int nfd_talk(int fd, uint16_t msg, int dump, uint8_t family,
     if (b.overflow) return EMSGSIZE;
     nh->nlmsg_len = (uint32_t)(b.p - b.base);
 
-    struct sockaddr_nl to;
-    memset(&to, 0, sizeof(to));
-    to.nl_family = AF_NETLINK;
-    if (sendto(fd, req, nh->nlmsg_len, 0, (struct sockaddr *)&to, sizeof(to)) < 0) return errno;
+    if (nl_send_kernel(fd, req, nh->nlmsg_len) < 0) return errno;
 
     /* Буфер на вызов, а не статический: вызовы не вкладываются, но на куче он не держит 64 КБ
      * памяти процесса между опросами. */
@@ -89,20 +86,20 @@ static int nfd_talk(int fd, uint16_t msg, int dump, uint8_t family,
     if (!rbuf) return ENOMEM;
     int rc = EIO, intr = 0;
     for (int done = 0; !done; ) {
-        ssize_t n = recv(fd, rbuf, cap, 0);
-        if (n < 0) { if (errno == EINTR) continue; rc = errno; break; }
+        ssize_t n = nl_recv_packet(fd, rbuf, cap);
+        if (n < 0) { rc = errno; break; }
         if (n == 0) break;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; NLMSG_OK(h, (size_t)n);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)rbuf; n > 0 && NLMSG_OK(h, (size_t)n);
              h = NLMSG_NEXT(h, n)) {
             if (h->nlmsg_seq != nh->nlmsg_seq) continue;
             if (h->nlmsg_flags & NLM_F_DUMP_INTR) intr = 1;
             if (h->nlmsg_type == NLMSG_ERROR) {
                 const struct nlmsgerr *e = NLMSG_DATA(h);
-                rc = e->error ? -e->error : 0;
+                rc = h->nlmsg_len < NLMSG_LENGTH(sizeof(*e)) ? EPROTO : -e->error;
                 done = 1;
                 break;
             }
-            if (h->nlmsg_type == NLMSG_DONE) { rc = 0; done = 1; break; }
+            if (h->nlmsg_type == NLMSG_DONE) { rc = nl_done_errno(h); done = 1; break; }
             if (cb) cb(h, arg);
         }
     }
@@ -230,7 +227,7 @@ static void chain_rules_cb(const struct nlmsghdr *h, void *arg) {
     if (!msg_is(h, NFT_MSG_NEWRULE)) return;
     const struct nlattr *tb[NFTA_RULE_MAX + 1];
     msg_attrs(h, tb, NFTA_RULE_MAX);
-    char t[64], ch[64];
+    char t[NFD_NAME], ch[NFD_NAME];
     if (strcmp(nla_cstr(tb[NFTA_RULE_TABLE], t, sizeof(t)), c->table) != 0) return;
     nla_cstr(tb[NFTA_RULE_CHAIN], ch, sizeof(ch));
     size_t k = 0;
@@ -355,42 +352,41 @@ int nfd_chain_exists(uint8_t family, const char *table, const char *chain) {
  * прямо по байтам ответа, без разбора выражений по видам. Правила и цепочки — в порядке дампа (он
  * порядок таблицы).
  *
- * ВСЕ СЕМЕЙСТВА — ЧЕТЫРЬМЯ ОБМЕНАМИ. С 2026-09-28 отпечаток снимается не только на apply, но и на
+ * ЧЕТЫРЬМЯ ОБМЕНАМИ. С 2026-09-28 отпечаток снимается не только на apply, но и на
  * каждом проходе сторожа демона (recon.c, «СВЕРКА НА ПРОХОДЕ СТОРОЖА»), и число обменов с ядром
- * стало ценой прохода. Прежде каждое из трёх семейств (inet, ip, ip6 — у раскладки старого
- * ядра) стоило своего запроса таблицы и трёх дампов, а номер таблицы — ещё одного запроса: до
- * тринадцати обменов. Теперь дамп на вид объекта один на все семейства (nfgen_family =
- * NFPROTO_UNSPEC), а раскладка по семействам — по семейству ответа:
- *   таблицы  — дамп всех таблиц (их на машине единицы): есть ли наши в каждом семействе и номер
- *              таблицы inet;
+ * стало ценой прохода. Дамп на вид объекта один (nfgen_family = NFPROTO_UNSPEC), в отпечаток
+ * идут только объекты таблицы inet (по семейству ответа):
+ *   таблицы  — дамп всех таблиц (их на машине единицы): есть ли наша inet и её номер;
  *   цепочки  — дамп всех цепочек: фильтра по таблице у дампа цепочек в ядре нет, отбор по имени
  *              таблицы — здесь (у fw4 роутера цепочек десятки — это заголовки, килобайты);
  *   наборы   — дамп всех наборов без атрибута таблицы: с NFPROTO_UNSPEC ядро ищет таблицу по
  *              имени И семейству (nft_ctx_init_from_setattr) и отвечает ENOENT, поэтому фильтр
  *              — здесь; ответ — только заголовки;
- *   правила  — дамп с атрибутом таблицы: этот фильтр новое ядро понимает и при NFPROTO_UNSPEC
- *              (на 4.9 его нет вовсе, и отбор всё равно повторяется здесь).
- * Нет наших таблиц ни в одном семействе — остальные три дампа не нужны. Цепочки берутся любые:
+ *   правила  — дамп с атрибутом таблицы (ядро понимает этот фильтр и при NFPROTO_UNSPEC); отбор
+ *              по имени таблицы и семейству всё равно здесь — фильтр не смотрит на семейство.
+ * Нет нашей таблицы — остальные три дампа не нужны. Цепочки берутся любые:
  * имена и хуки не разбираются, так что цепочка на любом хуке (в том числе inet ingress, со своим
  * списком устройств) входит в отпечаток так же, как prerouting_mark. */
 
-/* Номера атрибутов — числами (заголовки тулчейна бывают старше ядра, ABI не меняется). */
-#define NFD_RULE_HANDLE    3
-#define NFD_RULE_POSITION  6
-#define NFD_RULE_PAD       8
-#define NFD_RULE_ID        9
-#define NFD_RULE_POS_ID   10
-#define NFD_RULE_CHAIN_ID 11
-#define NFD_CHAIN_HANDLE   2
-#define NFD_CHAIN_USE      6
-#define NFD_CHAIN_COUNTERS 8
-#define NFD_CHAIN_PAD      9
-#define NFD_CHAIN_ID      11
-#define NFD_SET_ID        10
-#define NFD_SET_PAD       14
-#define NFD_SET_HANDLE    16
-#define NFD_SET_EXPR      17
-#define NFD_SET_EXPRS     18
+/* ЧТО ВХОДИТ — СПИСКОМ, а не «всё, кроме». Раньше в отпечаток шёл каждый атрибут, не названный
+ * в списке исключений (номера объектов, счётчики, заполнение). Ядро 6.15 стало отдавать у набора
+ * число его элементов (NFTA_SET_COUNT, 20) и имя внутреннего устройства набора (NFTA_SET_TYPE,
+ * 19): исключений для них не было, и каждый элемент, который положил резолвер или у которого
+ * вышел срок, менял отпечаток. Сторож видел «расхождение» на пустом месте и заменял таблицу — до
+ * трёх раз за пять минут, без конца. Список разрешённого от этого закрыт: атрибут, которого здесь
+ * нет (в том числе тот, что ядро заведёт завтра), в отпечаток не идёт — новое в ответе ядра может
+ * только не попасть в сверку, но не поднять ложную тревогу.
+ *
+ * Берётся то, что задаёт наш nft -f: у цепочки — таблица, имя, хук, политика, тип, флаги, userdata;
+ * у набора — таблица, имя, флаги, типы и длины ключа и данных, политика, описание (размер, поля
+ * составного ключа), срок, период уборки, userdata, тип объектов; у правила — таблица, цепочка,
+ * выражения (без состояния — fp_exprs), compat, userdata. Номера — числами (заголовки тулчейна
+ * бывают старше ядра, ABI не меняется). */
+#define FP_BIT(n) (1u << (n))
+#define NFD_FP_CHAIN (FP_BIT(1) | FP_BIT(3) | FP_BIT(4) | FP_BIT(5) | FP_BIT(7) | FP_BIT(10) | FP_BIT(12))
+#define NFD_FP_SET   (FP_BIT(1) | FP_BIT(2) | FP_BIT(3) | FP_BIT(4) | FP_BIT(5) | FP_BIT(6) | FP_BIT(7) | \
+                      FP_BIT(8) | FP_BIT(9) | FP_BIT(11) | FP_BIT(12) | FP_BIT(13) | FP_BIT(15))
+#define NFD_FP_RULE  (FP_BIT(1) | FP_BIT(2) | FP_BIT(4) | FP_BIT(5) | FP_BIT(7))
 
 #define NFD_FNV_INIT 14695981039346656037ULL
 
@@ -421,36 +417,27 @@ static void fp_exprs(uint64_t *h, const struct nlattr *list) {
     }
 }
 
-/* Семейства таблиц движка: номер в отпечатке и бит в nfd_tfp.fams. -1 — не наше семейство. */
-static const uint8_t g_tfp_fams[3] = { NFD_INET, NFD_IP, NFD_IP6 };
-
-static int tfp_fam(uint8_t f) {
-    for (int i = 0; i < 3; i++)
-        if (g_tfp_fams[i] == f) return i;
-    return -1;
-}
-
 struct tfp_ctx {
     const char *table;
     uint16_t msg;                   /* NFT_MSG_NEW* объектов этого дампа */
-    uint32_t skip;                  /* маска номеров атрибутов, которые не входят */
-    uint64_t h[3];                  /* по семейству (g_tfp_fams) */
-    unsigned n[3];
+    uint32_t take;                  /* маска номеров атрибутов, которые входят (NFD_FP_*) */
+    uint64_t h;
+    unsigned n;
 };
 
-static void tfp_cb(const struct nlmsghdr *m, void *arg) {
-    struct tfp_ctx *c = arg;
-    if (!msg_is(m, c->msg)) return;
-    int fi = tfp_fam(msg_family(m));
-    if (fi < 0) return;
+/* Свёртка одного объекта (цепочки, набора, правила) по разрешённым атрибутам. 1 — объект таблицы
+ * table семейства inet, свёртка в *out; 0 — не тот вид сообщения, не та таблица, не то семейство. */
+static int fp_object(const struct nlmsghdr *m, uint16_t msg, uint32_t take, const char *table,
+                     uint64_t *out) {
+    if (!msg_is(m, msg) || msg_family(m) != NFD_INET) return 0;
     size_t hl = NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(struct nfgenmsg));
-    if (m->nlmsg_len < hl) return;
-    /* Таблица — первый атрибут у всех трёх видов (NFTA_*_TABLE == 1): фильтр дампа по таблице
-     * старое ядро не понимает, поэтому отбор здесь. */
+    if (m->nlmsg_len < hl) return 0;
+    /* Таблица — первый атрибут у всех трёх видов (NFTA_*_TABLE == 1): у дампа цепочек и наборов
+     * фильтра по таблице нет, поэтому отбор здесь. */
     const struct nlattr *tb[2];
     nfd_parse((const uint8_t *)m + hl, m->nlmsg_len - hl, tb, 1);
-    char t[64];
-    if (!tb[1] || strcmp(nla_cstr(tb[1], t, sizeof(t)), c->table) != 0) return;
+    char t[NFD_NAME];
+    if (!tb[1] || strcmp(nla_cstr(tb[1], t, sizeof(t)), table) != 0) return 0;
     uint64_t h = NFD_FNV_INIT;
     const uint8_t *q = (const uint8_t *)m + hl;
     size_t len = m->nlmsg_len - hl;
@@ -458,8 +445,8 @@ static void tfp_cb(const struct nlmsghdr *m, void *arg) {
         const struct nlattr *a = (const struct nlattr *)q;
         if (a->nla_len < NLA_HDRLEN || a->nla_len > len) break;
         int ty = a->nla_type & NLA_TYPE_MASK;
-        if (ty >= 32 || !(c->skip & (1u << ty))) {
-            if (c->msg == NFT_MSG_NEWRULE && ty == NFTA_RULE_EXPRESSIONS) fp_exprs(&h, a);
+        if (ty < 32 && (take & (1u << ty))) {
+            if (msg == NFT_MSG_NEWRULE && ty == NFTA_RULE_EXPRESSIONS) fp_exprs(&h, a);
             else fp_attr(&h, a);
         }
         size_t al = NLA_ALIGN(a->nla_len);
@@ -467,13 +454,30 @@ static void tfp_cb(const struct nlmsghdr *m, void *arg) {
         q += al;
         len -= al;
     }
-    fp_mix(&c->h[fi], &h, sizeof(h));
-    c->n[fi]++;
+    *out = h;
+    return 1;
+}
+
+static void tfp_cb(const struct nlmsghdr *m, void *arg) {
+    struct tfp_ctx *c = arg;
+    uint64_t h;
+    if (!fp_object(m, c->msg, c->take, c->table, &h)) return;
+    fp_mix(&c->h, &h, sizeof(h));
+    c->n++;
+}
+
+int nfd_fp_msg(const void *nlmsg, size_t len, const char *table, uint64_t *out) {
+    const struct nlmsghdr *m = nlmsg;
+    if (len < NLMSG_HDRLEN || m->nlmsg_len > len) return 0;
+    return fp_object(m, NFT_MSG_NEWCHAIN, NFD_FP_CHAIN, table, out) ||
+           fp_object(m, NFT_MSG_NEWSET, NFD_FP_SET, table, out) ||
+           fp_object(m, NFT_MSG_NEWRULE, NFD_FP_RULE, table, out);
 }
 
 static void tfp_reset(void *arg) {
     struct tfp_ctx *c = arg;
-    for (int i = 0; i < 3; i++) { c->h[i] = NFD_FNV_INIT; c->n[i] = 0; }
+    c->h = NFD_FNV_INIT;
+    c->n = 0;
 }
 
 /* Дамп отпечатка — с повтором прерванного, но без «годится любой снимок», как у nfd_dump:
@@ -501,15 +505,13 @@ struct ttab_ctx {
 
 static void ttab_cb(const struct nlmsghdr *m, void *arg) {
     struct ttab_ctx *c = arg;
-    if (!msg_is(m, NFT_MSG_NEWTABLE)) return;
-    int fi = tfp_fam(msg_family(m));
-    if (fi < 0) return;
+    if (!msg_is(m, NFT_MSG_NEWTABLE) || msg_family(m) != NFD_INET) return;
     const struct nlattr *tb[NFD_TABLE_HANDLE + 1];
     msg_attrs(m, tb, NFD_TABLE_HANDLE);
-    char t[64];
+    char t[NFD_NAME];
     if (strcmp(nla_cstr(tb[NFTA_TABLE_NAME], t, sizeof(t)), c->table) != 0) return;
-    c->fams |= 1u << fi;
-    if (fi == 0) c->handle = nla_be64(tb[NFD_TABLE_HANDLE]);
+    c->fams = 1;
+    c->handle = nla_be64(tb[NFD_TABLE_HANDLE]);
 }
 
 static void ttab_reset(void *arg) {
@@ -537,35 +539,25 @@ int nfd_table_fp(const char *table, struct nfd_tfp *out) {
         return 0;
     }
     /* attr — фильтр дампа по таблице (0 — без него, см. шапку раздела). */
-    static const struct { uint16_t get, add, attr; uint32_t skip; } kinds[3] = {
-        { NFT_MSG_GETCHAIN, NFT_MSG_NEWCHAIN, 0,
-          1u << NFD_CHAIN_HANDLE | 1u << NFD_CHAIN_USE | 1u << NFD_CHAIN_COUNTERS |
-          1u << NFD_CHAIN_PAD | 1u << NFD_CHAIN_ID },
-        { NFT_MSG_GETSET, NFT_MSG_NEWSET, 0,
-          1u << NFD_SET_ID | 1u << NFD_SET_PAD | 1u << NFD_SET_HANDLE | 1u << NFD_SET_EXPR |
-          1u << NFD_SET_EXPRS },
-        { NFT_MSG_GETRULE, NFT_MSG_NEWRULE, NFTA_RULE_TABLE,
-          1u << NFD_RULE_HANDLE | 1u << NFD_RULE_POSITION | 1u << NFD_RULE_PAD |
-          1u << NFD_RULE_ID | 1u << NFD_RULE_POS_ID | 1u << NFD_RULE_CHAIN_ID },
+    static const struct { uint16_t get, add, attr; uint32_t take; } kinds[3] = {
+        { NFT_MSG_GETCHAIN, NFT_MSG_NEWCHAIN, 0, NFD_FP_CHAIN },
+        { NFT_MSG_GETSET, NFT_MSG_NEWSET, 0, NFD_FP_SET },
+        { NFT_MSG_GETRULE, NFT_MSG_NEWRULE, NFTA_RULE_TABLE, NFD_FP_RULE },
     };
     struct tfp_ctx c[3];
     for (int k = 0; k < 3; k++) {
         c[k].table = table;
         c[k].msg = kinds[k].add;
-        c[k].skip = kinds[k].skip;
+        c[k].take = kinds[k].take;
         rc = tfp_dump(fd, kinds[k].get, kinds[k].attr, table, &c[k]);
         if (rc != 0 && rc != ENOENT) { close(fd); return -1; }
     }
     close(fd);
-    /* По семейству: есть ли таблица, затем три вида объектов — число и свёртка. */
-    for (int f = 0; f < 3; f++) {
-        if (!(tt.fams & (1u << f))) continue;
-        fp_mix(&h, &g_tfp_fams[f], 1);
-        for (int k = 0; k < 3; k++) {
-            fp_mix(&h, &k, sizeof(k));
-            fp_mix(&h, &c[k].n[f], sizeof(c[k].n[f]));
-            fp_mix(&h, &c[k].h[f], sizeof(c[k].h[f]));
-        }
+    /* Три вида объектов — число и свёртка. */
+    for (int k = 0; k < 3; k++) {
+        fp_mix(&h, &k, sizeof(k));
+        fp_mix(&h, &c[k].n, sizeof(c[k].n));
+        fp_mix(&h, &c[k].h, sizeof(c[k].h));
     }
     out->fp = h;
     out->handle = tt.handle;
@@ -590,7 +582,7 @@ static void sets_list_cb(const struct nlmsghdr *m, void *arg) {
     if (!msg_is(m, NFT_MSG_NEWSET)) return;
     const struct nlattr *tb[NFTA_SET_MAX + 1];
     msg_attrs(m, tb, NFTA_SET_MAX);
-    char t[64];
+    char t[NFD_NAME];
     if (strcmp(nla_cstr(tb[NFTA_SET_TABLE], t, sizeof(t)), c->table) != 0) return;
     struct nfd_set s;
     memset(&s, 0, sizeof(s));
@@ -624,9 +616,8 @@ struct elems_ctx {
 static void elems_list_cb(const struct nlmsghdr *m, void *arg) {
     struct elems_ctx *c = arg;
     if (!msg_is(m, NFT_MSG_NEWSETELEM)) return;
-    /* Номер поколения набора правил (nfgenmsg.res_id: младшие 16 бит base_seq — так отвечает и
-     * 4.9, проверено на tools/vm49): растёт с каждой транзакцией, в том числе с элементом
-     * резолвера. Разный у ответов одного дампа — посреди дампа кто-то писал. */
+    /* Номер поколения набора правил (nfgenmsg.res_id: младшие 16 бит base_seq): растёт с каждой
+     * транзакцией, в том числе с элементом резолвера. Разный у ответов одного дампа — посреди дампа кто-то писал. */
     uint16_t g = ((const struct nfgenmsg *)NLMSG_DATA(m))->res_id;
     if (!c->msgs++) c->gen = g;
     else if (g != c->gen) c->gen_moved = 1;
@@ -683,69 +674,11 @@ int nfd_set_elems(uint8_t family, const char *table, const char *set, nfd_elem_f
     return rc;
 }
 
-/* ---- redirect на порт ---------------------------------------------------------------------- */
-
 /* Регистр выражения — в номер 32-битной ячейки (NFT_REG_1..4 — по четыре ячейки). -1 — не данные. */
 static int reg_slot(uint32_t r) {
     if (r >= NFT_REG_1 && r <= NFT_REG_4) return (int)(r - NFT_REG_1) * 4;
     if (r >= NFD_REG32_00 && r < NFD_REG32_00 + 16) return (int)(r - NFD_REG32_00);
     return -1;
-}
-
-struct redir_ctx {
-    const char *table;
-    uint16_t port_be;
-    int found;
-};
-
-static void redir_cb(const struct nlmsghdr *h, void *arg) {
-    struct redir_ctx *c = arg;
-    if (c->found || !msg_is(h, NFT_MSG_NEWRULE)) return;
-    const struct nlattr *tb[NFTA_RULE_MAX + 1];
-    msg_attrs(h, tb, NFTA_RULE_MAX);
-    char t[64];
-    if (strcmp(nla_cstr(tb[NFTA_RULE_TABLE], t, sizeof(t)), c->table) != 0 ||
-        !tb[NFTA_RULE_EXPRESSIONS])
-        return;
-    /* Порт — в регистре, куда его положило immediate перед redir. */
-    int have[16] = {0};
-    uint16_t val[16] = {0};
-    const struct nlattr *e;
-    NLA_FOR_EACH(e, tb[NFTA_RULE_EXPRESSIONS]) {
-        const struct nlattr *et[NFTA_EXPR_MAX + 1];
-        nfd_nested(e, et, NFTA_EXPR_MAX);
-        char name[32];
-        nla_cstr(et[NFTA_EXPR_NAME], name, sizeof(name));
-        if (!et[NFTA_EXPR_DATA]) continue;
-        if (!strcmp(name, "immediate")) {
-            const struct nlattr *it[NFTA_IMMEDIATE_MAX + 1];
-            nfd_nested(et[NFTA_EXPR_DATA], it, NFTA_IMMEDIATE_MAX);
-            int s = reg_slot(nla_be32(it[NFTA_IMMEDIATE_DREG]));
-            if (s < 0 || !it[NFTA_IMMEDIATE_DATA]) continue;
-            const struct nlattr *dt[NFTA_DATA_MAX + 1];
-            nfd_nested(it[NFTA_IMMEDIATE_DATA], dt, NFTA_DATA_MAX);
-            if (!dt[NFTA_DATA_VALUE] || nla_size(dt[NFTA_DATA_VALUE]) < 2) continue;
-            memcpy(&val[s], nla_ptr(dt[NFTA_DATA_VALUE]), 2);
-            have[s] = 1;
-        } else if (!strcmp(name, "redir")) {
-            const struct nlattr *rt[NFTA_REDIR_MAX + 1];
-            nfd_nested(et[NFTA_EXPR_DATA], rt, NFTA_REDIR_MAX);
-            if (!rt[NFTA_REDIR_REG_PROTO_MIN]) continue;
-            int s = reg_slot(nla_be32(rt[NFTA_REDIR_REG_PROTO_MIN]));
-            if (s >= 0 && have[s] && val[s] == c->port_be) c->found = 1;
-        }
-    }
-}
-
-int nfd_has_redirect(uint8_t family, const char *table, uint16_t port) {
-    int fd = nfd_open();
-    if (fd < 0) return 0;
-    struct redir_ctx c = { table, htons(port), 0 };
-    int rc = nfd_talk(fd, NFT_MSG_GETRULE, 1, family, NFTA_RULE_TABLE, table, 0, NULL,
-                      redir_cb, &c);
-    close(fd);
-    (void)rc;
-    return c.found;
 }
 
 /* ---- набор правил текстом ------------------------------------------------------------------ *
@@ -789,16 +722,16 @@ static void sb_printf(struct sbuf *s, const char *fmt, ...) {
 }
 
 struct rs_elem {
-    uint8_t key[16];
+    uint8_t key[NFD_DATA_MAX];
     uint8_t klen;
     int verdict;          /* у карты вердиктов: 1 — есть */
     int32_t vcode;
-    char vchain[64];
+    char vchain[NFD_NAME];
 };
 
 struct rs_set {
     uint8_t fam;
-    char table[64], name[64], comment[128];
+    char table[NFD_NAME], name[NFD_NAME], comment[128];
     uint32_t flags;
     struct rs_elem *el;
     size_t el_n, el_cap;
@@ -806,13 +739,13 @@ struct rs_set {
 
 struct rs_obj {           /* таблица, цепочка или flowtable */
     uint8_t fam;
-    char table[64], name[64];
+    char table[NFD_NAME], name[NFD_NAME];
     char *head;           /* строки заголовка (тип, хук, устройства, комментарий), malloc */
 };
 
 struct rs_rule {
     uint8_t fam;
-    char table[64], chain[64];
+    char table[NFD_NAME], chain[NFD_NAME];
     char *text;
 };
 
@@ -1021,7 +954,7 @@ static void flowtables_cb(const struct nlmsghdr *h, void *arg) {
  * ради fw_check (src/daemon/fwcheck.c): fw4 пишет masquerade зоны двумя правилами — `meta nfproto
  * ipv4 masquerade` (masq) и `meta nfproto ipv6 masquerade` (masq6), — и проверка NAT по семействам
  * (шаг 8 выпуска 1.10) без этого слова в тексте от ядра засчитала бы masq6 за IPv4, как раньше. */
-enum rk { RK_NONE, RK_IFNAME, RK_IFINDEX, RK_CTSTATE, RK_CTSTATUS, RK_NFPROTO };
+enum rk { RK_NONE, RK_IFNAME, RK_IFINDEX, RK_CTSTATE, RK_CTSTATUS, RK_NFPROTO, RK_CTMARK };
 
 struct rctx {
     struct rs *r;
@@ -1143,6 +1076,7 @@ static void expr_ct(struct rctx *c, const struct nlattr *data) {
     switch (nla_be32(t[NFTA_CT_KEY])) {
     case NFT_CT_STATE: c->kind[sl] = RK_CTSTATE; put_word(c->s, "ct state"); break;
     case NFT_CT_STATUS: c->kind[sl] = RK_CTSTATUS; put_word(c->s, "ct status"); break;
+    case NFT_CT_MARK: c->kind[sl] = RK_CTMARK; break;
     default: c->kind[sl] = RK_NONE; break;
     }
 }
@@ -1156,6 +1090,23 @@ static void expr_bitwise(struct rctx *c, const struct nlattr *data) {
     enum rk k = sr >= 0 ? c->kind[sr] : RK_NONE;
     c->kind[dr] = k;
     c->masked[dr] = 0;
+    if (k == RK_CTMARK) {
+        /* Только непосредственная AND-маска без XOR; не путать со сдвигом
+         * или записанным в регистр значением другого выражения. */
+        c->kind[dr] = RK_NONE;
+        if (nla_be32(t[NFTA_BITWISE_OP]) != NFT_BITWISE_BOOL ||
+            nla_be32(t[NFTA_BITWISE_LEN]) != 4 ||
+            !t[NFTA_BITWISE_MASK] || !t[NFTA_BITWISE_XOR]) return;
+        const struct nlattr *mask[NFTA_DATA_MAX + 1], *xor[NFTA_DATA_MAX + 1];
+        nfd_nested(t[NFTA_BITWISE_MASK], mask, NFTA_DATA_MAX);
+        nfd_nested(t[NFTA_BITWISE_XOR], xor, NFTA_DATA_MAX);
+        if (!mask[NFTA_DATA_VALUE] || nla_size(mask[NFTA_DATA_VALUE]) != 4 ||
+            !xor[NFTA_DATA_VALUE] || nla_size(xor[NFTA_DATA_VALUE]) != 4 ||
+            nla_be32(xor[NFTA_DATA_VALUE])) return;
+        memcpy(&c->mask[dr], nla_ptr(mask[NFTA_DATA_VALUE]), 4);
+        c->kind[dr] = RK_CTMARK;
+        c->masked[dr] = 1;
+    }
     if ((k == RK_CTSTATE || k == RK_CTSTATUS) && t[NFTA_BITWISE_MASK]) {
         const struct nlattr *dt[NFTA_DATA_MAX + 1];
         nfd_nested(t[NFTA_BITWISE_MASK], dt, NFTA_DATA_MAX);
@@ -1177,6 +1128,16 @@ static void expr_cmp(struct rctx *c, const struct nlattr *data) {
     const uint8_t *d = nla_ptr(dt[NFTA_DATA_VALUE]);
     size_t l = nla_size(dt[NFTA_DATA_VALUE]);
     uint32_t op = nla_be32(t[NFTA_CMP_OP]);
+    if (c->kind[sl] == RK_CTMARK) {
+        if (c->masked[sl] && l == 4 && op == NFT_CMP_EQ) {
+            uint32_t value;
+            char cmp[64];
+            memcpy(&value, d, 4);
+            snprintf(cmp, sizeof(cmp), "ct mark & 0x%08x == 0x%08x", c->mask[sl], value);
+            put_word(c->s, cmp);
+        }
+        return;
+    }
     /* `ct state established,related`: маска, затем «не ноль» — печатаются биты маски. */
     if (c->masked[sl] && l >= 4) {
         uint32_t v;
@@ -1190,7 +1151,7 @@ static void expr_cmp(struct rctx *c, const struct nlattr *data) {
 static void expr_lookup(struct rctx *c, const struct nlattr *data) {
     const struct nlattr *t[NFTA_LOOKUP_MAX + 1];
     nfd_nested(data, t, NFTA_LOOKUP_MAX);
-    char name[64];
+    char name[NFD_NAME];
     nla_cstr(t[NFTA_LOOKUP_SET], name, sizeof(name));
     int sl = reg_slot(nla_be32(t[NFTA_LOOKUP_SREG]));
     enum rk k = sl >= 0 ? c->kind[sl] : RK_NONE;
@@ -1241,7 +1202,7 @@ static void expr_immediate(struct rctx *c, const struct nlattr *data) {
     if (!dt[NFTA_DATA_VERDICT]) return;
     const struct nlattr *vt[NFTA_VERDICT_MAX + 1];
     nfd_nested(dt[NFTA_DATA_VERDICT], vt, NFTA_VERDICT_MAX);
-    char chain[64];
+    char chain[NFD_NAME];
     put_verdict(c->s, (int32_t)nla_be32(vt[NFTA_VERDICT_CODE]),
                 nla_cstr(vt[NFTA_VERDICT_CHAIN], chain, sizeof(chain)));
 }
@@ -1281,6 +1242,7 @@ static void expr_one(struct rctx *c, const char *name, const struct nlattr *data
     else if (!strcmp(name, "reject")) put_word(c->s, "reject");
     else if (!strcmp(name, "notrack")) put_word(c->s, "notrack");
     else if (!strcmp(name, "queue")) put_word(c->s, "queue");
+    else if (!strcmp(name, "flow_offload")) put_word(c->s, "flow offload");
     else if (!strcmp(name, "nat")) {
         const struct nlattr *t[NFTA_NAT_MAX + 1];
         nfd_nested(data, t, NFTA_NAT_MAX);
