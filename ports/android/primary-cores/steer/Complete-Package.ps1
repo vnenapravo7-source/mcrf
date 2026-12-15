@@ -2,9 +2,9 @@ param([Parameter(Mandatory)][string]$NativeStage)
 $ErrorActionPreference = 'Stop'
 $stage = (Resolve-Path $NativeStage).Path
 $receipt = Get-Content "$stage/receipt.json" -Raw | ConvertFrom-Json -AsHashtable
-if (!$receipt.sourceStable -or $receipt.revision -cne '0f6b85d652f8573f3c3eacde0e709a0b8d12a154' -or
+if (!$receipt.sourceStable -or $receipt.revision -cne '753856f966fe71325fc85a1d2f9c852dbb02b249' -or
     $receipt.state -cnotin 'COMPILED_STEER_FIXTURE_PENDING','COMPILED_STEER_FIXTURE_VERIFIED') {
-    throw 'Expected a Steer 2.5.0 native build'
+    throw 'Expected a Steer 2.5.1 native build'
 }
 $base = (Resolve-Path "$stage/..").Path
 if ((Get-FileHash "$base/SOURCE_MANIFEST.json").Hash.ToLowerInvariant() -cne $receipt.sourceManifestSha256) {

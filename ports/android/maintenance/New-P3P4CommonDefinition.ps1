@@ -52,7 +52,7 @@ Add-Step 'csqtt25-source' 'transports/swg/csqtt25/Prepare-P3AbiSource.ps1' sourc
 Add-Step 'csqtt25-host' 'transports/swg/csqtt25/Invoke-P3HostChecks.ps1' host @('csqtt25') @{PreparedSource=(Stage 'csqtt25-source')} 'P3_CS25_HOST' @('PASS_P3_CS25_ABI_HOST')
 Add-Step 'csqtt25-native' 'transports/swg/csqtt25/Build-P3AbiNative.ps1' native @('csqtt25') @{PreparedSource=(Stage 'csqtt25-source');HostEvidence=(Stage 'csqtt25-host' '/receipt.json')} 'P3_CS25_NATIVE' @('COMPILED_NOT_EXECUTED')
 # This historical AAR pipeline consumes the supplied retained primary stage.
-# The separate Steer 2.5.0 APK is built by primary-cores/steer/Complete-Package.ps1.
+# The separate Steer 2.5.1 APK is built by primary-cores/steer/Complete-Package.ps1.
 Add-Step 'protocols-source' 'transports/protocols/Prepare-Source.ps1' source @('protocols') @{Upstream='D:/MCRF/Projects/MCRF/work/android-upstream/sing-box-lx-mcrf-clash-20261014'} 'P3_PROTOCOLS_SOURCE' @('SOURCE_PREPARED_NOT_COMPILED')
 Add-Step 'protocols-source-go126' 'transports/protocols/Advance-PreparedSource.ps1' source @('protocols') @{PreparedSource=(Stage 'protocols-source')} 'P3_PROTOCOLS_SOURCE' @('SOURCE_PREPARED_NOT_COMPILED')
 Add-Step 'protocols-notices' 'transports/protocols/Prepare-CronetNotices.ps1' source @('protocols') @{Upstream='D:/MCRF/Builds/Android/p3-cronet-notices-upstream-6b0998567c6e4e5eb21007df24826365'} 'P3_CRONET_ORIGINAL_NOTICE_SUPERSET' @('SOURCE_NOTICE_SUPERSET_PREPARED')

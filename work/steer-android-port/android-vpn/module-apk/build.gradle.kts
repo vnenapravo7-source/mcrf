@@ -28,8 +28,8 @@ android {
         applicationId = "org.mcrf.engines.steer"
         minSdk = 29
         targetSdk = 34
-        versionCode = 19
-        versionName = "2.5.0-module-dev.19"
+        versionCode = 20
+        versionName = "2.5.1-module-dev.20"
         buildConfigField("String", "CORE_CAPABILITIES", groovy.json.JsonOutput.toJson(file("../core/src/main/assets/steer-capabilities.json").readText()))
     }
     buildFeatures { buildConfig = true }

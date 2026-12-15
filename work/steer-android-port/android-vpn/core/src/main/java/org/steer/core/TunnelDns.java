@@ -31,7 +31,7 @@ public final class TunnelDns implements AutoCloseable,SteerCore.DualStackFlowRou
     private final SocketOwnerLookup socketOwners;
     private final ProxyCallerRegistry proxyCallers;
     private volatile RuleDnsUpstream globalUpstream;
-    private long next=0xc6130001L;
+    private long next=DnsControlRoutes.ALIAS_BASE+1;
     private static final class Mapping {long fake,real,expires;int action;String domain;}
     private boolean expired4(Mapping mapping,long now){return config.globalDnsPlan!=null?now>=mapping.expires:now>mapping.expires;}
     private synchronized Mapping record4(String name,String domain,long real,int action,long expires,long now)throws IOException{
@@ -338,7 +338,7 @@ public final class TunnelDns implements AutoCloseable,SteerCore.DualStackFlowRou
             if((ip&0xfffffff0L)==0x0a590000L||(dnsControls!=null&&DnsControlRoutes.reserved(ip)))throw new IOException("Internal proxy target rejected");
             synchronized(this){
                 if(closed)throw new IOException("DNS closed");
-                if((ip&0xffff0000L)==0xc6130000L){
+                if(DnsControlRoutes.alias4(ip)){
                     // A client can legitimately pass an alias obtained from
                     // our DNS. Preserve its DOMAIN policy, not raw-IP policy.
                     // Unknown/expired aliases never become routable literals.
@@ -401,7 +401,7 @@ public final class TunnelDns implements AutoCloseable,SteerCore.DualStackFlowRou
             if(q.type!=1)return DnsWire.reply(query,0,null,0);
             DnsWire.Answer answer=DnsWire.answer(query,selectedUpstream(q.name,query,cancellation));checkDns(cancellation);
             if(answer.rcode!=0||answer.ipv4==0)return DnsWire.reply(query,answer.rcode,null,0);
-            if((answer.ipv4&0xffff0000L)==0xc6130000L||(answer.ipv4&0xfffffff0L)==0x0a590000L||(dnsControls!=null&&DnsControlRoutes.reserved(answer.ipv4)))throw new IOException("Upstream returned reserved internal address");
+            if(DnsControlRoutes.alias4(answer.ipv4)||(answer.ipv4&0xfffffff0L)==0x0a590000L||(dnsControls!=null&&DnsControlRoutes.reserved(answer.ipv4)))throw new IOException("Upstream returned reserved internal address");
             int action=config.policy.dnsAction(q.name,answer.ipv4);
             if(action==DomainPolicy.BLOCK)return DnsWire.reply(query,5,null,0);
             synchronized(this) {
@@ -454,7 +454,7 @@ public final class TunnelDns implements AutoCloseable,SteerCore.DualStackFlowRou
         if(config.policy.requiresOwner()||config.policy.requiresFlow())return 3L<<32; // no tuple/owner, no policy guess
         Mapping m=addresses.get(ip);
         if(m!=null)return !expired4(m,android.os.SystemClock.elapsedRealtime())?((long)m.action<<32)|m.real:(3L<<32);
-        if((ip&0xffff0000L)==0xc6130000L)return 3L<<32;
+        if(DnsControlRoutes.alias4(ip))return 3L<<32;
         return ((long)config.policy.action(null,ip)<<32)|ip;
     }
     @Override public byte[] routeFlow6(byte[] address) {
@@ -525,7 +525,7 @@ public final class TunnelDns implements AutoCloseable,SteerCore.DualStackFlowRou
             int action=original==null?config.policy.actionForOwner(mapping.domain,mapping.real,packages):config.policy.actionForFlow(mapping.domain,mapping.real,original,packages);
             return ((long)action<<32)|mapping.real;
         }
-        if((ip&0xffff0000L)==0xc6130000L)return 3L<<32;
+        if(DnsControlRoutes.alias4(ip))return 3L<<32;
         int action=original==null?config.policy.actionForOwner(null,ip,packages):config.policy.actionForFlow(null,ip,original,packages);
         return ((long)action<<32)|ip;
     }

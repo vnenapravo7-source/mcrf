@@ -14,7 +14,9 @@ static inline int host_dns_control_rewrite(const struct flow_key *key){
 /* Android-only routing adapter; no changes to upstream protocol dialers. */
 struct host_router {
     struct dialer inner;
-    atomic_uint_fast64_t *blocked;
+    atomic_bool stop;
+    atomic_uint_fast64_t tx, rx, blocked;
+    int (*protect)(void *host,int fd);
     void *host;
     /* Host-order IPv4. High word: 1 proxy, 2 direct, 3 deny; low word: real IP. */
     uint64_t (*route)(void *host, uint32_t ip);
@@ -31,5 +33,6 @@ struct host_router {
     uint32_t upstream_dns;
     unsigned dns_port;
 };
-extern const struct dialer_ops host_dialer;
+/* Install once, before stack_run_fd starts its workers. */
+struct dialer host_routed_dialer(struct host_router *router);
 int host_route_filter(void *ctx,const struct flow_key *key,int udp);

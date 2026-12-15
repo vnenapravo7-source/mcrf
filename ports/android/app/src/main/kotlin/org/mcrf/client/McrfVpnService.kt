@@ -3767,8 +3767,7 @@ class McrfVpnService : ClientPrimaryHostPlatform() {
         val validation=server.validate(entry.original,settings,Engine.Mode.VPN)
         require(validation.supported) {
             when(validation.code) {
-                "HYSTERIA2_UNSUPPORTED" -> "Этот модуль Steer не поддерживает Hysteria 2. Выберите другой движок."
-                "VPN_UDP_REQUIRED" -> "Для VPN в Steer нужен узел с поддержкой UDP. HTTP, HTTPS и SOCKS4 не подходят."
+                "VPN_UDP_REQUIRED" -> "Узел не передаёт UDP. Выберите DoH или DoT для общего DNS и правил DNS через прокси."
                 else -> "Steer не поддерживает параметры выбранного сервера (${validation.code} · ${validation.field}). Профиль не изменён."
             }
         }

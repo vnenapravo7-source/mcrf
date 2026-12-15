@@ -13,8 +13,8 @@ function Save($Value,[string]$Path){[IO.File]::WriteAllText($Path,($Value|Conver
 $taskPreparedRoot=(Resolve-Path -LiteralPath $PreparedSource).Path.Replace([char]92,[char]47)
 $taskPrepared=Get-Content "$taskPreparedRoot/receipt.json" -Raw|ConvertFrom-Json
 if($taskPrepared.state -cne 'SOURCE_PREPARED_NOT_COMPILED' -or
-   $taskPrepared.revision -cne '0f6b85d652f8573f3c3eacde0e709a0b8d12a154' -or
-   $taskPrepared.manifestSha256 -cne (Hash "$taskPreparedRoot/SOURCE_MANIFEST.json")){throw 'Frozen Steer v2.5.0 source required'}
+   $taskPrepared.revision -cne '753856f966fe71325fc85a1d2f9c852dbb02b249' -or
+   $taskPrepared.manifestSha256 -cne (Hash "$taskPreparedRoot/SOURCE_MANIFEST.json")){throw 'Frozen Steer v2.5.1 source required'}
 $taskManifest=@(Get-Content "$taskPreparedRoot/SOURCE_MANIFEST.json" -Raw|ConvertFrom-Json)
 function Assert-Source{
  foreach($taskRow in $taskManifest){
@@ -29,7 +29,7 @@ $taskScratch="$taskPreparedRoot/cxx"
 New-Item -ItemType Directory -Path $taskStage,$taskScratch|Out-Null
 $taskReceipt=@{state='BUILDING';kind='steer';revision=$taskPrepared.revision;sourceStable=$false;
  sourceManifestSha256=$taskPrepared.manifestSha256;preparedSource=$taskPreparedRoot;artifacts=@();fixtures=@();cases=@();nativeExecuted=$false;apkBuilt=$false}
-$tests=@('ip6_packet_test','host_probe_policy_test','host_route_relay_test','host_routing_test','host_api_test','host_tcp_test','host_udp_stack_test','host_dualstack_flow_test','host_dualstack_wire_test')
+$tests=@('ip6_packet_test','host_probe_policy_test','host_route_relay_test','host_routing_test','host_api_test','host_inloop_test','host_dualstack_flow_test','host_dualstack_wire_test')
 Save $taskReceipt "$taskStage/receipt.json"
 try{
  foreach($taskAbi in @('arm64-v8a','x86_64')){

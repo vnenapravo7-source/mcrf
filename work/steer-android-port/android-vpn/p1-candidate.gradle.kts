@@ -28,7 +28,7 @@ if(p2Candidate){
 @Suppress("UNCHECKED_CAST")
 val capabilities = (groovy.json.JsonSlurper().parse(file("core/src/main/assets/steer-capabilities.json")) as Map<String, Any>).toMutableMap()
 capabilities.putAll(mapOf(
-    "port_version" to "2.5.0-p1-candidate.6", "mcrf_snapshot_model" to 2,
+    "port_version" to "2.5.1-p1-candidate.6", "mcrf_snapshot_model" to 2,
     "ipv6" to "capture_v6_native", "ipv4_compatibility" to "managed_dns_a_only",
     "local_proxy" to "authenticated_http_socks_vpn", "local_proxy_flow" to "observed_control_request",
     "per_app_routing" to "original_socket_uid", "per_flow_routing" to "original_socket_tuple",
@@ -36,7 +36,7 @@ capabilities.putAll(mapOf(
     "preset_rules" to "owned_srs_address", "geo_rules" to "owned_pinned_geo",
     "candidate_only" to true, "runtime_accepted" to false
 ))
-if(p2Candidate)capabilities.putAll(mapOf("port_version" to "2.5.0-p2-candidate.$candidateCode",
+if(p2Candidate)capabilities.putAll(mapOf("port_version" to "2.5.1-p2-candidate.$candidateCode",
     "independent_probe" to "native_https_204_parallel_fresh_worker_v1",
     "route_backend" to "native_protocol_internal_socks_1"))
 capabilities["unsupported"] = (capabilities.getValue("unsupported") as List<*>).filterNot { it in setOf("per_rule_dns", "mixed_local_proxy") }

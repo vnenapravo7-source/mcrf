@@ -17,15 +17,20 @@
 #include "quic.h"
 #include "sublink.h"
 #include "hostdial.h"
-#include "host_tun.h"
+#include "hy2dial.h"
+#include "hy2conn.h"
 #include "probe.h"
 #include "route_relay.h"
 #include "route_slots.h"
-static struct host_tun vpn;
+static struct host_router vpn;
+
+/* Standalone Android workers have no daemon watchdog. */
+void hy2_watch_seen(int rc) { (void)rc; }
 
 JNIEXPORT void JNICALL Java_org_steer_core_SteerCore_stopTunnel(JNIEnv *env,jclass cls){
     (void)env;(void)cls;
     atomic_store(&vpn.stop,1);
+    stack_nodes_changed();
 }
 
 JNIEXPORT jint JNICALL Java_org_steer_core_SteerCore_verifyTlsNative(JNIEnv *env,jclass cls,jstring hostname,jstring ipv4,jstring state) {
@@ -49,33 +54,53 @@ JNIEXPORT jint JNICALL Java_org_steer_core_SteerCore_verifyTlsNative(JNIEnv *env
     return rc;
 }
 
-struct endpoint { struct vless_node vl; struct px_node px; int proxy; };
+struct endpoint {
+    enum { VLESS, PROXY, HY2 } kind;
+    union { struct vless_node vl; struct px_node px; struct hy2_node hy; };
+};
 static int endpoint_parse(const char *url, struct endpoint *e) {
     memset(e,0,sizeof(*e));
     if(!strncmp(url,"vless://",8))return vless_parse_url(url,&e->vl);
-    e->proxy=1;
+    if(!strncmp(url,"hy2://",6)||!strncmp(url,"hysteria2://",12)){
+        e->kind=HY2;
+        return hy2_parse_url(url,&e->hy);
+    }
+    e->kind=PROXY;
     return px_parse_url(url,&e->px,0);
 }
-static struct vless_node *endpoint_node(struct endpoint *e) {return e->proxy?&e->px.vn:&e->vl;}
-static void bind_node(struct vless_node *node,const char *address){
+static struct vless_node *endpoint_node(struct endpoint *e) {return e->kind==PROXY?&e->px.vn:&e->vl;}
+static void bind_node(struct endpoint *e,const char *address){
+    if(e->kind==HY2){
+        if(!e->hy.sni[0])memcpy(e->hy.sni,e->hy.host,sizeof(e->hy.sni));
+        snprintf(e->hy.host,sizeof(e->hy.host),"%s",address);
+        return;
+    }
+    struct vless_node *node=endpoint_node(e);
     if(strcmp(node->security,"reality") && !node->sni[0])
         snprintf(node->sni,sizeof(node->sni),"%s",node->host);
     snprintf(node->host,sizeof(node->host),"%s",address);
 }
 static struct dialer endpoint_dialer(const struct endpoint *e,int silence){
+    if(e->kind==HY2)return (struct dialer){.ops=&hy2_dialer,.ctx=&e->hy,.silence_s=silence};
     return (struct dialer){
-        .ops=e->proxy?px_dialer_for(e->px.proto):&vless_dialer,
-        .ctx=e->proxy?(const void *)&e->px:(const void *)&e->vl,
+        .ops=e->kind==PROXY?px_dialer_for(e->px.proto):&vless_dialer,
+        .ctx=e->kind==PROXY?(const void *)&e->px:(const void *)&e->vl,
         .silence_s=silence
     };
 }
 struct blocked {struct host_router *router;unsigned count;struct {uint32_t network,mask;} rules[128];};
-static int blocked_flow(void *arg,const struct flow_key *key,int udp) {
+static int check_flow(void *arg,const struct flow_key *key,int udp) {
     const struct blocked *b=arg;
     if(key->v6)return b->router?host_route_filter(b->router,key,udp):-1;
     uint32_t address=ntohl(key->dst);
     for(unsigned i=0;i<b->count;i++)if((address & b->rules[i].mask)==b->rules[i].network)return -1;
     return b->router?host_route_filter(b->router,key,udp):0;
+}
+static int blocked_flow(void *arg,const struct flow_key *key,int udp) {
+    if(atomic_load(&vpn.stop))return -1;
+    if(!check_flow(arg,key,udp))return 0;
+    atomic_fetch_add(&vpn.blocked,1);
+    return -1;
 }
 static int load_blocked(JNIEnv *env,jobjectArray rows,struct blocked *b) {
     memset(b,0,sizeof(*b));if(!rows)return -1;
@@ -210,7 +235,7 @@ JNIEXPORT jlong JNICALL Java_org_steer_core_SteerCore_probeNative(JNIEnv *env,jc
     if(inet_pton(AF_INET,values[2],&key.dst)==1){key.src=htonl(0x0a590002u);}
     else if(inet_pton(AF_INET6,values[2],key.dst6)==1){key.v6=1;key.src6[0]=0xfd;key.src6[15]=2;}
     else goto fail;
-    bind_node(endpoint_node(endpoint),values[1]);
+    bind_node(endpoint,values[1]);
     (*env)->GetJavaVM(env,&owner->vm);
     owner->service=(*env)->NewGlobalRef(env,protector);
     jclass cls=(*env)->GetObjectClass(env,protector);
@@ -222,7 +247,8 @@ JNIEXPORT jlong JNICALL Java_org_steer_core_SteerCore_probeNative(JNIEnv *env,jc
     // Multiplexer callbacks/node paths may outlive this invocation, exactly as
     // in runNative. Their one-use fresh-worker owner must remain alive until
     // main observes actual worker death; never clear these hooks on a timeout.
-    if(native.ops)
+    /* Standalone probes and relays have no stack worker for loop callbacks. */
+    if(native.ops && !(native.ops->caps & DC_INLOOP))
         result=(jlong)steer_https_probe(&native,&key,values[3],values[4],timeout);
     goto release;
 fail:
@@ -249,7 +275,7 @@ JNIEXPORT jboolean JNICALL Java_org_steer_core_SteerCore_prepareRouteNative(JNIE
     struct in_addr pinned;
     if(endpoint_parse(values[0],&backend->endpoint)||inet_pton(AF_INET,values[1],&pinned)!=1||strlen(values[2])>4096)goto fail_route;
     backend->directory=strdup(values[2]);if(!backend->directory)goto fail_route;
-    bind_node(endpoint_node(&backend->endpoint),values[1]);
+    bind_node(&backend->endpoint,values[1]);
     if((*env)->GetJavaVM(env,&backend->owner.vm)!=JNI_OK)goto fail_route;
     backend->owner.service=(*env)->NewGlobalRef(env,protector);
     jclass type=(*env)->GetObjectClass(env,protector);
@@ -258,7 +284,8 @@ JNIEXPORT jboolean JNICALL Java_org_steer_core_SteerCore_prepareRouteNative(JNIE
     atomic_init(&backend->channel_mask,0);
     plat_select("android");steer_set_state_dir(backend->directory);
     transport_set_socket_prepare(protect_socket,&backend->owner);qc_set_socket_prepare(protect_socket,&backend->owner);
-    backend->started=endpoint_dialer(&backend->endpoint,120).ops!=NULL;
+    const struct dialer_ops *ops=endpoint_dialer(&backend->endpoint,120).ops;
+    backend->started=ops && !(ops->caps & DC_INLOOP);
     atomic_store(&route_backend,backend);result=backend->started?JNI_TRUE:JNI_FALSE;goto release_route;
 fail_route:
     if(backend->owner.service)(*env)->DeleteGlobalRef(env,backend->owner.service);
@@ -313,7 +340,7 @@ JNIEXPORT jstring JNICALL Java_org_steer_core_SteerCore_serverHost(JNIEnv *env,j
     struct endpoint endpoint;
     int rc=endpoint_parse(text,&endpoint);
     (*env)->ReleaseStringUTFChars(env,url,text);
-    return rc?NULL:(*env)->NewStringUTF(env,endpoint_node(&endpoint)->host);
+    return rc?NULL:(*env)->NewStringUTF(env,endpoint.kind==HY2?endpoint.hy.host:endpoint_node(&endpoint)->host);
 }
 JNIEXPORT jint JNICALL Java_org_steer_core_SteerCore_nativeRouterSchema(JNIEnv *env,jclass self){
     (void)env;(void)self;return 2;
@@ -332,13 +359,12 @@ JNIEXPORT jint JNICALL Java_org_steer_core_SteerCore_runNative(JNIEnv *env,jclas
     int rc=endpoint_parse(text,&endpoint);
     (*env)->ReleaseStringUTFChars(env,url,text);
     if(rc) return 2;
-    struct vless_node *node=endpoint_node(&endpoint);
     const char *address=(*env)->GetStringUTFChars(env,ip,NULL);
     if(!address) return 2;
     struct in_addr parsed;
     rc=inet_pton(AF_INET,address,&parsed);
     if(rc==1) {
-        bind_node(node,address);
+        bind_node(&endpoint,address);
     }
     (*env)->ReleaseStringUTFChars(env,ip,address);
     if(rc!=1) return 2;
@@ -401,25 +427,24 @@ JNIEXPORT jint JNICALL Java_org_steer_core_SteerCore_runNative(JNIEnv *env,jclas
     }
     transport_set_socket_prepare(protect_socket,&h);
     qc_set_socket_prepare(protect_socket,&h);
-    vpn.dialer=endpoint_dialer(&endpoint,30);
-    if(!vpn.dialer.ops)return 2;
+    vpn.inner=endpoint_dialer(&endpoint,30);
+    if(!vpn.inner.ops || atomic_load(&vpn.stop))return 2;
+    if(endpoint.kind==HY2 && hy2c_init(&endpoint.hy))return 2;
+    vpn.host=&h;
+    vpn.protect=protect_socket;
     if(router){
-        static struct host_router routing;
-        routing.inner=vpn.dialer;
-        routing.host=&h;
-        routing.dns_port=(unsigned)dnsPort;
-        routing.upstream_dns=dnsAddress.s_addr;
-        routing.route=route_flow;
-        if(h.route6)routing.route6=route_flow6;
-        if(h.route_port)routing.route_port=route_flow_port;
-        if(h.route_owned)routing.route_owned=route_owned_flow;
-        if(h.flow_result)routing.flow_result=proxy_flow_result;
-        routing.blocked=&vpn.blocked;
-        blocked.router=&routing;
-        vpn.dialer.ops=&host_dialer;
-        vpn.dialer.ctx=&routing;
+        vpn.dns_port=(unsigned)dnsPort;
+        vpn.upstream_dns=dnsAddress.s_addr;
+        vpn.route=route_flow;
+        if(h.route6)vpn.route6=route_flow6;
+        if(h.route_port)vpn.route_port=route_flow_port;
+        if(h.route_owned)vpn.route_owned=route_owned_flow;
+        if(h.flow_result)vpn.flow_result=proxy_flow_result;
+        blocked.router=&vpn;
     }
-    vpn.filter=blocked_flow;
-    vpn.context=&blocked;
-    return host_tun_run(&vpn,fd);
+    static struct dialer dialer;
+    dialer=host_routed_dialer(&vpn);
+    const struct tun_out out={.device="android-vpn",.name="vpn"};
+    stack_set_flow_filter(blocked_flow,&blocked);
+    return stack_run_fd(&out,&dialer,fd,NULL,NULL);
 }

@@ -215,7 +215,7 @@ def main():
                 native_rows.append({'abi': abi, 'library':library, 'sha256': sha(binary), 'elf16KiB': True})
         fixtures = []
         for abi in abis:
-            for name in (('host_probe_policy_test','host_probe_tls_test','host_route_relay_test') if priority==2 else ('ip6_packet_test', 'host_tcp_test', 'host_routing_test', 'host_dualstack_flow_test', 'host_dualstack_wire_test')):
+            for name in (('host_probe_policy_test','host_probe_tls_test','host_route_relay_test') if priority==2 else ('ip6_packet_test', 'host_inloop_test', 'host_routing_test', 'host_dualstack_flow_test', 'host_dualstack_wire_test')):
                 candidates = []
                 for folder in (frozen / 'cxx', frozen_project / 'core/build/intermediates/cxx'):
                     if folder.exists():
@@ -261,7 +261,7 @@ def main():
             if sha(frozen / relative) != row['sha256'] or sha(root / relative) != row['sha256']:
                 raise RuntimeError('Canonical/frozen source changed during compilation')
         descriptor = {'spi': 1, 'api': 2, 'entry': 'org.mcrf.engines.steer.SteerEngine', 'versionCode': candidate_code,
-                      'moduleVersion': f'2.5.0-p{priority}-candidate.{candidate_code}', 'abis': abis, 'sourceRepository': 'https://github.com/splify2/steer',
+                      'moduleVersion': f'2.5.1-p{priority}-candidate.{candidate_code}', 'abis': abis, 'sourceRepository': 'https://github.com/splify2/steer',
                       'sourceVersion': f'whole-p{priority}-working-tree', 'sourceSha256': sha(delivery / 'source.zip'),
                       'artifacts': [record(target / name) for name in ('runtime.aar', 'adapter.aar')],
                       'licenses': [record(path) for path in sorted(notices.iterdir())], 'bundledDependencies': origins,

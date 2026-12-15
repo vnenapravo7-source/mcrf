@@ -9,6 +9,10 @@ import java.util.function.Predicate;
  * Codes4/5 mean proxy/direct DNS port53, exposed locally as5353 to avoid the
  * ordinary TUN port53 capture loop. Only the native owner rewrites that port. */
 public final class DnsControlRoutes implements AutoCloseable {
+    // Steer consumes 198.18.0.0/15 before the TCP flow filter. Keep
+    // Android aliases outside it so UID lookup sees the original tuple.
+    static final long ALIAS_BASE=0x0a5a0000L; // 10.90.0.0/16
+    static boolean alias4(long ip){return (ip&0xffff0000L)==ALIAS_BASE;}
     private static final long PREFIX=0x0a590400L,MASK=0xfffffc00L;
     private static final byte[] PREFIX6={(byte)0xfd,(byte)0xfe,(byte)0xdc,(byte)0xba,(byte)0x98,0x76,(byte)0xdd,0x53,0,0,0,0,0,0,0,0};
     public static final class Endpoint {
@@ -59,7 +63,7 @@ public final class DnsControlRoutes implements AutoCloseable {
         }
         Ipv4Routes.Prefix prefix=Ipv4Routes.parse(ipv4+"/32");long ip=prefix.network;
         if(ip==0||ip==0xffffffffL||(ip&0xf0000000L)==0xe0000000L)throw new IllegalArgumentException("Unicast DNS upstream required");
-        if(reserved(ip)||(ip&0xffff0000L)==0xc6130000L||(ip&0xfffffff0L)==0x0a590000L)
+        if(reserved(ip)||alias4(ip)||(ip&0xfffffff0L)==0x0a590000L)
             throw new IllegalArgumentException("Upstream returned internal DNS control address");
         String key=Long.toHexString(ip)+":"+port+":"+action+":"+dns53;
         Entry entry=names.get(key);if(entry!=null)return entry.alias;

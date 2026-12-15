@@ -2,8 +2,8 @@ param([string]$CodecArchives, [string]$BuildRoot = [IO.Path]::GetTempPath())
 $ErrorActionPreference = 'Stop'
 $port = (Resolve-Path "$PSScriptRoot/../../../../work/steer-android-port").Path
 $pin = Get-Content "$port/UPSTREAM_BASE.json" -Raw | ConvertFrom-Json
-if ($pin.tag -cne 'v2.5.0' -or $pin.revision -cne '0f6b85d652f8573f3c3eacde0e709a0b8d12a154' -or
-    $pin.tree -cne '7efb67fd54ad04ac89b29d3d974f10fafe9b5063' -or $pin.integrationMode -cne 'unmodified') {
+if ($pin.tag -cne 'v2.5.1' -or $pin.revision -cne '753856f966fe71325fc85a1d2f9c852dbb02b249' -or
+    $pin.tree -cne 'e5e1b49cd61629171beb07cb8aac7d29db20dfaf' -or $pin.integrationMode -cne 'unmodified') {
     throw 'Unexpected Steer base'
 }
 # Do not resolve the Steer tag in the unrelated MCRF Git object database.

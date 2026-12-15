@@ -1,8 +1,8 @@
 {
-  "port_version": "2.5.0",
+  "port_version": "2.5.1",
   "api_version": 2,
-  "upstream_version": "2.5.0",
-  "upstream_base": "0f6b85d652f8573f3c3eacde0e709a0b8d12a154",
+  "upstream_version": "2.5.1",
+  "upstream_base": "753856f966fe71325fc85a1d2f9c852dbb02b249",
   "abis": [
     "arm64-v8a",
     "x86_64"
@@ -16,7 +16,11 @@
     "trojan",
     "shadowsocks",
     "socks5",
-    "vmess"
+    "vmess",
+    "hysteria2",
+    "http",
+    "https",
+    "socks4"
   ],
   "vless_transports": [
     "tcp",
@@ -58,11 +62,10 @@
     "naiveproxy",
     "ssh",
     "zapret",
-    "byedpi",
-    "hysteria2"
+    "byedpi"
   ],
   "managed_dns_limits": {
-    "fake_pool": "198.19.0.0/16",
+    "fake_pool": "10.90.0.0/16",
     "mapping_capacity": 32768,
     "mapping_reuse": "never_within_process",
     "ipv6": "owned_AAAA_aliases",

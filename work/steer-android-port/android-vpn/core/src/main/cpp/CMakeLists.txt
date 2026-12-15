@@ -6,10 +6,11 @@ endif()
 set(CMAKE_C_STANDARD 11)
 get_filename_component(STEER "${CMAKE_CURRENT_LIST_DIR}/../../../../.." ABSOLUTE)
 set(TESTS "${STEER}/android-vpn/tests")
+set(HY2 "${STEER}/src/proto/hysteria2")
 set(TUN "${STEER}/src/tunnel")
 # Soong's inventory supplies the core and its include directories.
 set(SOURCES)
-set(INCLUDES "${CMAKE_CURRENT_LIST_DIR}" "${STEER}/src/proto/proxy" "${STEER}/src/proto/quic")
+set(INCLUDES "${HY2}" "${CMAKE_CURRENT_LIST_DIR}" "${STEER}/src/proto/proxy" "${STEER}/src/proto/quic")
 file(STRINGS "${STEER}/Android.bp" BP_LINES REGEX "^[ ]*\"src/.*[.]c\"")
 foreach(LINE IN LISTS BP_LINES)
     string(REGEX MATCH "src/[^\"]+[.]c" SOURCE "${LINE}")
@@ -40,35 +41,41 @@ endfunction()
 host_test(ip6_packet_test ip6_packet_test.c ip6_packet.c)
 host_test(host_probe_policy_test "${TESTS}/host_probe_policy_test.c")
 host_test(host_route_relay_test "${TESTS}/host_route_relay_test.c" route_relay.c)
-host_test(host_routing_test "${TESTS}/host_routing_test.c" hostdial.c)
+host_test(host_routing_test "${TESTS}/host_routing_test.c" hostdial.c "${TUN}/stack.c")
 host_test(host_api_test "${TESTS}/host_api_test.c" "${TUN}/tun.c" "${STEER}/src/proto/transport/trdial.c"
     "${STEER}/src/platform/platform.c" "${STEER}/src/platform/android.c" "${STEER}/src/platform/openwrt.c" "${STEER}/src/profile/profile.c")
-host_test(host_tcp_test "${TESTS}/host_tcp_test.c" host_tun.c hostdial.c route_relay.c
-    "${TUN}/tun.c" "${TUN}/rtx.c" "${TUN}/stack.c"
-    "${STEER}/src/proto/proxy/pxsocks.c" "${STEER}/src/proto/proxy/pxwire.c"
-    "${STEER}/src/proto/proxy/pxdial.c" "${STEER}/src/proto/transport/trdial.c"
-    "${STEER}/src/proto/transport/trvenc.c" "${STEER}/src/proto/transport/trupgrade.c"
-    "${STEER}/src/proto/tls/tls13.c" "${STEER}/src/proto/tls/h2.c"
-    "${STEER}/src/proto/transport/transport.c" "${STEER}/src/platform/platform.c"
-    "${STEER}/src/platform/android.c" "${STEER}/src/platform/openwrt.c" "${STEER}/src/profile/profile.c")
-target_compile_definitions(host_tcp_test PRIVATE STEER_HSDL_TEST)
-host_test(host_udp_stack_test "${TESTS}/host_udp_stack_test.c" host_stack.c host_tun.c route_relay.c hostdial.c
-    "${TUN}/tun.c" "${TUN}/rtx.c" "${TUN}/stack.c" "${STEER}/src/lib/run.c"
+if(NOT ANDROID)
+    # Upstream fixtures use /tmp, fork and Linux resource limits.
+    host_test(hosttcpmatch "${STEER}/tests/hosttcpmatch.c" "${TUN}/stack.c" "${TUN}/tun.c" "${TUN}/rtx.c")
+    target_compile_definitions(hosttcpmatch PRIVATE STEER_HOSTTCP_TEST)
+    set_tests_properties(hosttcpmatch PROPERTIES TIMEOUT 95)
+    set(YAML "${STEER}/src/third_party/libyaml")
+    host_test(hy2match "${STEER}/tests/hy2match.c" "${HY2}/hy2wire.c" "${HY2}/hy2sub.c"
+        "${YAML}/api.c" "${YAML}/reader.c" "${YAML}/scanner.c" "${YAML}/parser.c")
+    target_compile_definitions(hy2match PRIVATE HAVE_CONFIG_H)
+    target_link_options(hy2match PRIVATE -Wl,--wrap=ftell)
+    host_test(hy2connmatch "${STEER}/tests/hy2connmatch.c" "${HY2}/hy2conn.c" "${HY2}/hy2wire.c")
+    target_compile_definitions(hy2connmatch PRIVATE STEER_HY2_CONN_TEST)
+    set(UPSTREAM_TESTS hosttcpmatch hy2match hy2connmatch)
+endif()
+host_test(host_inloop_test "${TESTS}/host_inloop_test.c" hostdial.c
+    "${TUN}/stack.c" "${TUN}/tun.c" "${TUN}/rtx.c" "${STEER}/src/lib/run.c"
     "${STEER}/src/platform/platform.c" "${STEER}/src/platform/android.c" "${STEER}/src/platform/openwrt.c"
     "${STEER}/src/profile/profile.c")
 host_test(host_dualstack_flow_test "${TESTS}/host_dualstack_flow_test.c" "${TUN}/tun.c" ip6_packet.c)
 host_test(host_dualstack_wire_test "${TESTS}/host_dualstack_wire_test.c"
     "${STEER}/src/proto/vless/vless_proto.c" "${STEER}/src/proto/proxy/pxwire.c")
 add_custom_target(host_tests DEPENDS host_dualstack_flow_test host_dualstack_wire_test
-    host_udp_stack_test ip6_packet_test host_probe_policy_test host_route_relay_test
-    host_routing_test host_api_test host_tcp_test)
+    ${UPSTREAM_TESTS} ip6_packet_test host_probe_policy_test host_route_relay_test
+    host_routing_test host_inloop_test host_api_test)
 option(STEER_TEST_LOCAL_IO "Use local read/write test doubles for restricted hosts" OFF)
 if(STEER_TEST_LOCAL_IO AND NOT ANDROID)
-    foreach(T host_route_relay_test host_routing_test host_tcp_test host_udp_stack_test)
+    foreach(T host_route_relay_test host_routing_test host_inloop_test)
         target_sources(${T} PRIVATE "${TESTS}/local_io.c")
         target_compile_definitions(${T} PRIVATE STEER_TEST_LOCAL_IO)
         target_link_options(${T} PRIVATE -Wl,--wrap=socketpair,--wrap=getsockopt,--wrap=getsockname,--wrap=send,--wrap=recv)
     endforeach()
+    target_link_options(host_inloop_test PRIVATE -Wl,--wrap=socket,--wrap=connect)
     target_compile_definitions(host_api_test PRIVATE STEER_TEST_LOCAL_IO)
 endif()
 option(STEER_HOST_ONLY "Offline wrapper tests without JNI or external libraries" OFF)
@@ -120,10 +127,12 @@ foreach(LINE IN LISTS WOLF_LINES)
     string(REGEX MATCH "[^\"]+[.]c" SOURCE "${LINE}")
     list(APPEND WOLF_FILES "${wolfssl_SOURCE_DIR}/${SOURCE}")
 endforeach()
-add_library(steer_vpn SHARED bridge.c hostdial.c host_tun.c host_stack.c probe.c route_relay.c ${SOURCES} ${WOLF_FILES})
+add_library(steer_vpn SHARED bridge.c hostdial.c probe.c route_relay.c
+    "${HY2}/hy2sub.c" "${HY2}/hy2wire.c" "${HY2}/hy2dial.c" "${HY2}/hy2conn.c"
+    ${SOURCES} ${WOLF_FILES})
 target_include_directories(steer_vpn PRIVATE ${INCLUDES} "${STEER}/build/wolfssl" "${wolfssl_SOURCE_DIR}" ${NG_INCLUDES})
 target_compile_definitions(steer_vpn PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS
-    STEER_DEFAULT_PLATFORM=android STEER_VERSION="2.5.0")
+    STEER_DEFAULT_PLATFORM=android STEER_VERSION="2.5.1")
 target_compile_options(steer_vpn PRIVATE -O2 -ffunction-sections -fdata-sections -fvisibility=hidden)
 target_link_options(steer_vpn PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--no-undefined)
 target_link_libraries(steer_vpn PRIVATE ngtcp2_android Threads::Threads dl m)
@@ -142,7 +151,7 @@ add_executable(host_probe_tls_test EXCLUDE_FROM_ALL "${TESTS}/host_probe_tls_tes
     probe.c ${PROBE_SOURCES} ${WOLF_FILES})
 target_include_directories(host_probe_tls_test PRIVATE ${INCLUDES} "${STEER}/build/wolfssl" "${wolfssl_SOURCE_DIR}" ${NG_INCLUDES})
 target_compile_definitions(host_probe_tls_test PRIVATE HAVE_CONFIG_H NGTCP2_STATICLIB WOLFSSL_USER_SETTINGS
-    STEER_DEFAULT_PLATFORM=android STEER_VERSION="2.5.0")
+    STEER_DEFAULT_PLATFORM=android STEER_VERSION="2.5.1")
 target_compile_options(host_probe_tls_test PRIVATE -UNDEBUG -O2 -ffunction-sections -fdata-sections)
 target_link_options(host_probe_tls_test PRIVATE -Wl,--gc-sections)
 target_link_libraries(host_probe_tls_test PRIVATE ngtcp2_android Threads::Threads dl m)

@@ -8,7 +8,7 @@ if($taskStage.Replace([char]92,[char]47) -notmatch '/steer-[a-f0-9]{12}/native$'
 if((& $Adb -s $EmulatorSerial shell getprop ro.kernel.qemu).Trim() -cne '1' -or (& $Adb -s $EmulatorSerial shell getprop ro.product.cpu.abi).Trim() -cne 'x86_64'){throw 'Never run the source fixture on the user phone'}
 $taskReceipt=Get-Content "$taskStage/receipt.json" -Raw|ConvertFrom-Json -AsHashtable
 if($taskReceipt.kind -cne 'steer' -or !$taskReceipt.sourceStable -or $taskReceipt.state -cnotin @('COMPILED_STEER_FIXTURE_PENDING','STEER_FIXTURE_FAILED_RETAINED','COMPILED_STEER_FIXTURE_VERIFIED')){throw 'Exact compiled Steer fixture required'}
-$taskRequired=@('ip6_packet_test','host_probe_policy_test','host_route_relay_test','host_routing_test','host_api_test','host_tcp_test','host_udp_stack_test','host_dualstack_flow_test','host_dualstack_wire_test')
+$taskRequired=@('ip6_packet_test','host_probe_policy_test','host_route_relay_test','host_routing_test','host_api_test','host_inloop_test','host_dualstack_flow_test','host_dualstack_wire_test')
 $taskPassed=@($taskReceipt.cases);$taskCases=@($taskRequired|Where-Object {$_ -cnotin $taskPassed})
 if(!$taskCases.Count){Write-Output 'STEER_CASES_RETAINED_NO_REPLAY';return}
 $taskRemote="/data/local/tmp/mcrf-steer-tests-$([guid]::NewGuid().ToString('N'))"

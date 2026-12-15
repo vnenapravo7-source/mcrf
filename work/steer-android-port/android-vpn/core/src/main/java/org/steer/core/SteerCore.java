@@ -5,7 +5,7 @@ package org.steer.core;
 public final class SteerCore {
     static { System.loadLibrary("steer_vpn"); }
     public static final int API_VERSION=2;
-    public static final String PORT_VERSION="2.5.0";
+    public static final String PORT_VERSION="2.5.1";
     public static final int TUN_MTU=1500;
     public interface SocketProtector { boolean protectSocket(int fd); }
     public interface FlowRouter { long routeFlow(int ipv4); }
@@ -80,7 +80,7 @@ public final class SteerCore {
     private static native int runNative(String url,String dialIPv4,String stateDir,int fd,SocketProtector protector,String[] blockedIpv4,FlowRouter router,int dnsPort,String upstreamDns);
     /** tx payload, rx payload, rejected new-flow attempts (may include retried SYNs). */
     public static native long[] counters();
-    /** Stop packet intake. Only host-observed worker death completes teardown. */
+    /** Reject new flows and mark active sessions stale. Only host-observed worker death completes teardown. */
     public static native void stopTunnel();
     public static int run(String url,String dialIPv4,String stateDir,int fd,SocketProtector protector) {
         return run(url,dialIPv4,stateDir,fd,protector,new String[0]);

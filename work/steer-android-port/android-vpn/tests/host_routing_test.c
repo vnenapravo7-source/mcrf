@@ -35,7 +35,7 @@ static int owned_route(void *ctx,const struct flow_key *original,struct flow_key
 static int connect_mock(const void *ctx,void *p,int timeout){(void)ctx;(void)p;(void)timeout;return connect_failure?-1:0;}
 
 static void readiness_mock(void *ctx,const struct flow_key *key,int ready){(void)ctx;observed_original=*key;readiness_events++;last_ready=ready;}
-static uint64_t route(void *ctx,uint32_t ip){(void)ctx;if(ip==0xc6130001)return (1ULL<<32)|0xc6120001;if(ip==0xc6130002)return (2ULL<<32)|0x7f000001;return 3ULL<<32;}
+static uint64_t route(void *ctx,uint32_t ip){(void)ctx;if(ip==0x0a5a0001)return (1ULL<<32)|0xc6120001;if(ip==0x0a5a0002)return (2ULL<<32)|0x7f000001;return 3ULL<<32;}
 static uint64_t route_port(void *ctx,uint32_t ip,unsigned port,unsigned protocol){
     if((ip&0xfffffc00u)==0x0a590400u){
         if(port!=5353||(protocol!=6&&protocol!=17))return 3ULL<<32;
@@ -57,17 +57,17 @@ static int send_mock(const void *ctx,void *p,const struct flow_key *key,int udp,
 int main(void){
     struct dialer_ops mock={.sess_size=4,.clear=clear_mock,.close=close_mock,.flow_open=open_mock,.dgram_frame=frame_mock,.send=send_mock,.connect=connect_mock};
     struct host_router r={.inner={.ops=&mock},.route=route,.dns_port=12345,.upstream_dns=htonl(0x01010101)};
-    const struct dialer_ops *ops=&host_dialer;void *s=calloc(1,ops->sess_size);assert(s);
+    const struct dialer_ops *ops=host_routed_dialer(&r).ops;void *s=calloc(1,ops->sess_size);assert(s);
     assert(!(ops->caps&DC_PRECONNECT));
-    struct flow_key key={.dst=htonl(0xc6130001),.dport=443};ops->clear(s);assert(!ops->flow_open(&r,s,&key,1));
+    struct flow_key key={.dst=htonl(0x0a5a0001),.dport=443};ops->clear(s);assert(!ops->flow_open(&r,s,&key,1));
     assert(host_route_filter(&r,&key,1)==0);
-    assert(opened.dst==htonl(0xc6120001)&&opened.dport==443);assert(key.dst==htonl(0xc6130001));
+    assert(opened.dst==htonl(0xc6120001)&&opened.dport==443);assert(key.dst==htonl(0x0a5a0001));
     unsigned char bytes[]={0,3,1,2,3,0,3,4,5,6};
     assert(ops->send(&r,s,&key,1,bytes,sizeof(bytes))==SEND_OK&&datagrams==2);
     datagrams=0;again_at=2;assert(ops->send(&r,s,&key,1,bytes,sizeof(bytes))==SEND_FATAL);
-    ops->close(s);ops->clear(s);key.dst=htonl(0xc6139999);assert(host_route_filter(&r,&key,0)!=0);assert(ops->flow_open(&r,s,&key,0)!=0);ops->close(s);
+    ops->close(s);ops->clear(s);key.dst=htonl(0x0a5a9999);assert(host_route_filter(&r,&key,0)!=0);assert(ops->flow_open(&r,s,&key,0)!=0);ops->close(s);
     ops->clear(s);key.dst=htonl(0x0a590003);key.dport=5353;assert(!ops->flow_open(&r,s,&key,1));assert(opened.dst==htonl(0x01010101)&&opened.dport==53);ops->close(s);
-    ops->clear(s);key.dst=htonl(0xc6130002);key.dport=80;assert(!ops->flow_open(&r,s,&key,0));assert(ops->fd(s)==-1);ops->close(s);
+    ops->clear(s);key.dst=htonl(0x0a5a0002);key.dport=80;assert(!ops->flow_open(&r,s,&key,0));assert(ops->fd(s)==-1);ops->close(s);
     r.route_port=route_port;key=(struct flow_key){.dst=htonl(0x0a590401),.dport=5353,.proto=17};
     assert(host_route_filter(&r,&key,1)==0);ops->clear(s);assert(!ops->flow_open(&r,s,&key,1));
     assert(opened.dst==htonl(0xc0000235)&&opened.dport==53);ops->close(s);
@@ -85,7 +85,7 @@ int main(void){
     ops->clear(s);key.dst6[15]=2;assert(!ops->flow_open(&r,s,&key,0));
     assert(ops->connect(&r,s,2)!=0&&dial6_calls==1&&direct6[0]==0x20&&direct6[15]==9);ops->close(s);
     ops->clear(s);key.dst6[15]=3;assert(host_route_filter(&r,&key,0)!=0);assert(ops->flow_open(&r,s,&key,0)!=0);ops->close(s);
-    r.flow_result=readiness_mock;key=(struct flow_key){.dst=htonl(0xc6130001),.sport=44001,.dport=443,.proto=6};
+    r.flow_result=readiness_mock;key=(struct flow_key){.dst=htonl(0x0a5a0001),.sport=44001,.dport=443,.proto=6};
     ops->clear(s);assert(!ops->flow_open(&r,s,&key,0)&&readiness_events==0);
     assert(!ops->connect(&r,s,2)&&readiness_events==0); /* local SYN-ACK/transport alone not ready */
     assert(ops->send(&r,s,&key,0,NULL,0)==SEND_OK&&readiness_events==1&&last_ready==1);
@@ -96,7 +96,7 @@ int main(void){
     assert(ops->connect(&r,s,2)!=0&&readiness_events==2&&last_ready==0);
     ops->close(s);assert(readiness_events==2);
     int pair[2];assert(socketpair(AF_UNIX,SOCK_DGRAM,0,pair)==0);owned_udp=pair[0];
-    ops->clear(s);key=(struct flow_key){.dst=htonl(0xc6130002),.dport=9000,.proto=17};
+    ops->clear(s);key=(struct flow_key){.dst=htonl(0x0a5a0002),.dport=9000,.proto=17};
     assert(!ops->flow_open(&r,s,&key,1)&&!ops->connect(&r,s,2));
     unsigned char zero_frame[2]={0,0},block[16];
     assert(ops->send(&r,s,&key,1,zero_frame,2)==SEND_OK);
@@ -106,17 +106,17 @@ int main(void){
     assert(ops->read(s,block,sizeof(block),&received,&got)==0&&got==0); /* EAGAIN is NOT another datagram */
     ops->close(s);close(pair[0]);close(pair[1]);owned_udp=-1;
     r.route_owned=owned_route;owner_action=3;
-    key=(struct flow_key){.dst=htonl(0xc6130001),.src=htonl(0x0a590002),.sport=50123,.dport=443,.proto=6};
+    key=(struct flow_key){.dst=htonl(0x0a5a0001),.src=htonl(0x0a590002),.sport=50123,.dport=443,.proto=6};
     ops->clear(s);assert(host_route_filter(&r,&key,0)==0&&ops->flow_open(&r,s,&key,0)!=0);
     assert(owner_calls==1&&owner_original.dst==key.dst&&owner_original.src==key.src&&owner_original.sport==50123);ops->close(s);
     owner_action=1;ops->clear(s);assert(!ops->flow_open(&r,s,&key,0));
-    assert(opened.dst==htonl(0xc000024d)&&opened.src==key.src&&opened.sport==key.sport&&key.dst==htonl(0xc6130001));ops->close(s);
+    assert(opened.dst==htonl(0xc000024d)&&opened.src==key.src&&opened.sport==key.sport&&key.dst==htonl(0x0a5a0001));ops->close(s);
     key=(struct flow_key){.v6=1,.sport=50124,.dport=443,.proto=6};key.src6[0]=0xfd;key.src6[15]=19;key.dst6[0]=0xfd;key.dst6[15]=71;
     ops->clear(s);assert(!ops->flow_open(&r,s,&key,0)&&opened.v6);
     assert(!memcmp(owner_original.src6,key.src6,16)&&!memcmp(owner_original.dst6,key.dst6,16));
     assert(opened.dst6[0]==0x20&&opened.dst6[15]==55&&opened.sport==50124);ops->close(s);
     owner_action=2;ops->clear(s);assert(!ops->flow_open(&r,s,&key,0));assert(ops->connect(&r,s,2)!=0&&direct6[15]==55);ops->close(s);
-    owner_action=4;key=(struct flow_key){.dst=htonl(0xc6130001),.sport=50125,.dport=5353,.proto=17};
+    owner_action=4;key=(struct flow_key){.dst=htonl(0x0a5a0001),.sport=50125,.dport=5353,.proto=17};
     ops->clear(s);assert(ops->flow_open(&r,s,&key,1)!=0);ops->close(s); /* arbitrary destinations cannot request DNS port rewrite */
     key.dst=htonl(0x0a590401);key.src=htonl(0x0a590002);
     ops->clear(s);assert(!ops->flow_open(&r,s,&key,1));

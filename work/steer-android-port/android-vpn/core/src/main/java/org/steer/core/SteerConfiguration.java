@@ -54,11 +54,6 @@ public final class SteerConfiguration implements AutoCloseable {
         ipv4OnlyDns=version==2&&json.optBoolean("ipv4_only_dns",false);
         if(json.has("dns_ipv6")&&(!ipv6||json.has("dns_ipv4")||json.has("doh_url")||json.has("dot_url")))throw new IllegalArgumentException("One explicitly captured IPv6 DNS transport required");
         url=json.getString("url");
-        if(url.startsWith("hy2://")||url.startsWith("hysteria2://"))
-            throw new McrfPreparation.Unsupported("HYSTERIA2_UNSUPPORTED",
-                "В модуле Steer 2.5.0 нет поддержки Hysteria 2. Выберите другой движок.");
-        if(url.startsWith("http://")||url.startsWith("https://")||url.startsWith("socks4"))
-            throw new McrfPreparation.Unsupported("VPN_UDP_REQUIRED","Для VPN и DNS в Steer нужен узел с поддержкой UDP.");
         if(SteerCore.serverHost(url)==null)throw new IllegalArgumentException("Unsupported server profile");
         dnsIpv4=json.optString("dns_ipv4","1.1.1.1");Ipv4Routes.parse(dnsIpv4+"/32");
         dohUrl=json.has("doh_url")?json.getString("doh_url"):null;
@@ -137,6 +132,17 @@ public final class SteerConfiguration implements AutoCloseable {
         ruleDnsPolicy.requireBound(upstreams.keySet());
         if(!upstreams.keySet().equals(ruleDnsPolicy.requiredTags()))throw new IllegalArgumentException("Unreferenced DNS upstream");
         ruleDnsUpstreams=Collections.unmodifiableMap(upstreams);
+        // Local port 53 terminates in TunnelDns. Only a UDP upstream routed
+        // through the selected node needs UDP support from that node.
+        if(url.startsWith("http://")||url.startsWith("https://")||url.startsWith("socks4://")||url.startsWith("socks4a://")){
+            boolean requiresUdp=encryptedDnsHost==null;
+            for(Map.Entry<String,DnsUpstreamPlan> entry:upstreams.entrySet()){
+                if(entry.getValue().kind==DnsUpstreamPlan.Kind.UDP &&
+                        ruleDnsPolicy.bindings().get(entry.getKey())==DomainPolicy.PROXY)requiresUdp=true;
+            }
+            if(requiresUdp)throw new McrfPreparation.Unsupported("VPN_UDP_REQUIRED",
+                "Узел не передаёт UDP. Выберите DoH или DoT для общего DNS и правил DNS через прокси.");
+        }
         localProxy=json.has("local_proxy")?new SteerLocalProxy(json.getJSONObject("local_proxy")):null;
     }
     /** Internal version2 owner path. Public module capability/host projection is

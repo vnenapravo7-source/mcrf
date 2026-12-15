@@ -34,7 +34,7 @@ if (providers.gradleProperty("steerP1Candidate").orNull == "true") {
         defaultConfig { externalNativeBuild { cmake {
             arguments += "-DCMAKE_OBJECT_PATH_MAX=180"
             targets += if(providers.gradleProperty("steerP2Candidate").orNull=="true")listOf("host_probe_policy_test","host_probe_tls_test","host_route_relay_test")
-                else listOf("ip6_packet_test", "host_tcp_test", "host_routing_test", "host_dualstack_flow_test", "host_dualstack_wire_test")
+                else listOf("ip6_packet_test", "host_inloop_test", "host_routing_test", "host_dualstack_flow_test", "host_dualstack_wire_test")
         } } }
     }
     val generated = layout.buildDirectory.dir("generated/p1-candidate-assets")
