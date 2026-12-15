@@ -26,6 +26,7 @@ class ProbeService : ClientPrimaryHostPlatform() {
     private val diagnosticDeadlines = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var cancelled = false
     @Volatile private var core: ClientPrimaryWorker? = null
+    private val steerWorkers = java.util.concurrent.ConcurrentHashMap.newKeySet<ClientPrimaryWorker>()
     private val generation = AtomicLong(System.nanoTime().coerceAtLeast(1))
     private val running = AtomicBoolean(false)
     @Volatile private var comparisonNetwork: Long? = null
@@ -46,6 +47,7 @@ class ProbeService : ClientPrimaryHostPlatform() {
         cancelled = true
         // Nonblocking: wakes blocking health/start calls; the worker thread awaits death.
         core?.requestStop()
+        steerWorkers.forEach { it.requestStop() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -133,6 +135,16 @@ class ProbeService : ClientPrimaryHostPlatform() {
                     val item = array.getJSONObject(it)
                     item.getString("id") to item.getString("tag").also { tag -> require(tag.isNotEmpty() && tag.length <= 8192) }
                 }
+                val expiresAt = request.optLong("expiresAt", Long.MAX_VALUE)
+                fun started(id: String) {
+                    ensureActive()
+                    if (expiresAt == Long.MAX_VALUE) return
+                    if (SystemClock.elapsedRealtime() >= expiresAt) {
+                        cancelProbe()
+                        throw CancellationException("PROBE_WINDOW_EXPIRED")
+                    }
+                    receiver?.send(2, Bundle().apply { putString("id", id); putBoolean("started", true) })
+                }
                 val ledger = ClientPrimaryProbeResults(servers.map { it.first }) { count, id, delay ->
                     completedAt[id]=SystemClock.elapsedRealtime()
                     receiver?.send(2, Bundle().apply { putInt("completed", count); putString("id", id); putLong("delay", delay) })
@@ -186,6 +198,7 @@ class ProbeService : ClientPrimaryHostPlatform() {
                     return outcome.delayMs ?: -1L
                 }
                 fun measureCarrier(id:String,item:JSONObject,independent:Boolean=false,latency:(NativeCarrier)->Long){
+                    started(id)
                     val startedAt=android.os.SystemClock.elapsedRealtime()
                     var readyAt:Long?=null
                     var requestFinishedAt:Long?=null
@@ -258,7 +271,8 @@ class ProbeService : ClientPrimaryHostPlatform() {
                     moduleSha=request.getString("moduleSha256");probeNetwork=request.getLong("networkHandle")
                     require(request.opt("protectSockets") is Boolean) {"STEER_PROBE_PROTECTION"}
                     val installed=EngineUpdatePrimary.installation(this,"steer")
-                    require(ClientPrimarySelection.steerContract(this).independentProbe&&
+                    val contract = ClientPrimarySelection.steerContract(this)
+                    require(contract.independentProbe&&
                         ClientPrimaryWorkerWire.hashFile(File(installed.sourceDir))==moduleSha&&probeNetwork>0) {"STEER_PROBE_MODULE_IDENTITY"}
                     val profiles=request.getJSONArray("steerProfiles")
                     steerIds=servers.mapNotNull { (id,_) -> id.takeUnless(independentCarriers::containsKey) }.toSet()
@@ -266,19 +280,8 @@ class ProbeService : ClientPrimaryHostPlatform() {
                     val captured=(0 until profiles.length()).map {profiles.getJSONObject(it)}
                     require(captured.map {it.getString("id")}.toSet()==steerIds) {"STEER_PROBE_IDS"}
                     phase = "HTTPS-проверка через Steer"
-                    for(item in captured) {
-                        ensureActive();require(DirectAccessCheck.physical(this)?.networkHandle==probeNetwork) {"STEER_PROBE_NETWORK_CHANGED"}
-                        val profile=item.getString("profile");val host=item.getString("host");val id=item.getString("id")
-                        SteerProbePlan.captured(item)
-                        var delay=-1L
-                        try {delay=withSteerCore(profile,host,url,probeNetwork,request.getBoolean("protectSockets"))}
-                        catch(error:Exception){
-                            diagnostic.set("Steer HTTPS: unavailable")
-                            check(core==null) {"STEER_PROBE_CLEANUP_PENDING"}
-                            if(cancelled||DirectAccessCheck.physical(this)?.networkHandle!=probeNetwork)throw error
-                        }
-                        ensureActive();ledger.record(id,delay)
-                    }
+                    measureSteer(captured, url, probeNetwork, protectSockets, moduleSha, contract.parallelProbe,
+                        ::started, ledger, diagnostic)
                 }else {
                 val preparationStarted = SystemClock.elapsedRealtime()
                 // Probes explicitly require the real installed sing-box, independent of VPN choice.
@@ -298,6 +301,7 @@ class ProbeService : ClientPrimaryHostPlatform() {
 
                 fun measure(primary: ClientPrimaryWorker, id: String, tag: String, stopped: () -> Boolean) {
                     if (cancelled || stopped()) return
+                    started(id)
                     val delay = singBoxHealth(primary, tag, id)
                     if (!cancelled) ledger.record(id, delay)
                 }
@@ -418,34 +422,13 @@ class ProbeService : ClientPrimaryHostPlatform() {
                 // Each probe owns its own transport. Bound simultaneous handshakes
                 // because these profiles can share an account and provider quota.
                 phase = "HTTPS-проверка дополнительных транспортов"
-                val queue=independentCarriers.entries.toList()
-                val next=java.util.concurrent.atomic.AtomicInteger()
-                val carrierJobs=ArrayList<Future<*>>()
-                try {
-                    repeat(minOf(ProbeConcurrency.INDEPENDENT_CARRIERS,queue.size)){
-                        carrierJobs.add(probes.submit {
-                            while(!cancelled){
-                                val (id,item)=queue.getOrNull(next.getAndIncrement())?:break
-                                measureCarrier(id,item,independent=true){carrier->
-                                    CarrierSocksSwitch.probe(carrier,url,ProbeConcurrency.NATIVE_HEALTH_MILLIS,requireSuccessfulHttp=true){stages->
-                                        ClientEvents.record(this,"Замеры",stages)
-                                    }
-                                }
-                            }
-                        })
+                ProbeConcurrency.runQueue(probes, independentCarriers.entries.toList(),
+                    ProbeConcurrency.INDEPENDENT_CARRIERS, { cancelled }) { _, (id, item) ->
+                    measureCarrier(id,item,independent=true){carrier->
+                        CarrierSocksSwitch.probe(carrier,url,ProbeConcurrency.NATIVE_HEALTH_MILLIS,requireSuccessfulHttp=true){stages->
+                            ClientEvents.record(this,"Замеры",stages)
+                        }
                     }
-                }finally{
-                    // Keep the usage lease until every submitted owner has retired,
-                    // including cancellation during submission.
-                    var failure:Exception?=null
-                    var interrupted=Thread.interrupted()
-                    for(job in carrierJobs)while(true){
-                        try {job.get();break}
-                        catch(_:InterruptedException){interrupted=true}
-                        catch(error:Exception){failure=failure?:error;break}
-                    }
-                    if(interrupted)Thread.currentThread().interrupt()
-                    failure?.let {throw it}
                 }
                 completionCode = if (cancelled) 3 else 0
             } catch (error: Exception) {
@@ -542,15 +525,30 @@ class ProbeService : ClientPrimaryHostPlatform() {
 
     private fun ensureActive() { if (cancelled || comparisonRetired()) throw CancellationException("PROBE_CANCELLED") }
 
-    private fun withSteerCore(profile:String,host:String,url:String,network:Long,protectSockets:Boolean):Long {
-        ensureActive();check(core==null) {"STEER_PROBE_PRIMARY_STILL_RUNNING"}
-        val runGeneration=generation.incrementAndGet()
-        var physicalPinned=false
-        val platform=forRun(runGeneration,{cancelled||physicalPinned&&underlying?.networkHandle!=network},
-            {throw IOException("STEER_PROBE_TUN_DISABLED")},{_,_->},protectSockets)
+    private fun measureSteer(items: List<JSONObject>, url: String, network: Long, protectSockets: Boolean,
+                             moduleSha: String, parallel: Boolean, started: (String) -> Unit,
+                             ledger: ClientPrimaryProbeResults, diagnostic: AtomicReference<String>) {
+        ensureActive()
+        check(core == null && steerWorkers.isEmpty()) { "STEER_PROBE_PRIMARY_STILL_RUNNING" }
+        val runGeneration = generation.incrementAndGet()
+        val pinned = AtomicBoolean()
+        val changed = AtomicBoolean()
+        fun retired() = cancelled || changed.get() || pinned.get() && underlying?.networkHandle != network
+        fun checkNetwork() {
+            ensureActive()
+            if (retired() || DirectAccessCheck.physical(this)?.networkHandle != network) {
+                changed.set(true)
+                throw IllegalStateException("STEER_PROBE_NETWORK_CHANGED")
+            }
+        }
+        // forRun retires its predecessor. Share only the physical monitor and DNS
+        // gate, giving every fresh worker its own socket-only platform and generation.
+        val platform = forRun(runGeneration, ::retired, { throw IOException("STEER_PROBE_TUN_DISABLED") },
+            { _, _ -> }, protectSockets)
         try {
-            require(underlying?.networkHandle==network) {"STEER_PROBE_NETWORK_CHANGED"}
-            physicalPinned=true
+            pinned.set(true)
+            checkNetwork()
+            (platform as ClientPrimaryPlatformLifetime).onClose { steerWorkers.forEach { it.requestStop() } }
             fun resolve(name:String,v4:Boolean):String {
                 RouteRules.literal(name)?.let {literal->
                     require(!v4||literal is java.net.Inet4Address) {"STEER_PROBE_IPV4_DIAL"}
@@ -565,17 +563,53 @@ class ProbeService : ClientPrimaryHostPlatform() {
                 }
                 throw IOException("STEER_PROBE_DNS_UNAVAILABLE")
             }
-            val target=SteerProbeSpec(url,"192.0.2.1")
-            val dial=resolve(host,true);val spec=SteerProbeSpec(url,resolve(target.host,false))
-            val primary=try {ClientPrimaryWorker.connect(this,"steer",runGeneration,platform,ClientPrimaryProbeWorkerService::class.java)}
-                catch(pending:ClientPrimaryWorker.CleanupPending){core=pending.worker;throw pending}
-            core=primary;ensureActive()
-            return primary.probeSteer(profile,spec,dial)
-        }finally {
-            check(closePrimary()) {"STEER_PROBE_PRIMARY_CLEANUP"}
+            val target = SteerProbeSpec(url, "192.0.2.1")
+            ProbeConcurrency.runQueue(probes, items, ProbeConcurrency.steerWorkers(parallel), ::retired) { slot, item ->
+                checkNetwork()
+                SteerProbePlan.captured(item)
+                val id = item.getString("id")
+                val component = if (parallel) ClientPrimaryWorkerWire.steerProbeWorkers[slot]
+                    else ClientPrimaryProbeWorkerService::class.java
+                started(id)
+                val delay = try {
+                    val dial = resolve(item.getString("host"), true)
+                    val spec = SteerProbeSpec(url, resolve(target.host, false))
+                    checkNetwork()
+                    val workerGeneration = generation.incrementAndGet()
+                    val child = NativeRoutePlatforms.independentlyPinned(workerGeneration, ::retired) { _, fd ->
+                        platform.protectAndBind(runGeneration, fd)
+                    }.child(slot)
+                    try {
+                        val primary = ClientPrimaryWorker.connect(this, "steer", workerGeneration, child, component, moduleSha)
+                        steerWorkers.add(primary)
+                        try {
+                            checkNetwork() // cancellation could have raced bind/INIT
+                            primary.probeSteer(item.getString("profile"), spec, dial)
+                        } finally {
+                            OptionalCoreRetirement.drain(primary)
+                            steerWorkers.remove(primary)
+                        }
+                    } finally {
+                        OptionalCoreRetirement.drain(child)
+                    }
+                } catch (pending: ClientPrimaryWorker.CleanupPending) {
+                    OptionalCoreRetirement.drain(pending.worker)
+                    throw pending
+                } catch (error: Exception) {
+                    if (retired()) throw error
+                    diagnostic.set("Steer HTTPS: unavailable")
+                    -1L
+                }
+                checkNetwork()
+                ledger.record(id, delay)
+            }
+            checkNetwork()
+            check(steerWorkers.isEmpty()) { "STEER_PROBE_CLEANUP_PENDING" }
+        } finally {
             closePlatform()
         }
     }
+
     private class ProbeStartupTiming {
         var initMillis = 0L
         var envelopeMillis = 0L

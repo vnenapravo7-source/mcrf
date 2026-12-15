@@ -139,6 +139,10 @@ open class ClientPrimaryWorkerService : Service() {
                     command in setOf("INIT","INIT_BS")&&input.containsKey("platform"))){
                 closeReceived(input);fail(receiver,"VALIDATION_WORKER_ROLE");stopWorker();return true
             }
+            if (this@ClientPrimaryWorkerService.javaClass in ClientPrimaryWorkerWire.steerProbeWorkers &&
+                !ClientPrimaryWorkerWire.steerProbeCommand(command)) {
+                closeReceived(input);fail(receiver,"STEER_PROBE_WORKER_ROLE");stopWorker();return true
+            }
             if (ClientPrimaryWorkerWire.isRouteWorker(this@ClientPrimaryWorkerService.javaClass) && command !in setOf("INIT","INIT_PACKET","OPEN_ROUTE","OPEN_PACKET_ROUTE")) {
                 closeReceived(input);fail(receiver,"ROUTE_WORKER_ROLE");stopWorker();return true
             }
@@ -191,6 +195,8 @@ open class ClientPrimaryWorkerService : Service() {
         usage = EngineUpdateGate.acquireUsage(this) ?: throw IllegalStateException("PRIMARY_CORE_UPDATE_BUSY")
         val selected = ClientPrimaryCorePolicy.Core.parse(input.getString("choice").orEmpty())
         check(javaClass!=ClientPrimaryBootstrapWorkerService::class.java||selected==ClientPrimaryCorePolicy.Core.SINGBOX){"BOOTSTRAP_WORKER_ROLE"}
+        check(javaClass !in ClientPrimaryWorkerWire.steerProbeWorkers ||
+            selected == ClientPrimaryCorePolicy.Core.STEER && input.containsKey("platform")) { "STEER_PROBE_WORKER_ROLE" }
         check(!ClientPrimaryWorkerWire.isRouteWorker(javaClass)||selected==ClientPrimaryCorePolicy.Core.STEER) {"STEER_ROUTE_WORKER_ROLE"}
         if (selected == ClientPrimaryCorePolicy.Core.XRAY) {
             check(javaClass == ClientPrimaryWorkerService::class.java && input.containsKey("platform") ||
@@ -575,12 +581,14 @@ open class ClientPrimaryWorkerService : Service() {
     }
 
     private fun probeSteerInput(input:Bundle,receiver:ResultReceiver) {
-        check(this is ClientPrimaryProbeWorkerService&&core==ClientPrimaryCorePolicy.Core.STEER&&
+        val parallel = javaClass in ClientPrimaryWorkerWire.steerProbeWorkers
+        check((parallel || this is ClientPrimaryProbeWorkerService)&&core==ClientPrimaryCorePolicy.Core.STEER&&
             providedTun==null&&!running&&runClaimed.compareAndSet(false,true)) {"STEER_PROBE_FRESH_WORKER"}
         val native=requireNotNull(engine)
         val capabilities=native.capabilitiesJson()
-        check(capabilities.toByteArray(Charsets.UTF_8).size<=65536&&
-            SteerSnapshotContract.parse(JSONObject(capabilities)).independentProbe) {"STEER_PROBE_NOT_ADVERTISED"}
+        check(capabilities.toByteArray(Charsets.UTF_8).size<=65536) {"STEER_PROBE_NOT_ADVERTISED"}
+        val contract = SteerSnapshotContract.parse(JSONObject(capabilities))
+        check(contract.independentProbe && contract.parallelProbe == parallel) {"STEER_PROBE_NOT_ADVERTISED"}
         val payload=ClientPrimaryWorkerWire.readInput(this,input.getString("file").orEmpty())
         check(payload.getLong("vpnNetworkHandle")==0L&&payload.getJSONArray("dnsBootstrap").length()==0) {"STEER_PROBE_NO_TUN"}
         val profile=payload.getString("profile");val settings=payload.getString("settings");val dial=payload.getString("dial")
@@ -898,6 +906,14 @@ open class ClientPrimaryWorkerService : Service() {
 
 /** Main declares :primaryProbe and :primaryWarp; no module code belongs in these components. */
 class ClientPrimaryProbeWorkerService : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker0Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker1Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker2Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker3Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker4Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker5Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker6Service : ClientPrimaryWorkerService()
+class ClientSteerProbeWorker7Service : ClientPrimaryWorkerService()
 class ClientPrimaryValidationWorkerService : ClientPrimaryWorkerService()
 class ClientPrimaryBootstrapWorkerService : ClientPrimaryWorkerService()
 class ClientPrimaryWarpWorkerService : ClientPrimaryWorkerService()
@@ -925,6 +941,17 @@ internal object ClientPrimaryWorkerWire {
     private val outputName = Regex("mcrf-primary-output-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.json")
     private val runName = Regex("mcrf-run-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
+    val steerProbeWorkers: List<Class<out ClientPrimaryWorkerService>> = listOf(
+        ClientSteerProbeWorker0Service::class.java,
+        ClientSteerProbeWorker1Service::class.java,
+        ClientSteerProbeWorker2Service::class.java,
+        ClientSteerProbeWorker3Service::class.java,
+        ClientSteerProbeWorker4Service::class.java,
+        ClientSteerProbeWorker5Service::class.java,
+        ClientSteerProbeWorker6Service::class.java,
+        ClientSteerProbeWorker7Service::class.java)
+    fun steerProbeCommand(command: String?) = command in setOf("INIT", "PROBE_STEER", "STOP")
+
     val routeWorkers:List<Class<out ClientPrimaryWorkerService>> = listOf(
         ClientPrimaryRouteWorker0Service::class.java,ClientPrimaryRouteWorker1Service::class.java,
         ClientPrimaryRouteWorker2Service::class.java,ClientPrimaryRouteWorker3Service::class.java,
@@ -938,6 +965,7 @@ internal object ClientPrimaryWorkerWire {
         ClientPrimaryValidationWorkerService::class.java -> ":primaryValidation"
         ClientPrimaryBootstrapWorkerService::class.java -> ":primaryBootstrap"
         ClientPrimaryWarpWorkerService::class.java -> ":primaryWarp"
+        in steerProbeWorkers -> ":steerProbe${steerProbeWorkers.indexOf(type)}"
         else -> routeWorkers.indexOf(type).takeIf {it>=0}?.let {":primaryRoute$it"}
             ?:throw IllegalArgumentException("PRIMARY_WORKER_COMPONENT")
     }

@@ -761,10 +761,13 @@ object ClientPrimaryVpnDeviceChecks {
     private fun serviceExists(context: Context): Boolean = context.getSystemService(ActivityManager::class.java)
         .getRunningServices(Int.MAX_VALUE).any { it.service.className == McrfVpnService::class.java.name }
 
-    private fun primaryProcesses(context: Context): List<ActivityManager.RunningAppProcessInfo> =
-        context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty().filter {
-            it.uid == Process.myUid() && it.processName in listOf(":primary", ":primaryProbe", ":primaryWarp").map { suffix -> context.packageName + suffix }
+    private fun primaryProcesses(context: Context): List<ActivityManager.RunningAppProcessInfo> {
+        val suffixes = listOf(":primary", ":primaryProbe", ":primaryWarp") +
+            ClientPrimaryWorkerWire.steerProbeWorkers.map(ClientPrimaryWorkerWire::processSuffix)
+        return context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty().filter {
+            it.uid == Process.myUid() && it.processName in suffixes.map { suffix -> context.packageName + suffix }
         }
+    }
 
     private fun verifyNotification(context:Context,passed:Consumer<String>){
         if(android.os.Build.VERSION.SDK_INT>=33)check(context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)==android.content.pm.PackageManager.PERMISSION_GRANTED){"Notification acceptance requires existing user notification consent; never grant it automatically"}

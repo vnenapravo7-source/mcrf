@@ -164,7 +164,7 @@ object ProbeCoordinator {
         }
     }
     private fun measureSteerCandidates(context:Context,entries:List<ServerImport.Server>,state:JSONObject,
-        cancelled:()->Boolean,measureNative:(List<ServerImport.Server>,()->Boolean)->SteerProbeDelays):SteerProbeDelays {
+        cancelled:()->Boolean,window:CatalogueProbeWindow?=null,measureNative:(List<ServerImport.Server>,()->Boolean)->SteerProbeDelays):SteerProbeDelays {
         require(entries.isNotEmpty()&&entries.size<=256&&entries.map {it.id}.toSet().size==entries.size&&entries.all {SteerAutomaticPool.compatible(it)})
         val cancelToken=explicitCancellation.get()
         val network=DirectAccessCheck.physical(context)?.networkHandle?:error("STEER_PROBE_PHYSICAL_NETWORK")
@@ -187,6 +187,7 @@ object ProbeCoordinator {
             for(entry in entries.filter(CompactProtocolPolicy::eligible)) {
                 checkOwner()
                 try {
+                    window?.started(entry.id)
                     val helper=CompactProtocolSession.start(context,entry,state,network,java.util.function.BooleanSupplier(::retired))
                     try {
                         val result=measureNative(listOf(helper.effective),::retired)
@@ -198,6 +199,7 @@ object ProbeCoordinator {
                     checkOwner()
                     if(!PrimaryFallbackPolicy.canRetryFailure(error))throw error
                     values[entry.id]=-1;times[entry.id]=SystemClock.elapsedRealtime()
+                    window?.record(entry.id,-1)
                     ClientEvents.record(context,"Замер Steer","${entry.name}: ${error.message.orEmpty()}")
                 }
             }
@@ -245,6 +247,7 @@ object ProbeCoordinator {
         require(entries.isNotEmpty() && entries.size <= 256) { "За один замер допускается от 1 до 256 серверов." }
         ensureCurrent(expectedCancellation)
         val window = CatalogueProbeWindow(entries.mapTo(linkedSetOf()) { it.id }, millis, SystemClock::elapsedRealtime)
+        window.primary = ClientPrimarySelection.selected(context)
         val task = timedCatalogueWorker.submit<CatalogueProbe.Result> {
             measureCatalogueCore(context, entries, expectedCancellation, window)
         }
@@ -278,7 +281,7 @@ object ProbeCoordinator {
             window?.checkOpen()
             require(entries.size <= 256) { "За один замер допускается до 256 серверов." }
             val primary = ClientPrimarySelection.selected(context)
-            window?.primary = primary
+            check(window == null || window.primary == primary) { "PROBE_CATALOGUE_PRIMARY_CHANGED" }
             CatalogueProbe.measure(entries) { batch ->
                 ensureCurrent(expectedCancellation)
                 window?.checkOpen()
@@ -288,6 +291,7 @@ object ProbeCoordinator {
                         .also { delays -> if(window!=null)delays.forEach(window::record) }
                 } catch (error: Exception) {
                     ensureCurrent(expectedCancellation)
+                    window?.checkOpen()
                     throw error
                 }
             }.also { ensureCurrent(expectedCancellation);window?.checkOpen() }
@@ -310,7 +314,7 @@ object ProbeCoordinator {
             val routing=RoutingStore(context);routing.load()
             val native=measureSteerCandidates(context,primary,routing.snapshot(),{
                 ClientPrimarySelection.selected(context)!="steer" || window?.remainingMillis()==0L
-            }) {nodes,retired->
+            },window) {nodes,retired->
                 check(!retired()) {"STEER_ASSISTED_PROBE_RETIRED"}
                 try {measureInternal(context,nodes,testUrl,cancellationToken(),false,1,null,window) as SteerProbeDelays}
                 catch(error:Exception){awaitProbeRetirement(context);throw error}
@@ -381,7 +385,8 @@ object ProbeCoordinator {
         val steerSha=steerModule?.let {ClientPrimaryWorkerWire.hashFile(File(it.sourceDir))}
         val steerNetwork=if(steer)DirectAccessCheck.physical(context)?.networkHandle
             ?:throw IllegalArgumentException("Нет физической сети для проверки Steer.")else 0L
-        if(steer)require(ClientPrimarySelection.steerContract(context).independentProbe) {
+        val steerContract = if (steer) ClientPrimarySelection.steerContract(context) else null
+        if(steer)require(steerContract?.independentProbe == true) {
             "Установленный Steer не заявляет независимую проверку HTTPS. Нужен совместимый модуль Steer; замер через sing-box вместо него не запускается."
         }
         val steerIds=if(steer)primaryEntries.mapTo(linkedSetOf()) {it.id}else emptySet<String>()
@@ -423,6 +428,7 @@ object ProbeCoordinator {
             .put("networkHandle",steerNetwork)
         if(providerDiagnostic)request.put("providerDiagnostic",true).put("providerDiagnosticVersion",providerVersion).put("providerDiagnosticOriginalSha",ClientOpenFluxProviderGate.APPROVED_ORIGINAL_SHA)
         val file = File(context.cacheDir, "mcrf-probe-input-${UUID.randomUUID()}.json")
+        if (window != null) request.put("expiresAt", window.expiresAt)
         val requestBytes=request.toString().toByteArray(Charsets.UTF_8)
         require(requestBytes.size<=ServerImport.MAX_BYTES) {"Запрос проверки серверов больше 4 МБ."}
         check(file.createNewFile()); Os.chmod(file.absolutePath, 0x180); file.writeBytes(requestBytes)
@@ -442,6 +448,10 @@ object ProbeCoordinator {
                 if(code==2) {
                     if(window?.remainingMillis()==0L)return
                     val id=data?.getString("id")
+                    if (id != null && data.getBoolean("started")) {
+                        window?.started(id)
+                        return
+                    }
                     if(id!=null && data.containsKey("delay")) {
                         val delay=data.getLong("delay")
                         try {measurements=measurements?.record(id,delay)}
@@ -474,7 +484,8 @@ object ProbeCoordinator {
                 replies.close()
                 latch.countDown()
         }
-        val receiver = object : ResultReceiver(Handler(Looper.getMainLooper())) {
+        // Timed events share a serialized reply gate. Do not lose starts behind UI work.
+        val receiver = object : ResultReceiver(if (window == null) Handler(Looper.getMainLooper()) else null) {
             override fun onReceiveResult(code:Int,data:Bundle?){replies.deliver {receive(code,data)}}
         }
         try {
@@ -492,7 +503,7 @@ object ProbeCoordinator {
                 submitted=true
             }
             val legacyCarriers=primaryEntries.count {it.carrier!=null}
-            val primaryBudget=if(steer)primaryEntries.size*45_000L else
+            val primaryBudget=if(steer)ProbeConcurrency.steerBudgetMillis(primaryEntries.size, requireNotNull(steerContract).parallelProbe) else
                 ProbeConcurrency.budgetMillis(primaryEntries.size-legacyCarriers)+legacyCarriers*90_000L
             val timeout=30_000L+primaryBudget+ProbeConcurrency.carrierBudgetMillis(independentCarriers.size)
             val deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeout)

@@ -131,6 +131,14 @@
         </service>
         <service android:name=".ClientPrimaryWorkerService" android:process=":primary" android:exported="false" />
         <service android:name=".ClientPrimaryProbeWorkerService" android:process=":primaryProbe" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker0Service" android:process=":steerProbe0" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker1Service" android:process=":steerProbe1" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker2Service" android:process=":steerProbe2" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker3Service" android:process=":steerProbe3" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker4Service" android:process=":steerProbe4" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker5Service" android:process=":steerProbe5" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker6Service" android:process=":steerProbe6" android:exported="false" />
+        <service android:name=".ClientSteerProbeWorker7Service" android:process=":steerProbe7" android:exported="false" />
         <service android:name=".ClientPrimaryValidationWorkerService" android:process=":primaryValidation" android:exported="false" />
         <service android:name=".ClientPrimaryBootstrapWorkerService" android:process=":primaryBootstrap" android:exported="false" />
         <service android:name=".ClientPrimaryWarpWorkerService" android:process=":primaryWarp" android:exported="false" />

@@ -29,12 +29,19 @@ internal object SteerProbeCache {
     @Volatile private var presentation:Presentation?=null
     private val pending=java.util.concurrent.atomic.AtomicBoolean()
     private val reader=java.util.concurrent.Executors.newSingleThreadExecutor {work->Thread(work,"mcrf-steer-hints").apply {isDaemon=true}}
-    fun publish(path:String,sha:String,network:Long,entries:List<ServerImport.Server>,values:SteerProbeDelays) {
+    @Synchronized fun publish(path:String,sha:String,network:Long,entries:List<ServerImport.Server>,values:SteerProbeDelays) {
         require(sha==values.moduleSha&&network==values.networkHandle&&values.keys==entries.map {it.id}.toSet())
         latest=Snapshot(path,sha,network,SystemClock.elapsedRealtime(),System.currentTimeMillis(),
             entries.associate {it.id to SteerProbePlan.fingerprint(it)},values.toMap(),values.completedAt.toMap())
     }
-    fun clear(){latest=null;presentation=null}
+    @Synchronized fun clear(){latest=null;presentation=null}
+    @Synchronized fun forget(ids: Set<String>) {
+        val source = latest ?: return
+        if (ids.none { it in source.delays }) return
+        latest = source.copy(fingerprints = source.fingerprints - ids, delays = source.delays - ids,
+            completedAt = source.completedAt - ids)
+        presentation = null
+    }
     fun hints(context:Context,entries:List<ServerImport.Server>):JSONObject {
         val source=latest?:return JSONObject();val age=SystemClock.elapsedRealtime()-source.at
         if(age !in 0..300000)return JSONObject()

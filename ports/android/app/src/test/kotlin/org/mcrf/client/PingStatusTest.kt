@@ -9,6 +9,9 @@ class PingStatusTest {
         assertEquals("Долгий ответ", PingStatus.label(slow))
         var now = 100L
         val window=CatalogueProbeWindow(setOf("ok","failure","late","unstarted"),7_000) {now}
+        window.started("late")
+        window.started("late")
+        window.started("foreign")
         now=4_100
         window.record("ok",120)
         window.record("failure",-1)
@@ -16,7 +19,22 @@ class PingStatusTest {
         now=7_100
         window.record("late",110)
         assertThrows(CatalogueProbeWindow.Expired::class.java,window::checkOpen)
-        assertEquals(mapOf("ok" to 120L,"failure" to -1L,"late" to slow,"unstarted" to slow),window.finish())
+        window.started("unstarted")
+        val results = window.finish()
+        assertEquals(mapOf("ok" to 120L,"failure" to -1L,"late" to slow),results)
+        assertFalse(results.containsKey("unstarted"))
+        assertEquals(PingStatus.Tone.UNKNOWN, PingStatus.tone(results["unstarted"]))
+        assertEquals("—", PingStatus.label(results["unstarted"]))
+        assertEquals(setOf("unstarted"), (results as TimedCatalogueProbeDelays).unstarted)
+    }
+    @Test fun queuedBatchCanExpireWithoutAnyStarts() {
+        var now = 0L
+        val window = CatalogueProbeWindow(setOf("waiting"), 5_000) { now }
+        now = 5_001
+        assertTrue(window.finish().isEmpty())
+        window.started("waiting")
+        window.record("waiting", 42)
+        assertTrue(window.finish().isEmpty())
     }
     @Test fun zeroAndBoundaryAreGood() { assertEquals(PingStatus.Tone.GOOD, PingStatus.tone(0)); assertEquals(PingStatus.Tone.GOOD, PingStatus.tone(100)) }
     @Test fun higherIsYellowNotFailure() { assertEquals(PingStatus.Tone.HIGH, PingStatus.tone(101)); assertEquals("999 мс", PingStatus.label(999)) }

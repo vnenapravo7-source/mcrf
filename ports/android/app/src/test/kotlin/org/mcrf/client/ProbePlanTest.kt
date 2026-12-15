@@ -15,6 +15,21 @@ class ProbePlanTest {
         assertEquals(entries.map { it.id },ProbePlan.all(catalogue.entries()).map { it.id })
         assertEquals(21,ProbePlan.automatic(catalogue.entries(),AutoSelection.LATENCY).size)
     }
+    @Test fun unstartedClearsOnlyTheRelevantBackendAndCannotProveLatency() {
+        val catalogue = ConnectionCatalogue("")
+        val server = node(1)
+        catalogue.add(server.original)
+        catalogue.recordProbe(server.id, 100, 1_000)
+        catalogue.recordProbe(server.id, 200, 1_000, timedSteer = true)
+        catalogue.clearProbe(server.id, timedSteer = true)
+        assertFalse(catalogue.timedSteerProbes().has(server.id))
+        assertEquals(100L, catalogue.probeDelay(server.id))
+        catalogue.clearProbe(server.id, timedSteer = false)
+        val restored = ConnectionCatalogue(catalogue.serialize())
+        assertNull(restored.probeDelay(server.id))
+        assertTrue(AutoSelection.proven(listOf(server), setOf(server.id), restored.probes(), 1_001).isEmpty())
+    }
+
     @Test fun manualSingleIsNotRestrictedByAutomaticPolicy() {
         val ordinary=node(1)
         assertEquals(listOf(ordinary),ProbePlan.automatic(listOf(ordinary),AutoSelection.BS_ENGINES))
