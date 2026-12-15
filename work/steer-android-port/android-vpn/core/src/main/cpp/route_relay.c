@@ -44,7 +44,7 @@ int steer_route_relay(const struct dialer *dialer,const struct flow_key *target,
     struct relay_io io={.fd=fd,.udp=udp,.idle_ms=idle_ms,.last=tick(),.cancelled=cancelled,.arg=argument};
     const struct dialer_ops *ops=dialer?dialer->ops:NULL;
     if(fd<0||!ops||!target||!ready||!cancelled||cancelled(argument)||connect_ms<1||connect_ms>30000||idle_ms<100||idle_ms>300000||
-       (udp!=0&&udp!=1)||(target->family!=4&&target->family!=6)||(target->proto!=(udp?17:6))||!target->dport||
+       (udp!=0&&udp!=1)||target->v6>1||(target->proto!=(udp?17:6))||!target->dport||
        !ops->sess_size||!ops->clear||!ops->flow_open||!ops->connect||!ops->send||!ops->read||!ops->deliver||!ops->close||!ops->fd||
        (udp&&!ops->dgram_frame))goto done;
     int socket_type=0;socklen_t type_n=sizeof(socket_type);
@@ -60,25 +60,29 @@ int steer_route_relay(const struct dialer *dialer,const struct flow_key *target,
     /* A client retired during handshake must not receive late success. */
     struct pollfd initial={.fd=fd,.events=0};
     if(poll(&initial,1,0)<0||(initial.revents&(POLLHUP|POLLERR|POLLNVAL)))goto done;
-    announced=1;ready(argument,1);io.last=tick();
+    int64_t deadline=io.last+connect_ms;
+    if(udp){announced=1;ready(argument,1);io.last=tick();}
     /* Prime server-first TCP protocols through the same send(0) contract as
      * the TUN stack. Success still does not manufacture target reachability. */
-    size_t pending_n=0;int has_pending=!udp,local_eof=0;
+    size_t pending_n=0;int prime=!udp,has_pending=!udp,local_eof=0;
     size_t dgram_max=ops->dgram_max?ops->dgram_max:UDP_DGRAM_MAX;
     if(dgram_max>UDP_DGRAM_ABS)dgram_max=UDP_DGRAM_ABS;
     while(alive(&io)){
+        if(!announced&&tick()>=deadline)break;
         int remote=ops->fd(session),aux=ops->aux_fd?ops->aux_fd(session):-1;
         long room=!udp&&ops->room?ops->room(dialer->ctx,session):-1;
         struct pollfd fds[3]={{.fd=local_eof?-1:fd,.events=has_pending||room==0?0:POLLIN},
             {.fd=remote,.events=POLLIN},{.fd=aux,.events=POLLIN}};
+        if(aux>=0&&ops->aux_pending&&ops->aux_pending(session))fds[2].events|=POLLOUT;
         int buffered=ops->has_data&&ops->has_data(session);
-        int result=poll(fds,3,buffered?0:50);
+        int result=poll(fds,3,buffered||prime?0:50);
+        prime=0;
         if(result<0){if(errno==EINTR)continue;break;}
         /* Stream read half-close is handled below; a datagram owner closes
          * both halves at retirement. No timer or closed fd is cleanup ACK. */
         if(fds[0].revents&(POLLERR|POLLNVAL))break;
         if((fds[0].revents&POLLHUP)&&!(fds[0].revents&POLLIN))break;
-        if(fds[2].revents&POLLIN){if(!ops->aux_drain||ops->aux_drain(session))break;}
+        if(fds[2].revents&(POLLIN|POLLOUT)){if(!ops->aux_drain||ops->aux_drain(session))break;}
         if(fds[2].revents&(POLLERR|POLLHUP|POLLNVAL))break;
         if(!has_pending&&(fds[0].revents&POLLIN)){
             size_t limit=udp?dgram_max:4096;
@@ -103,7 +107,13 @@ int steer_route_relay(const struct dialer *dialer,const struct flow_key *target,
         if(has_pending){
             int sent=ops->send(dialer->ctx,session,target,udp,pending,pending_n);
             if(sent==SEND_FATAL)break;
-            if(sent==SEND_OK){memset(pending,0,pending_n);pending_n=0;has_pending=0;io.last=tick();}
+            if(sent==SEND_OK){
+                if(!announced){
+                    if(cancelled(argument)||tick()>=deadline)break;
+                    announced=1;ready(argument,1);
+                }
+                memset(pending,0,pending_n);pending_n=0;has_pending=0;io.last=tick();
+            }
             /* SEND_AGAIN retains the exact framed datagram/stream bytes. */
         }
         if(buffered||(fds[1].revents&POLLIN)){

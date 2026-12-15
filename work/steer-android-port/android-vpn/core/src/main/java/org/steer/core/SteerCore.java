@@ -3,9 +3,9 @@ package org.steer.core;
 /** No UI, service, app storage, VPN consent or network ownership in the library.
  * Host must use one isolated process per run until native stop/restart is implemented. */
 public final class SteerCore {
-    static { System.loadLibrary("mcrf_utls49"); System.loadLibrary("steer_vpn"); }
+    static { System.loadLibrary("steer_vpn"); }
     public static final int API_VERSION=2;
-    public static final String PORT_VERSION="0.3.3-dev";
+    public static final String PORT_VERSION="2.5.0";
     public static final int TUN_MTU=1500;
     public interface SocketProtector { boolean protectSocket(int fd); }
     public interface FlowRouter { long routeFlow(int ipv4); }
@@ -80,9 +80,8 @@ public final class SteerCore {
     private static native int runNative(String url,String dialIPv4,String stateDir,int fd,SocketProtector protector,String[] blockedIpv4,FlowRouter router,int dnsPort,String upstreamDns);
     /** tx payload, rx payload, rejected new-flow attempts (may include retried SYNs). */
     public static native long[] counters();
-    /** Cancel this process's TLS owner before waiting for worker death.
-     * Idempotent, irrevocable in a one-use worker, never a STOPPED/death ACK. */
-    public static native void cancelTLS();
+    /** Stop packet intake. Only host-observed worker death completes teardown. */
+    public static native void stopTunnel();
     public static int run(String url,String dialIPv4,String stateDir,int fd,SocketProtector protector) {
         return run(url,dialIPv4,stateDir,fd,protector,new String[0]);
     }

@@ -54,8 +54,11 @@ public final class SteerConfiguration implements AutoCloseable {
         ipv4OnlyDns=version==2&&json.optBoolean("ipv4_only_dns",false);
         if(json.has("dns_ipv6")&&(!ipv6||json.has("dns_ipv4")||json.has("doh_url")||json.has("dot_url")))throw new IllegalArgumentException("One explicitly captured IPv6 DNS transport required");
         url=json.getString("url");
+        if(url.startsWith("hy2://")||url.startsWith("hysteria2://"))
+            throw new McrfPreparation.Unsupported("HYSTERIA2_UNSUPPORTED",
+                "В модуле Steer 2.5.0 нет поддержки Hysteria 2. Выберите другой движок.");
         if(url.startsWith("http://")||url.startsWith("https://")||url.startsWith("socks4"))
-            throw new IllegalArgumentException("This proxy cannot carry VPN UDP/DNS yet");
+            throw new McrfPreparation.Unsupported("VPN_UDP_REQUIRED","Для VPN и DNS в Steer нужен узел с поддержкой UDP.");
         if(SteerCore.serverHost(url)==null)throw new IllegalArgumentException("Unsupported server profile");
         dnsIpv4=json.optString("dns_ipv4","1.1.1.1");Ipv4Routes.parse(dnsIpv4+"/32");
         dohUrl=json.has("doh_url")?json.getString("doh_url"):null;

@@ -236,7 +236,7 @@ public final class SteerEngine implements Engine {
     }
     @Override public synchronized void requestStop() {
         stopping = true;
-        if(used)SteerCore.cancelTLS();
+        if(used)SteerCore.stopTunnel();
         if(routeBackend!=null){routeBackend.close();routeBackend=null;}
         if(localProxy!=null){localProxy.close();localProxy=null;}
         if (dns != null) { dns.close(); dns = null; }

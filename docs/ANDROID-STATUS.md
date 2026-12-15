@@ -43,7 +43,9 @@
 
 Источник: review PR splify2/steer [#11](https://github.com/splify2/steer/pull/11)–[#27](https://github.com/splify2/steer/pull/27). Замечания относятся к предложенному upstream-коду и требуют сверки с текущей веткой MCRF; наличие дефектов в текущем приложении не подтверждено. Оценки сложности и статусы — в [подтаблице Android-пула](../README.md#доработки-после-review-steer).
 
-Последовательность: П0 — аудит двойного close fd → socket-prepare/protect вспомогательных сетевых путей; П1 — DNS TTL/CNAME и очистка synthetic IPv6 → фиксированные лимиты и очереди proxy → негативные тесты DNS/.srs/regex/handshake; П2 — событийное ожидание вместо polling → C/JNI API для reuse DNS/.srs matching; П3 — TCP для host-owned TUN.
+Последовательность: П0 — аудит двойного close fd → socket-prepare/protect вспомогательных сетевых путей; П1 — DNS TTL/CNAME и очистка synthetic IPv6 → фиксированные лимиты и очереди proxy → негативные тесты DNS/.srs/regex/handshake; П2 — событийное ожидание вместо polling → C/JNI API для reuse DNS/.srs matching.
+
+П3. В [Android-обвязке Steer 2.5.0](../work/steer-android-port/android-vpn/README.md) реализовано завершение TCP из TUN приложения. Для UDP используется `stack_run_fd` из апстрима. Осталось проверить подключение, защиту сокетов и остановку на устройстве.
 
 ## Объективные ограничения
 

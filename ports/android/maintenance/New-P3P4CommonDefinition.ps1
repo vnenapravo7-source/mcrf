@@ -1,8 +1,7 @@
 param([Parameter(Mandatory)][string]$RetainedPrimaryStage,
  [Parameter(Mandatory)][ValidatePattern('^emulator-[0-9]+$')][string]$EmulatorSerial,
  [string]$RetainedP3JvmSnapshot='',
- [switch]$HistoricalRecoveryRecipe,
- [string]$RetainedSocksStage='D:/MCRF/Builds/Android/p3-steer-native-a6413bb4c75042f0ae414ee384e4483c')
+ [switch]$HistoricalRecoveryRecipe)
 $ErrorActionPreference='Stop'
 $taskAndroid='D:/MCRF/Projects/MCRF/ports/android'
 $taskBase='D:/MCRF/Builds/Android/next-independent-20d0f883b4cf419c8d155969a0f54408/source/ports/android'
@@ -52,12 +51,8 @@ Add-Step 'csqtt25-rust-native' 'transports/swg/csqtt25/Build-NegotiatedNative.ps
 Add-Step 'csqtt25-source' 'transports/swg/csqtt25/Prepare-P3AbiSource.ps1' source @('csqtt25') @{NegotiatedTransportStage=(Stage 'csqtt25-rust-native')} 'P3_CS25_SOURCE' @('P3_ABI_SOURCE_PREPARED_NOT_COMPILED')
 Add-Step 'csqtt25-host' 'transports/swg/csqtt25/Invoke-P3HostChecks.ps1' host @('csqtt25') @{PreparedSource=(Stage 'csqtt25-source')} 'P3_CS25_HOST' @('PASS_P3_CS25_ABI_HOST')
 Add-Step 'csqtt25-native' 'transports/swg/csqtt25/Build-P3AbiNative.ps1' native @('csqtt25') @{PreparedSource=(Stage 'csqtt25-source');HostEvidence=(Stage 'csqtt25-host' '/receipt.json')} 'P3_CS25_NATIVE' @('COMPILED_NOT_EXECUTED')
-Add-Step 'steer-codecs' 'maintenance/Prepare-P3SteerCodecInputs.ps1' source @('steer') @{} 'P3_STEER_CODEC_INPUTS' @('PINNED_CODEC_INPUTS_NOT_COMPILED')
-Add-Step 'steer-source' 'primary-cores/steer/Prepare-Source.ps1' source @('steer') @{RetainedPrimaryStage=$RetainedPrimaryStage;CodecArchives=(Stage 'steer-codecs')} 'P3_STEER_SOURCE' @('SOURCE_PREPARED_NOT_COMPILED')
-Add-Step 'steer-private-source' 'primary-cores/steer/Prepare-PrivateHelperSource.ps1' source @('steer') @{PreparedSource=(Stage 'steer-source')} 'P3_STEER_PRIVATE_SOURCE' @('SOURCE_PREPARED_NOT_COMPILED')
-Add-Step 'steer-native' 'primary-cores/steer/Build-Native.ps1' native @('steer') @{PreparedSource=(Stage 'steer-private-source');RetainedSocksStage=$RetainedSocksStage} 'P3_STEER_COMPILED_NOT_ADMITTED' @('COMPILED_SOCKS_FIXTURE_PENDING')
-Add-Step 'steer-fixture' 'primary-cores/steer/Invoke-OwnedFixture.ps1' fixture @('steer') @{NativeStage=(Stage 'steer-native');EmulatorSerial=$EmulatorSerial} '' @('COMPILED_SOCKS_FIXTURE_VERIFIED') (Stage 'steer-native')
-Add-Step 'steer-package' 'primary-cores/steer/Complete-Package.ps1' legal @('steer') @{NativeStage=(Stage 'steer-native')} '' @('COMPILED_SOCKS_FIXTURE_PACKAGED_NOT_PHONE_VERIFIED') (Stage 'steer-native')
+# This historical AAR pipeline consumes the supplied retained primary stage.
+# The separate Steer 2.5.0 APK is built by primary-cores/steer/Complete-Package.ps1.
 Add-Step 'protocols-source' 'transports/protocols/Prepare-Source.ps1' source @('protocols') @{Upstream='D:/MCRF/Projects/MCRF/work/android-upstream/sing-box-lx-mcrf-clash-20261014'} 'P3_PROTOCOLS_SOURCE' @('SOURCE_PREPARED_NOT_COMPILED')
 Add-Step 'protocols-source-go126' 'transports/protocols/Advance-PreparedSource.ps1' source @('protocols') @{PreparedSource=(Stage 'protocols-source')} 'P3_PROTOCOLS_SOURCE' @('SOURCE_PREPARED_NOT_COMPILED')
 Add-Step 'protocols-notices' 'transports/protocols/Prepare-CronetNotices.ps1' source @('protocols') @{Upstream='D:/MCRF/Builds/Android/p3-cronet-notices-upstream-6b0998567c6e4e5eb21007df24826365'} 'P3_CRONET_ORIGINAL_NOTICE_SUPERSET' @('SOURCE_NOTICE_SUPERSET_PREPARED')
@@ -106,7 +101,6 @@ Add-Step 'slipstream-android-app' 'maintenance/Build-P3SlipstreamFixtureApp.ps1'
 }
 Add-Step 'slipstream-fixture' 'transports/slipstream/Invoke-OwnedFixture.ps1' fixture @('slipstream') @{NativeStage=(Stage 'slipstream-signature-native');FixtureApk=(Stage 'slipstream-android-app' '/source/slipstream-owned-fixture/build/outputs/apk/debug/slipstream-owned-fixture-debug.apk');Serial=$EmulatorSerial} '' @('COMPILED_OWNED_FIXTURE_VERIFIED') (Stage 'slipstream-signature-native')
 Add-Step 'slipstream-proof-export' 'transports/slipstream/Export-FixtureProof.ps1' legal @('slipstream') @{NativeStage=(Stage 'slipstream-signature-native')} '' @('COMPILED_OWNED_FIXTURE_VERIFIED') (Stage 'slipstream-signature-native')
-Add-Step 'steer-notice-files' 'primary-cores/steer/Complete-NoticeFiles.ps1' legal @('steer') @{NativeStage=(Stage 'steer-native');RetainedPrimaryStage=$RetainedPrimaryStage} '' @('COMPILED_SOCKS_FIXTURE_PACKAGED_NOT_PHONE_VERIFIED') (Stage 'steer-native')
 $selectors=@('NextSteerProjectionTest','SteerHelperPreparationTest','P3TransitionFamilyParityTest','CompactProtocolPolicyTest','CompactBootstrapContextTest','CompactProtocolFailureTest','CompactProtocolLogPrivacyTest','AssistedSteerProbeBindingTest','ProbeBackendScopeTest','PrimaryRuntimeNetworkScopeTest','PrimaryFallbackFailureGuardTest','VayDnsProfileTest','SlipstreamProfileTest','MasterDnsProfileTest','SstpProfileTest','DnsttPrivateConfigTest','OlcPrivateConfigTest','EngineDiscoveryFingerprintCacheTest','CsqttGenerationChallengeBudgetTest',
  'NativeRouteDispatchPlanTest.compactRouteProtocolsRequireOwnedHelpersInsteadOfPretendSteerUris','NativeRouteDispatchPlanTest.compactMainAndRouteCaptureKeepIndependentOriginalsAndRejectPostCaptureMutation')
 $selectors+=@('PrimaryValidationDiagnosticTest')
@@ -117,8 +111,8 @@ if($RetainedP3JvmSnapshot){
 $tasks=@(':app:testDebugUnitTest');foreach($selector in $selectors){$tasks+=@('--tests',"org.mcrf.client.$selector")}
 $tasks+=@(':app:assembleRelease',':app:assembleDebugAndroidTest')
 foreach($kind in @('Csqtt','Csqtt20','Csqtt215','Csqtt25','Qwdtt','Wdtt','Steer','Protocols','Vaydns','Slipstream','Sstp','Masterdnsvpn','Dnstt','Olcrtc')){$tasks+=@(':engines:assemble'+$kind+'Release')}
-$parameters=@{Task=$tasks;TestRelease=$true;ExportTestRunner=$true;ExportEngineApks=$true;BuildScratchRoot='D:/MCRF/Builds/Android';P3SteerSocksCandidate=$true;
- PrimaryCoreStage=(Stage 'steer-package' '/primary-stage');CsqttLegacyStage=(Stage 'csqtt-native');Csqtt25Stage=(Stage 'csqtt25-native');
+$parameters=@{Task=$tasks;TestRelease=$true;ExportTestRunner=$true;ExportEngineApks=$true;BuildScratchRoot='D:/MCRF/Builds/Android';
+ PrimaryCoreStage=$RetainedPrimaryStage;CsqttLegacyStage=(Stage 'csqtt-native');Csqtt25Stage=(Stage 'csqtt25-native');
  SwgNativeStages=@{map=@{qwdtt=(Stage 'qwdtt-native');wdtt=(Stage 'wdtt-native')}};
  CsqttHistoricalStages=@{map=@{csqtt20=(Stage 'csqtt20-package');csqtt215=(Stage 'csqtt215-package')}};
  VayDnsStage=(Stage 'vaydns-native');SlipstreamStage=(Stage 'slipstream-signature-native');SstpStage=(Stage 'sstp-native');MasterDnsStage=(Stage 'masterdnsvpn-native');DnsttStage=(Stage 'dnstt-native');OlcrtcStage=(Stage 'olcrtc-native');ProtocolsStage=(Stage 'protocols-native')}

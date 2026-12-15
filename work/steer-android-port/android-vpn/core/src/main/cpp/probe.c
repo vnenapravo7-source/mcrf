@@ -65,12 +65,13 @@ static void *relay_run(void *arg){
         int remote=ops->fd(session),aux=ops->aux_fd?ops->aux_fd(session):-1;
         struct pollfd fds[3]={{.fd=r->fd,.events=pending_n?0:POLLIN},
             {.fd=remote,.events=POLLIN},{.fd=aux,.events=POLLIN}};
+        if(aux>=0&&ops->aux_pending&&ops->aux_pending(session))fds[2].events|=POLLOUT;
         int buffered=ops->has_data&&ops->has_data(session);
         int wait=remaining(r->deadline);if(wait>50)wait=50;
         int ready=poll(fds,3,buffered?0:wait);
         if(ready<0){if(errno==EINTR)continue;break;}
         if(fds[0].revents&(POLLERR|POLLHUP|POLLNVAL))break;
-        if(fds[2].revents&POLLIN){if(!ops->aux_drain||ops->aux_drain(session))break;}
+        if(fds[2].revents&(POLLIN|POLLOUT)){if(!ops->aux_drain||ops->aux_drain(session))break;}
         if(fds[2].revents&(POLLERR|POLLHUP|POLLNVAL))break;
         if(!pending_n&&(fds[0].revents&POLLIN)){
             ssize_t got=recv(r->fd,pending,sizeof(pending),MSG_DONTWAIT);

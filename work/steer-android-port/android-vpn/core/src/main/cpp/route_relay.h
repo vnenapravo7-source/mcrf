@@ -2,9 +2,9 @@
 #define MCRF_STEER_ROUTE_RELAY_H
 #include "dialer.h"
 
-/* Standalone per-server backend candidate, never another Android TUN.
+/* One TCP flow from the TUN pump or a private route backend session.
  * fd is an OWNED private AF_UNIX stream/datagram endpoint, not a public socket.
- * ready fires once, after actual native protocol connect, or with false.
+ * ready fires once after connect and TCP header submission, or with false.
  * Returns only after THIS session is closed; native multiplexer/process
  * retirement is still the fresh worker owner's independent responsibility.
  * Numeric targets only; the dispatcher must resolve through the chosen

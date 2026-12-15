@@ -89,7 +89,7 @@ def main():
             raise RuntimeError('Source inventory escaped repository')
         if any(part in forbidden for part in relative.parts) or name.endswith('local.properties'):
             continue
-        if relative.parts[0] not in ('src', 'build', 'android-vpn', 'tests') and name not in ('Android.bp', 'LICENSE', 'COPYING'):
+        if relative.parts[0] not in ('src', 'build', 'android-vpn', 'tests') and name not in ('Android.bp', 'LICENSE', 'COPYING', 'UPSTREAM_BASE.json'):
             continue
         if relative.parts[0] == 'tests' and relative.suffix not in ('.c', '.h'):
             continue
@@ -104,16 +104,12 @@ def main():
             continue
         inputs.add(plain(project.parent / relative, root))
     inputs.update((current_file, ready_file, recipe))
-    tls_inputs = None
     candidate_code = 6
     if priority==2:
-        from p2_tls_inputs import capture
-        tls_inputs = capture(root, ready, plain, sha)
         candidate_code = ready['steerCandidateVersionCode']
         if type(candidate_code) is not int or not 13 <= candidate_code <= 2147483647:
             raise RuntimeError('P2 Steer must advance beyond existing P049 module versions')
-        inputs.update(tls_inputs['canonical'])
-        for helper in ('p2_probe_peer.py','p2_probe_cases.py','p2_probe_native_android.py','p2_tls_inputs.py'):
+        for helper in ('p2_probe_peer.py','p2_probe_cases.py','p2_probe_native_android.py'):
             inputs.add(plain(project / 'tests' / helper,root))
     manifest = {path.relative_to(root).as_posix(): {'sha256': sha(path), 'bytes': path.stat().st_size} for path in inputs}
     if len(manifest) < 100:
@@ -153,13 +149,7 @@ def main():
                    '-Pp1SourceReadySha256=' + state['readinessSha256'], '--offline', '--console=plain', '--no-daemon', '--max-workers=4', '--continue']
         command.append('-Pp1NativeScratch=' + str(frozen / 'cxx'))
         if priority==2:
-            from p2_tls_inputs import freeze
-            tls_manifest, codec_archives = freeze(tls_inputs, stage, sha)
-            state['retainedTls'] = {'origin':str(tls_inputs['origin']), 'manifest':str(tls_manifest),
-                'manifestSha256':sha(tls_manifest), 'newExecution':False, 'runtimeAccepted':False}
-            save()
-            command += ['-PsteerP2Candidate=true', '-PsteerP2VersionCode='+str(candidate_code),
-                        '-Pp049TlsManifest='+str(tls_manifest), '-Pp049CodecArchives='+str(codec_archives)]
+            command += ['-PsteerP2Candidate=true', '-PsteerP2VersionCode='+str(candidate_code)]
         with (stage / 'build.log').open('wb') as log:
             process = subprocess.run(command, cwd=frozen_project, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=3600)
         if process.returncode:
@@ -209,13 +199,9 @@ def main():
         if priority==1 and any(key in capabilities for key in ('independent_probe','route_backend')):
             raise RuntimeError('P1 cannot acquire P2 probe/route capability')
         abis = ['arm64-v8a', 'x86_64']
-        libraries = ('libsteer_vpn.so','libmcrf_utls49.so') if priority==2 else ('libsteer_vpn.so',)
+        libraries = ('libsteer_vpn.so',)
         if {name for name in payload if name.startswith('jni/')} != {f'jni/{abi}/{library}' for abi in abis for library in libraries}:
             raise RuntimeError('Unexpected native payload set')
-        tls_hashes = None
-        if priority==2:
-            from p2_tls_inputs import packaged_hashes
-            tls_hashes = packaged_hashes(tls_inputs, payload, stage, sdk, sha)
         reader = sdk / 'ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-readelf.exe'
         native_rows = []
         for abi in abis:
@@ -229,7 +215,7 @@ def main():
                 native_rows.append({'abi': abi, 'library':library, 'sha256': sha(binary), 'elf16KiB': True})
         fixtures = []
         for abi in abis:
-            for name in (('host_probe_policy_test','host_probe_tls_test','host_route_relay_test') if priority==2 else ('ip6_packet_test', 'host_routing_test', 'host_dualstack_flow_test', 'host_dualstack_wire_test')):
+            for name in (('host_probe_policy_test','host_probe_tls_test','host_route_relay_test') if priority==2 else ('ip6_packet_test', 'host_tcp_test', 'host_routing_test', 'host_dualstack_flow_test', 'host_dualstack_wire_test')):
                 candidates = []
                 for folder in (frozen / 'cxx', frozen_project / 'core/build/intermediates/cxx'):
                     if folder.exists():
@@ -245,11 +231,6 @@ def main():
                 if header[:4] != b'\x7fELF' or header[4:6] != b'\x02\x01' or machine != (183 if abi == 'arm64-v8a' else 62):
                     raise RuntimeError('Native fixture ABI differs')
                 fixture={'abi': abi, 'name': name, 'file': f'fixture-native/{abi}/{name}', 'sha256': sha(destination), 'bytes': destination.stat().st_size}
-                if priority==2 and name=='host_probe_tls_test':
-                    dependency=destination.with_name('libmcrf_utls49.so')
-                    dependency.write_bytes(payload[f'jni/{abi}/libmcrf_utls49.so'])
-                    fixture['dependencies']=[{'file':f'fixture-native/{abi}/libmcrf_utls49.so',
-                        'sha256':sha(dependency),'bytes':dependency.stat().st_size}]
                 fixtures.append(fixture)
         jar_output = io.BytesIO(); write_zip(jar_output, merged)
         payload.update({'classes.jar': jar_output.getvalue(), 'proguard.txt': rules,
@@ -274,24 +255,17 @@ def main():
         # Source ZIP contains only the original input manifest, never generated
         # runtime/private fixture files, compiler caches or unrelated worktrees.
         source_archive = {relative: (frozen / relative).read_bytes() for relative in manifest}
-        if tls_inputs is not None:
-            for relative, source in tls_inputs['source'].items():
-                data=source.read_bytes()
-                if hashlib.sha256(data).hexdigest()!=tls_inputs['sourceHashes'][relative]:raise RuntimeError('Retained compiled TLS source changed')
-                source_archive[relative] = data
-            source_archive['p049-tls/compiled-helper-receipt.json'] = tls_inputs['receiptBytes']
         write_zip(delivery / 'source.zip', source_archive)
         shutil.copyfile(frozen_project / 'module-spi/build/libs/module-spi.jar', delivery / 'spi.jar')
         for relative, row in manifest.items():
             if sha(frozen / relative) != row['sha256'] or sha(root / relative) != row['sha256']:
                 raise RuntimeError('Canonical/frozen source changed during compilation')
         descriptor = {'spi': 1, 'api': 2, 'entry': 'org.mcrf.engines.steer.SteerEngine', 'versionCode': candidate_code,
-                      'moduleVersion': f'0.3.3-p{priority}-candidate.{candidate_code}', 'abis': abis, 'sourceRepository': 'https://github.com/splify2/steer',
+                      'moduleVersion': f'2.5.0-p{priority}-candidate.{candidate_code}', 'abis': abis, 'sourceRepository': 'https://github.com/splify2/steer',
                       'sourceVersion': f'whole-p{priority}-working-tree', 'sourceSha256': sha(delivery / 'source.zip'),
                       'artifacts': [record(target / name) for name in ('runtime.aar', 'adapter.aar')],
                       'licenses': [record(path) for path in sorted(notices.iterdir())], 'bundledDependencies': origins,
                       f'p{priority}Candidate': True, f'p{priority}ReadinessSha256': state['readinessSha256']}
-        if tls_hashes is not None:descriptor['tls49']={'library':'libmcrf_utls49.so','abiSha256':tls_hashes}
         receipt = {'version': 1, 'modules': {'steer': descriptor}, 'sourceArchive': record(delivery / 'source.zip'),
                    'sharedSpi': record(delivery / 'spi.jar'), 'runtime_verified': False, 'published': False,
                    'nativeLibraries': native_rows, 'nativeFixtures': fixtures, 'nativeFixturesExecuted': False,

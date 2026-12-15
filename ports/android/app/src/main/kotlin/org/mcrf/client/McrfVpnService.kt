@@ -3765,7 +3765,13 @@ class McrfVpnService : ClientPrimaryHostPlatform() {
             "Для изоляции приложений требуется обновить модуль Steer."
         }
         val validation=server.validate(entry.original,settings,Engine.Mode.VPN)
-        require(validation.supported) {"Steer не поддерживает параметры выбранного сервера (${validation.code} · ${validation.field}). Профиль не изменён."}
+        require(validation.supported) {
+            when(validation.code) {
+                "HYSTERIA2_UNSUPPORTED" -> "Этот модуль Steer не поддерживает Hysteria 2. Выберите другой движок."
+                "VPN_UDP_REQUIRED" -> "Для VPN в Steer нужен узел с поддержкой UDP. HTTP, HTTPS и SOCKS4 не подходят."
+                else -> "Steer не поддерживает параметры выбранного сервера (${validation.code} · ${validation.field}). Профиль не изменён."
+            }
+        }
         val plan=JSONObject(server.tunPlan(entry.original,settings,Engine.Mode.VPN))
         val admittedPlan=SteerTunPlanPolicy.parse(plan,JSONObject(settings),packageName)
         val physical=underlying?:throw IOException("Нет физической сети для Steer.")
