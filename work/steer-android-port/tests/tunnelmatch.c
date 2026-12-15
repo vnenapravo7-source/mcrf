@@ -556,10 +556,10 @@ static struct conn *open_conn(void) {
  * получал SYN-ACK, а заявка висела pending навсегда — ни RST, ни повторной попытки. Теперь соединение
  * принято сокетом: без установщиков оно сбрасывается сразу, RST — клиенту. */
 static void t_no_connectors(void) {
-    g_refuse_threads = 1;
     struct flow_key k = cli_key();
     int sv[2];
     if (cli_pair_tcp(sv) != 0) { check(0, "I-322: стенд — пара сокетов"); return; }
+    g_refuse_threads = 1;
     struct conn *c = conn_accept(sv[0], &k, &g_tun);
     int end = cli_end(sv[1]);
     close(sv[1]);
@@ -671,6 +671,66 @@ static void t_tcp_tun_rst(void) {
     l = tcp_build(p, sizeof(p), CLI_IP, SRV_IP, CLI_PORT, SRV_PORT, 1001, 0, TCP_RST, NULL, 0, 0, 0, -1);
     handle_packet(&g_tun, p, l);
     check(dev_drain(NULL) == 0 && g_tcp_tun_rst == rst0 + 2, "TCP в устройстве: RST клиента — без ответа");
+}
+
+/* TCP хоста без потоков. Оставляем в бюджете ровно занятый объём и
+ * закрываем дыру через край кольца. Обмен пакетами проверяет hosttcpmatch. */
+static int t_host_bounds(void) {
+    unsigned char data[17000];
+    up_fill(data, sizeof data, 0);
+    g_host_tun = 1;
+    g_slots_want = 1;
+    stack_setup(&g_dial);
+    if (conn_table_init() != 0) return 2;
+    struct conn *c = conn_slot();
+    if (!c) return 2;
+    c->key = cli_key();
+    c->used = 1;
+    conn_link(c);
+    if (conn_mem_open(c, 0) != 0) return 2;
+    ((struct vl_sess *)SESS(c))->header_sent = 1;
+    struct host_tcp *h = host_tcp(c);
+    *h = (struct host_tcp){ .space = 9000, .target = c->key };
+    size_t initial = g_mem_kib;
+    struct flow_key k = {.seq = 9000};
+    host_receive(c, &k, data + 9000, 1000);
+    check(!h->rx && !c->early && g_mem_kib == initial,
+          "TCP хоста: сегмент за окном не занимает память");
+    k.seq = 7000;
+    host_receive(c, &k, data + 7000, 1000);
+    check(h->rx && h->rx->n == 1 && g_mem_kib >= initial + 8,
+          "TCP хоста: первый блок за дырой занимает не меньше 8 КиБ");
+    k.seq = 0;
+    host_receive(c, &k, data, 6000);
+    g_send_again_n = 1;
+    check(early_flush(c) == 1 && early_flush(c) == 0 && h->head == 6000,
+          "TCP хоста: после SEND_AGAIN начало кольца сдвинуто на 6000 байт");
+    k.seq = 8000;
+    host_receive(c, &k, data + 8000, 1200);
+    check(h->rx && h->rx->n == 1 && h->rx->block[0].right == 3000,
+          "TCP хоста: соседние блоки склеены, хвост обрезан по окну");
+    h->space = HOST_WINDOW;
+    g_lim.mem_budget_kib = g_mem_kib;
+    k.seq = 16000;
+    host_receive(c, &k, data + 16000, 1000);
+    check(g_mem_throttled == 1 && h->rx && h->rx->n == 1 && c->early_cap == EARLY_CAP,
+          "TCP хоста: на пределе бюджета кольцо не растёт, блок цел");
+    k.seq = 6000;
+    host_receive(c, &k, data + 6000, 1000);
+    check(!early_flush(c) && !c->early && h->next == 9000 &&
+          g_sent_n == 9000 && !memcmp(g_sent, data, 9000),
+          "TCP хоста: дыра закрыта через край кольца, все 9000 байт по порядку");
+    for (unsigned i = 0; i <= HOST_BLOCKS; i++) {
+        k.seq = h->next + 2 * i + 1;
+        host_receive(c, &k, data, 1);
+    }
+    check(h->rx && h->rx->n == HOST_BLOCKS && g_mem_kib == g_lim.mem_budget_kib,
+          "TCP хоста: соблюдены пределы числа блоков и памяти");
+    conn_drop(c);
+    check(!g_mem_kib, "TCP хоста: после закрытия учтено 0 КиБ");
+    printf("TCP хоста: struct conn %zu байт\n", sizeof(struct conn));
+    conn_table_free();
+    return g_fail;
 }
 
 /* I-322: номер адреса устройства из таблицы выхода. Таблица приходит из файла реестра, и
@@ -929,6 +989,24 @@ static int test_can_halfclose(void *ctx, const void *node, const void *session) 
 static const struct stack_flow_extensions test_flow_ext = {
     sizeof(test_flow_ext), STACK_FLOW_EXT_VERSION, NULL, test_shutdown_write, test_read_end, test_can_halfclose
 };
+
+static void t_idle_tcp(void) {
+    struct conn *c = ready_conn(sock_conn(45681, SRV_IP));
+    if (!c) { check(0, "долгий запрос: нет соединения"); return; }
+    cli_put(c, "GET", 3);
+    cli_pump(c);
+    c->last = g_now_s - 130;
+    check(!conn_deadlines(c, &g_tun, g_now_ns) && c->used,
+          "открытый TCP после 130 с тишины пережил уборку");
+    if (c->used) {
+        g_recv_buf[0] = 'R'; g_recv_n = 1;
+        drain_conn(c, &g_tun);
+        unsigned char b;
+        check(cli_get(cli_fd(c), &b, 1) == 1 && b == 'R', "после 130 с тишины ответ дошёл");
+        conn_drop(c);
+    }
+}
+
 static void t_halfclose_contract(void) {
     struct conn *c = ready_conn(sock_conn_tcp(45675, SRV_IP));
     int peer;
@@ -1589,9 +1667,9 @@ static int conn_slot_avail(void) {
     return g_free_n || g_nslots < g_slots_cap;
 }
 
-/* Заполнить таблицу целиком свежими TCP, кроме одного потока UDP с заданными портом и
- * возрастом, и спросить conn_new о новом месте. Возвращает, отдали ли место этого потока. */
-static int full_table_gives_udp(uint16_t dport, int idle_s) {
+/* Все соединения свежие, кроме одного с заданным возрастом. Проверяем,
+ * отдаст ли conn_new его место новому соединению. */
+static int full_table_evicts(int udp, uint16_t dport, int idle_s) {
     struct conn *u = NULL;
     int n = 0;
     while (conn_slot_avail()) {
@@ -1604,8 +1682,8 @@ static int full_table_gives_udp(uint16_t dport, int idle_s) {
         c->last = g_now_s;
         if (!u) {
             u = c;
-            c->is_udp = 1;
-            c->key.proto = 17;
+            c->is_udp = udp;
+            c->key.proto = udp ? 17 : 6;
             c->key.dport = dport;
             c->last = g_now_s - idle_s;
         }
@@ -1636,11 +1714,11 @@ static int full_table_gives_udp(uint16_t dport, int idle_s) {
  * соединениям, включая обычный TCP. Живой поток QUIC с тем же простоем не трогается, и DNS,
  * ответ на который ещё может прийти, тоже. */
 static void t_dns_evict(void) {
-    /* Сам стенд: поток, молчащий дольше IDLE_EVICT_S, вытеснялся и прежде. */
-    check(full_table_gives_udp(443, IDLE_EVICT_S + 10), "I-055: стенд — молчащий дольше 120 с вытесняется");
-    check(full_table_gives_udp(53, 15), "I-055: таблица полна — молчащий 15 с поток DNS уступает место");
-    check(!full_table_gives_udp(443, 15), "I-055: поток UDP не на порт 53 с тем же простоем не вытесняется");
-    check(!full_table_gives_udp(53, 3), "I-055: поток DNS, молчащий 3 с, не вытесняется");
+    check(!full_table_evicts(0, 443, 130), "таблица полна — открытый TCP после 130 с тишины не вытесняется");
+    check(full_table_evicts(1, 443, IDLE_EVICT_S + 10), "I-055: стенд — молчащий дольше 120 с вытесняется");
+    check(full_table_evicts(1, 53, 15), "I-055: таблица полна — молчащий 15 с поток DNS уступает место");
+    check(!full_table_evicts(1, 443, 15), "I-055: поток UDP не на порт 53 с тем же простоем не вытесняется");
+    check(!full_table_evicts(1, 53, 3), "I-055: поток DNS, молчащий 3 с, не вытесняется");
 }
 
 /* Поток UDP с заданным простоем и признаком ответа узла — через проход сроков. Возвращает, закрыл ли его
@@ -5022,6 +5100,12 @@ static void t_listen_dual(void) {
         struct pollfd pf = { .fd = l, .events = POLLIN };
         int a = poll(&pf, 1, 500) > 0 ? accept(l, NULL, NULL) : -1;   /* очередь ядра пополняется не мгновенно */
         if (a < 0) break;
+        int ka = 0, idle = 0, ms = 0;
+        socklen_t len = sizeof ka;
+        check(!getsockopt(a, SOL_SOCKET, SO_KEEPALIVE, &ka, &len) && ka &&
+              !getsockopt(a, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &len) && idle == IDLE_EVICT_S &&
+              !getsockopt(a, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, &len) && ms == idle * 1000,
+              "принятый сокет унаследовал проверку клиента и срок подтверждения");
         struct sockaddr_storage ps;
         socklen_t psl = sizeof ps;
         getpeername(a, (struct sockaddr *)&ps, &psl);
@@ -5659,6 +5743,7 @@ static void t_worker_start(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--host-bounds")) return t_host_bounds();
     if (argc == 2 && !strcmp(argv[1], "--spare-clock")) return t_spare_clock();
     if (argc == 2 && !strcmp(argv[1], "--pool-watch-generation")) { t_pool_watch_generation(); return g_fail; }
     if (argc == 2 && !strcmp(argv[1], "--pool-active")) return active_child();
@@ -5691,6 +5776,12 @@ int main(int argc, char **argv) {
     g_now_ns = now_ns();
     g_now_s = (time_t)(g_now_ns / 1000000000ull);
 
+    if (argc == 2 && !strcmp(argv[1], "--idle")) {
+        t_idle_tcp();
+        t_dns_evict();
+        t_udp_unreplied();
+        return g_fail;
+    }
     t_no_connectors();
     t_sess_reap();
     t_hs_deadline();
@@ -5712,6 +5803,7 @@ int main(int argc, char **argv) {
     t_close_drain_progress();
     t_close_drain_stall_reset();
     t_close_drain_real_reader();
+    t_idle_tcp();
     t_halfclose_contract();
     t_udp_closed_reopen();
     t_sock_path();

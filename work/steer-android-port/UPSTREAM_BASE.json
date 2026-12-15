@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/splify2/steer.git",
-  "tag": "v2.5.0",
-  "revision": "0f6b85d652f8573f3c3eacde0e709a0b8d12a154",
-  "tree": "7efb67fd54ad04ac89b29d3d974f10fafe9b5063",
+  "tag": "v2.5.1",
+  "revision": "753856f966fe71325fc85a1d2f9c852dbb02b249",
+  "tree": "e5e1b49cd61629171beb07cb8aac7d29db20dfaf",
   "integrationMode": "unmodified"
 }
