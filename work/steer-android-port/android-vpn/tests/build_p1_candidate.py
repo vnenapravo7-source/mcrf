@@ -192,7 +192,7 @@ def main():
         capabilities = json.loads(payload['assets/steer-capabilities.json'])
         if capabilities.get('mcrf_snapshot_model') != 2 or capabilities.get('candidate_only') is not True or capabilities.get('runtime_accepted') is not False:
             raise RuntimeError('Candidate capability recipe not compiled')
-        if priority==2 and capabilities.get('independent_probe')!='native_https_204_fresh_worker_v1':
+        if priority==2 and capabilities.get('independent_probe')!='native_https_204_parallel_fresh_worker_v1':
             raise RuntimeError('Independent probe candidate capability not compiled')
         if priority==2 and capabilities.get('route_backend')!='native_protocol_internal_socks_1':
             raise RuntimeError('Per-server protocol bridge candidate capability not compiled')

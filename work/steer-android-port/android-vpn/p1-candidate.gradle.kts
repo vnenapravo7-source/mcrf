@@ -37,7 +37,7 @@ capabilities.putAll(mapOf(
     "candidate_only" to true, "runtime_accepted" to false
 ))
 if(p2Candidate)capabilities.putAll(mapOf("port_version" to "2.5.0-p2-candidate.$candidateCode",
-    "independent_probe" to "native_https_204_fresh_worker_v1",
+    "independent_probe" to "native_https_204_parallel_fresh_worker_v1",
     "route_backend" to "native_protocol_internal_socks_1"))
 capabilities["unsupported"] = (capabilities.getValue("unsupported") as List<*>).filterNot { it in setOf("per_rule_dns", "mixed_local_proxy") }
 capabilities["managed_dns_limits"] = mapOf("mapping_capacity" to 32768, "mapping_reuse" to "never_within_process",

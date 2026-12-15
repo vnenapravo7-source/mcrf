@@ -59,7 +59,7 @@ public final class SteerCore {
                                             String stateDir,int timeoutMs,SocketProtector protector);
     /** Source-only independent HTTPS probe. Never establishes a VPN/TUN and
      * never returns an ACK for worker death. Host must retire the exact worker
-     * before publishing the latency or starting another run. */
+     * before publishing the latency or reusing its process slot. */
     public static long probeHttps(String url,String dialIpv4,String targetIp,String host,String path,
                                  String stateDir,int timeoutMs,SocketProtector protector) {
         synchronized(SteerCore.class) {

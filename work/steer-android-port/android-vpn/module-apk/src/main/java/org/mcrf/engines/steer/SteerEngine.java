@@ -165,9 +165,10 @@ public final class SteerEngine implements Engine {
                 && !stopping && !host.stopping(request.generation);
     }
     /** Additive, capability-gated entry. Host invokes this only in a fresh
-     * dedicated probe worker and observes worker death before publishing it. */
+     * dedicated probe worker and observes worker death before publishing it.
+     * Parallel probes require distinct processes, state directories and hosts. */
     public long probeHttps(String profile,String settings,String dialIpv4,String directory,long generation,Host host) throws Exception {
-        if(host==null||generation<=0||!"native_https_204_fresh_worker_v1".equals(
+        if(host==null||generation<=0||!"native_https_204_parallel_fresh_worker_v1".equals(
                 new JSONObject(BuildConfig.CORE_CAPABILITIES).opt("independent_probe"))||SteerCore.nativeProbeSchema()!=1)
             throw new IllegalArgumentException("INDEPENDENT_PROBE_NOT_ADVERTISED");
         JSONObject input=new JSONObject(settings);

@@ -10,7 +10,12 @@ class SteerProbeAdmissionTest {
         assertFalse(SteerSnapshotContract.parse(base()).independentProbe)
         for(value in listOf<Any>(true,1,"true","https","native_https_204_fresh_worker_v2"))
             assertFalse(SteerSnapshotContract.parse(base().put("independent_probe",value)).independentProbe)
-        assertTrue(SteerSnapshotContract.parse(base().put("independent_probe",SteerProbeSpec.CAPABILITY)).independentProbe)
+        val legacy = SteerSnapshotContract.parse(base().put("independent_probe","native_https_204_fresh_worker_v1"))
+        assertTrue(legacy.independentProbe)
+        assertFalse(legacy.parallelProbe)
+        val parallel = SteerSnapshotContract.parse(base().put("independent_probe","native_https_204_parallel_fresh_worker_v1"))
+        assertTrue(parallel.independentProbe)
+        assertTrue(parallel.parallelProbe)
     }
     @Test fun privateProtocolBridgeRequiresItsOwnExactDeclaration(){
         assertFalse(SteerSnapshotContract.parse(base().put("independent_probe",SteerProbeSpec.CAPABILITY)).internalRouteBackend)
