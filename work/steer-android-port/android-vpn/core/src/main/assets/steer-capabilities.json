@@ -75,6 +75,8 @@
   "ipv4_compatibility": "managed_dns_a_only",
   "local_proxy": "authenticated_http_socks_vpn",
   "local_proxy_flow": "observed_control_request",
+  "independent_probe": "native_https_204_fresh_worker_v1",
+  "route_backend": "native_protocol_internal_socks_1",
   "per_app_routing": "original_socket_uid",
   "per_flow_routing": "original_socket_tuple",
   "per_rule_dns": "owned_udp_doh_dot",
