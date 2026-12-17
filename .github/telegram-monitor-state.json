@@ -54,7 +54,7 @@
     },
     "659284023": {
       "category": "android",
-      "count": 41
+      "count": 42
     },
     "663311299": {
       "category": "engines",
@@ -546,11 +546,11 @@
     },
     "689482724": {
       "category": "android",
-      "count": 81
+      "count": 83
     },
     "747860791": {
       "category": "android",
-      "count": 5
+      "count": 7
     },
     "747865135": {
       "category": "android",
@@ -878,7 +878,7 @@
     },
     "754498418": {
       "category": "android",
-      "count": 6
+      "count": 8
     },
     "779547113": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 144
+      "count": 145
     },
     "780188213": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 224
+      "count": 225
     },
     "784159022": {
       "category": "android",
@@ -1066,7 +1066,7 @@
     },
     "852026743": {
       "category": "android",
-      "count": 71
+      "count": 72
     },
     "852027026": {
       "category": "android",
@@ -1078,7 +1078,7 @@
     },
     "852028924": {
       "category": "android",
-      "count": 12
+      "count": 13
     },
     "852029220": {
       "category": "android",
@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 39
+      "count": 40
     },
     "852030188": {
       "category": "android",
@@ -1098,7 +1098,7 @@
     },
     "852031287": {
       "category": "android",
-      "count": 9
+      "count": 10
     },
     "852031495": {
       "category": "android",
@@ -1114,7 +1114,7 @@
     },
     "852032145": {
       "category": "android",
-      "count": 25
+      "count": 26
     },
     "852032333": {
       "category": "android",
@@ -1126,15 +1126,6 @@
     }
   },
   "days": {
-    "2026-11-12": {
-      "android": 3,
-      "engines": 10,
-      "partial": false,
-      "star_delta": 0,
-      "stars": 12,
-      "uncertain": true,
-      "windows": 1
-    },
     "2026-11-13": {
       "android": 2,
       "engines": 8,
@@ -1440,10 +1431,19 @@
       "stars": 29,
       "uncertain": true,
       "windows": 0
+    },
+    "2026-12-17": {
+      "android": 14,
+      "engines": 0,
+      "partial": false,
+      "star_delta": 0,
+      "stars": 29,
+      "uncertain": true,
+      "windows": 0
     }
   },
   "last_daily_date": "2026-12-15",
-  "observed_at": "2026-12-16T21:41:21.874267+03:00",
+  "observed_at": "2026-12-17T03:38:09.497399+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
