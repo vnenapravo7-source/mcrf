@@ -89,18 +89,39 @@ struct l4match {
      * список с подменой — своя группа и свой набор (имя с «_pN», как у сужения), иначе подмена
      * задела бы соседние домены того же выхода. */
     uint16_t override_port;
+    /* QUIC ВЫКЛЮЧЕН (`quic: block` правила v2): UDP/443 к назначениям правила отвергается, и
+     * браузер сразу уходит на TCP. Признак живёт здесь по той же причине, что override_port: он
+     * делит группы и имена наборов (правило с quic и без него на одни и те же адреса — разные
+     * правила nft, а общий набор объединил бы их), а каждое место, сравнивающее сужения, уже
+     * зовёт l4match_same. Ставит разбор у КОПИИ списка правила (v2.c, quic_clone), список в
+     * спеке остаётся прежним. Сужением по протоколу и портам он не является (l4match_plain). */
+    uint8_t quic_block;
+    /* ТОРРЕНТЫ (`torrent: block | direct` правила v2): трафик BitTorrent клиентов правила, который
+     * ушёл бы в выход правила, отвергается (TORRENT_BLOCK) или идёт напрямую (TORRENT_DIRECT).
+     * Признак живёт здесь по той же причине, что quic_block: правило с ним и без него на одни и те
+     * же адреса — разные правила nft и разные наборы. Ставит разбор у КОПИИ списка правила (v2.c,
+     * rule_list_clone). Распознавание и запоминание — compile/torrent.c. */
+    uint8_t torrent;
 };
+enum { TORRENT_ALLOW = 0, TORRENT_BLOCK = 1, TORRENT_DIRECT = 2 };
 
 /* Сужения нет вовсе — то есть канал ведёт себя ровно как канал схемы 1. NULL считается
  * отсутствием сужения: так вызывающему, у которого сужения быть не может, не нужен
  * пустой объект на стеке. */
 static inline int l4match_empty(const struct l4match *m) {
+    return !m || (m->proto == CH_PROTO_ANY && m->ports_n == 0 && !m->override_port &&
+                  !m->quic_block && !m->torrent);
+}
+
+/* Нет именно сужения (протокол, порты, подмена порта) — выключенный QUIC и торренты не в счёт. Для текста
+ * правил и пояснений: там важно, что совпадает, а не чем группы различаются. */
+static inline int l4match_plain(const struct l4match *m) {
     return !m || (m->proto == CH_PROTO_ANY && m->ports_n == 0 && !m->override_port);
 }
 
 /* Вид выхода — модуль в src/kinds (kind.h, docs/architecture.md, раздел 2, правило 1). Что
  * такое каждый вид и чем он отличается от соседей, записано в шапке его файла: direct.c,
- * interface.c, vless.c, xsteer.c, zapret.c, tgws.c, awg.c. */
+ * interface.c, vless.c, xsteer.c, tgws.c, awg.c. */
 
 /* Что делать с трафиком выхода, когда ни одно его устройство не работает.
  *
@@ -151,140 +172,10 @@ struct out_obfs {
  * «Вид выхода»). Прежде все поля всех видов лежали рядом, и поле одного вида читал другой (путь
  * `conf` у awg жил в поле xsteer): у каждого вида теперь своё, и заполняет его только разбор его
  * модуля (src/kinds/<вид>.c). Читать поле чужого вида нельзя — там настройка того, чей это выход;
- * помощники спрашивают свою настройку у вида (out_vless, out_xsteer, out_tgws в kind.h). */
+ * помощники видов ядра спрашивают свою настройку у вида (iface_obfs в kind.h). Вид плагина держит ключи по схеме
+ * манифеста (struct plugin_out), а его помощник читает их из {conf}. */
 struct iface_cfg {
     struct out_obfs obfs;
-};
-
-/* ПУЛ УЗЛОВ туннеля по подписке (ключи `active`, `by`, `interval`, `silence` спеки v2; src/tunnel/
- * pool.c). Ноль — ключа нет, действует умолчание: один активный узел, раздача connection, проверка
- * раз в 60 с, порог молчания 20 с. silence_s -1 — порог выключен явно (`silence: 0`). */
-struct tun_pool {
-    int active;                 /* сколько узлов кандидатов работают сразу */
-    int by;                     /* enum group_by: те же значения, что у by группы balance */
-    int interval_s;             /* период проверки каждого активного узла */
-    int silence_s;              /* порог молчания узла на живом соединении */
-};
-
-struct vless_cfg {
-    /* Откуда брать узлы. Подписка, а не один узел, потому что
-     * failover между узлами — то же самое, что между устройствами, и списком он и
-     * выражается. Файл, а не URL: скачивание это дело управляющего слоя, движок читает
-     * то, что ему положили — см. правило про списки в README. */
-    char sub_file[256];
-    /* Какие узлы подписки брать и в каком порядке предпочтения. ПУСТОЙ список (умолчание)
-     * означает «первый рабочий среди всех пригодных»: тогда выбор делает проверка при
-     * подъёме, а не человек, угадывающий номер.
-     *
-     * Список, а не один номер, потому что между узлами подписки нужен ровно тот же перебор,
-     * что между устройствами выхода: человек выбирает три локации из двадцати шести и
-     * ставит их в порядке предпочтения, а живого выбирает движок. Одиночное `node` осталось
-     * сокращением для списка из одного элемента — той же парой, что `device`/`devices`.
-     *
-     * Номера — среди ПРИГОДНЫХ узлов, то есть те же, что печатает `steer vless-nodes`. Одно
-     * значение слова «номер узла» на весь проект (см. cmd_vless_nodes). */
-    int *nodes;                 /* арена спеки, nodes_n записей (NULL при 0) */
-    size_t nodes_n;
-    /* Ключ `transport:` спеки v2 — какими транспортами узлов подписки туннелю ходить: биты
-     * TT_* ниже, 0 — любыми (ключа нет; v1 его не знает).
-     *
-     * ФИЛЬТР, А НЕ ЗАМЕНА. Транспорт — свойство входа на сервере (inbound у Xray): сервер
-     * слушает ws или tcp, и клиент, пришедший к tcp-входу с кадрами WebSocket, получит
-     * отказ. Узлы с транспортом приходят из подписки — ссылкой (`type=`) или конфигом
-     * (`network`), — поэтому `transport:` у выхода может только ВЫБРАТЬ среди них, а не
-     * переделать чужие. Нужен он тому, у кого панель отдаёт один сервер в нескольких видах
-     * («NL reality», «NL ws через CDN»): `transport: ws` держит туннель на узлах, идущих через
-     * CDN, и при обновлении подписки, когда номера узлов уехали, — без правки `nodes`.
-     *
-     * Вместе с `nodes` — пересечение: из выбранных номеров берутся узлы с этими транспортами;
-     * ни одного не осталось — туннель не поднимается и называет причину (vlmain.c), а не
-     * уходит на узел, которого человек не выбирал. Номера при этом не сдвигаются: они по-прежнему
-     * среди всех пригодных узлов, как печатает `steer vless-nodes`. */
-    unsigned transports;
-    /* Ключ `insecure:` спеки v2 — не проверять сертификат узлов security=tls этого выхода. Явный
-     * отказ от проверки, по одному на выход и по умолчанию выключенный: подписка выключить её
-     * не может (узел с allowInsecure в подписке без этого ключа пропускается, sub.c). Значит
-     * ответственность за «мне всё равно, кто на том конце» лежит на человеке, а не на панели
-     * продавца. Диагностика (`steer diag`) и status предупреждают, пока ключ включён; подпись
-     * Reality он не затрагивает. */
-    int insecure;
-    /* Ключи `exclude:` и `exclude_name:` спеки v2 — какие узлы подписки не брать в кандидаты
-     * (страна по флагу в имени, кусок имени; src/model/nodesel.h). Только отбор: номера `nodes`
-     * от него не сдвигаются, вместе с `nodes` и `transport` — пересечение. */
-    struct node_exclude excl;
-    struct tun_pool pool;       /* active, by, interval, silence */
-};
-
-/* hysteria2 (kind: tunnel, protocol: hysteria2). Узлы берутся из подписки так же, как у vless, —
- * файл и выбор кандидатов с тем же смыслом (см. vless_cfg), — а вот транспорта нет: hysteria2 это
- * QUIC целиком, и выбирать между tcp и ws ему нечем. Ключ `transport` у такого выхода — ошибка
- * разбора, а не молча проглоченное слово. */
-struct hy2_cfg {
-    char sub_file[256];
-    int *nodes;                 /* арена спеки, nodes_n записей (NULL при 0), как у vless_cfg */
-    size_t nodes_n;
-    struct node_exclude excl;   /* exclude, exclude_name — как у vless_cfg */
-    /* Из ключей пула — только interval (период проверки узла) и silence (срок простоя QUIC):
-     * соединение с узлом у hysteria2 одно на все потоки, и active/by разбор отвергает. */
-    struct tun_pool pool;
-};
-
-/* Протоколы прокси (kind: tunnel, protocol: trojan|shadowsocks|socks|http|vmess) — модуль
- * steer-proxy. Узлы из подписки, как у vless; транспорт берётся из ссылки узла (у trojan/vmess он
- * есть, у ss/socks/http — голый tcp), поэтому ключа `transport` у выхода нет. proto — enum px_proto
- * (хранится числом: spec.h не знает proxy.h). Пять видов делят одну настройку. */
-struct proxy_cfg {
-    int proto;                  /* enum px_proto */
-    char sub_file[256];
-    int *nodes;
-    size_t nodes_n;
-    int insecure;               /* не проверять сертификат узлов security=tls (trojan/vmess/http) */
-    struct node_exclude excl;   /* exclude, exclude_name — как у vless_cfg */
-    struct tun_pool pool;       /* active, by, interval, silence — как у vless */
-};
-
-/* Исключение узлов — в подпись помощника (kind_helper.sig): клиент отбирает кандидатов при старте,
- * и смена exclude без перезапуска не вступила бы в силу. Пусто — подпись прежняя. */
-static inline void kind_sig_excl(unsigned long long *h, const struct node_exclude *x) {
-    if (x->cc_n) kind_sig_mix(h, "exclude", 8);
-    for (size_t i = 0; i < x->cc_n; i++) kind_sig_mix(h, x->cc[i], 2);
-    if (x->names_n) kind_sig_mix(h, "exclude_name", 13);
-    for (size_t i = 0; i < x->names_n; i++) kind_sig_mix(h, x->names[i], strlen(x->names[i]) + 1);
-}
-
-/* Транспорты узла туннеля — имена как в ссылке узла (type=) и биты для vless_cfg.transports. */
-enum { TT_TCP = 1u << 0, TT_GRPC = 1u << 1, TT_XHTTP = 1u << 2, TT_WS = 1u << 3,
-       TT_HTTPUPGRADE = 1u << 4, TT_COUNT = 5 };
-static inline const char *tunnel_transport_name(unsigned i) {
-    switch (i) {
-    case 0: return "tcp";
-    case 1: return "grpc";
-    case 2: return "xhttp";
-    case 3: return "ws";
-    case 4: return "httpupgrade";
-    default: return "";
-    }
-}
-/* Бит транспорта по имени; 0 — такого нет. */
-static inline unsigned tunnel_transport_bit(const char *s) {
-    for (unsigned i = 0; i < TT_COUNT; i++)
-        if (!strcmp(s, tunnel_transport_name(i))) return 1u << i;
-    return 0;
-}
-
-struct xsteer_cfg {
-    /* Путь к конфигурации в стиле wg. ПУТЬ, а не сами ключи, и
-     * это принципиально: спеку читает и печатает целиком управляющий слой, она уходит в
-     * status (его опрашивают раз в пять секунд), в diag и в резервную копию. Приватный
-     * ключ в ней означал бы ключ, уже покинувший коробку. По умолчанию выводится из
-     * имени выхода — держать два имени, которым позволено разойтись, незачем (то же
-     * решение, что с device). */
-    char conf[256];
-    /* Режим потока: записи по НАСТОЯЩЕМУ TCP вместо поддельного (см.
-     * src/proto/xsteer/xsstream.h). Нужен там, где сырой сокет недоступен — у провайдера, который его
-     * режет, в контейнере без CAP_NET_RAW, — и там, где хаб держит только этот режим.
-     * stream_port — порт хаба для потока; 0 означает «тот же, что в Endpoint». */
-    int stream, stream_port;
 };
 
 struct awg_cfg {
@@ -293,22 +184,13 @@ struct awg_cfg {
     char conf[256];
 };
 
+/* Настройка выхода внешнего модуля DPI (recheck, kind_ops с ключом KK_OPTS): в ядре самом такого
+ * вида нет, поле держит файл настройки модуля. */
 struct zapret_cfg {
-    /* Файл с ключами nfqws — по строке на ключ. ПУТЬ, а не сама
-     * стратегия, и по той же причине, что у conf xsteer: спека печатается целиком в status,
-     * в diag и в резервную копию, а стратегия обхода — это два десятка строк с путями к
-     * файлам-подделкам, которым там не место. Путь по умолчанию выводится из имени выхода.
-     *
-     * Кто этот файл пишет — управляющий слой (splify2): он знает каталог стратегий, а
-     * движок знает только, что файл надо отдать процессу. Тот же уговор, что со списками
-     * адресов: скачивание — не дело движка. */
+    /* Файл настройки — ПУТЬ, а не сама настройка, по той же причине, что у conf xsteer: спека
+     * печатается целиком в status, в diag и в резервную копию. Путь по умолчанию выводит модуль
+     * из имени выхода. */
     char opts[256];
-};
-
-struct tgws_cfg {
-    /* Домен точек веб-сокета: `kwsN.<домен>`. Чужой по природе (домен владельца
-     * роутера за Cloudflare либо общественный), поэтому поле, а не константа — см. tgws.c. */
-    char domain[128];
 };
 
 /* ГРУППА ВЫХОДОВ (kind: group, src/kinds/group.c; docs/architecture.md, «4в»).
@@ -330,7 +212,11 @@ enum group_pick { PICK_ORDER = 0, PICK_LATENCY, PICK_MANUAL, PICK_BALANCE };
  * одного устройства — на одном члене (sticky-sessions). Порядок — как в спеке (group_by_name). */
 enum group_by { BY_CONNECTION = 0, BY_SITE, BY_SITE_CLIENT };
 
+struct tag_list { const char **v; size_t n; };
+
 struct group_cfg {
+    struct tag_list members_tags;
+    size_t explicit_n;
     enum group_pick pick;
     /* Арена спеки (group_members_alloc): members, weight, alive, lat_ms, lat4_ms, lat6_ms — все
      * на members_n записей. Номер члена < SPEC_ANON_BASE — именованный выход, иначе безымянный
@@ -356,6 +242,10 @@ struct group_cfg {
     unsigned char *weight;
     /* balance: чем раздаются новые соединения (enum group_by); 0 — случайно. */
     int by;
+    /* `only` и `exclude` группы (pick: latency и order): какие члены брать по стране их ЖИВОГО узла —
+     * её читает сторож из файла состояния туннеля-члена (fogroup.c, fog_member_cc). names не
+     * используется. Массивы — в арене спеки. */
+    struct node_exclude ccsel;
     /* СОСТОЯНИЕ, а не настройка (как device и failed у выхода): что сторож выбрал в последнем
      * проходе. Заполняет outputs_adopt_active_st из памяти сторожа, разбор оставляет -1/нулями.
      * У группы с именованными членами cur и alive — решение подхвата по приговорам членов
@@ -365,7 +255,7 @@ struct group_cfg {
      * по которой выбирает сторож (-1 — не измерен); lat4_ms, lat6_ms — замеры по IPv4 и IPv6,
      * когда группа мерилась по обоим (-2 — по семействам не мерили: lat_ms и есть замер IPv4). */
     int cur;
-    unsigned char *alive;               /* по байту на члена: 1 — жив (раньше маска в 32 бита) */
+    unsigned char *alive;               /* по байту на члена: 1 — жив */
     int sel;
     int *lat_ms;
     int *lat4_ms, *lat6_ms;
@@ -394,11 +284,6 @@ struct out_keys {
     size_t nodes_n, nodes_cap;  /* nodes_cap ведёт spec_push у читателя формата */
     /* Какой из двух форм записан выбор узлов: `node` (сокращение) или `nodes` (список). */
     int node_one, node_many;
-    unsigned transports;        /* `transport:` спеки v2 (vless_cfg.transports) */
-    int insecure;               /* `insecure:` спеки v2 (vless_cfg.insecure) */
-    struct node_exclude excl;   /* `exclude:`, `exclude_name:` спеки v2 (vless_cfg.excl) */
-    struct tun_pool pool;       /* `active`, `by`, `interval`, `silence` спеки v2 (struct tun_pool) */
-    int by_set;                 /* `by` записан (у него ноль — значение connection) */
     /* `devices` спеки v1 — кандидаты в порядке предпочтения. В модели поля нет: пул устройств —
      * это группа (kind: group), её собирает перевод v1 (model/v1.c), а вид выхода только
      * решает, принимает ли он такой список вообще (KK_DEVICES — у interface). */
@@ -432,10 +317,10 @@ static inline const char *out_key(const struct out_keys *k, const char *v1, cons
  *            префикса не уходит ни в другой выход, ни в WAN никогда (fail-closed в forward_v6).
  *            Донор в спеке один.
  *   nat    — у пира один адрес, клиенты на ULA: steer сам ставит masquerade IPv6 на устройство
- *            выхода в своей таблице (исключение из «steer не трогает файрвол» — только по этому
- *            ключу), и IPv6 идёт по правилам, как IPv4.
+ *            выхода в своей таблице, если подмены у зоны ещё нет, и IPv6 идёт по правилам, как IPv4.
  *   off    — выход IPv6 не несёт, хотя вид умеет: IPv6 его правил отвергается, AAAA пустой.
- * Ключа нет — поведение 1.9, до байта (снимок генератора). Спека v1 ключа не знает.
+ * Ключа нет — на роутере подмена туннеля автоматическая при глобальном IPv6 LAN;
+ * аплинк IPv6 main и устройства с self-nat в ней не нуждаются.
  *
  * ТЕЛЕФОН. Раздачей IPv6 там владеет модуль Tethering Android, и префикса хоста в раздачу steer
  * не отдаст. По правилу «выразить всё, неприменимое — предупредить» routed и nat на телефоне
@@ -449,7 +334,23 @@ struct v6pfx {
     unsigned char len;
 };
 
+/* Настройка выхода вида плагина (kinds/plugin.h; docs плагинов — spec-fields.md). Строки и массивы —
+ * в арене спеки. Ядро ключей вида не разбирает: оно проверяет их по схеме из манифеста плагина и
+ * отдаёт помощнику как keys_json. */
+struct plugin_kind;
+struct plugin_out {
+    const struct plugin_kind *pk;   /* запись реестра: плагин, схема, caps, помощник, хуки */
+    const char *keys_json;          /* ключи вида после схемы, пути x-path — абсолютные */
+    uint32_t *ports;  size_t ports_n;   /* ресурсы выхода (alloc.json) */
+    uint32_t *queues; size_t queues_n;
+    /* Выход вида unavail: прежнее имя вида — ради status и отказов; у остальных NULL. */
+    const char *shown;
+    const char *derived_from;       /* Имя исходного выхода у экземпляра подписки для группы. */
+    unsigned unavailable_caps;      /* Известные свойства туннеля при пустом отборе стран. */
+};
+
 struct output {
+    struct tag_list tags;
     /* Пусто — безымянный выход, член группы, рождённый переводом v1 из `devices` (лежит в
      * sp->out за именованными, см. struct spec). */
     char name[32];
@@ -478,22 +379,40 @@ struct output {
      * обнулённого выхода — «напрямую», а нулевой номер значил бы первый выход. Смысл, проверки
      * и метка — в блоке «подложка» ниже (out_over, out_underlay_mark). */
     char over[32];
+    /* ВЛАДЕЛЕЦ: выход завёл плагин, а не человек (в спеке человека такого нет — `owner` пишет только
+     * подготовленная спека, spec_prepare). owner_plugin — id плагина; owner_out — выход плагина,
+     * развёрнутый его хуком expand (имя выхода человека, который стал группой), NULL у выхода,
+     * добавленного хуком pre_apply. NULL у обоих — выход человека. Строки — в арене спеки. Читать —
+     * out_owned_by и соседи ниже, не поля. Печать спеки человека такой выход пропускает: он часть
+     * записи своего владельца (kind: warp). */
+    const char *owner_plugin;
+    const char *owner_out;
+    /* Выход, развёрнутый с помощником (owner_out — он сам): вид плагина, которым он был записан, и его
+     * ключи по схеме (JSON) — для {conf} помощника (steer-api.md, 1.4). NULL у остальных. */
+    const char *owner_kind;
+    const char *owner_keys;
+    uint64_t owner_signature, owner_revision; /* daemon-local; never part of {conf} */
+    int canonical_members;
+    unsigned verdict_ttl; /* Только подготовленный член: без свежего member ok:1 непригоден. */
+    /* НЕДОСТУПНОСТЬ: вид выхода не работает здесь и сейчас — нужен плагин, плагин отключён, спека не
+     * подготовлена. Причина для человека; NULL — доступен. У такого выхода вид unavail (kind.h),
+     * он `failed` и живёт по своему on_fail, остальные выходы работают. unavail_plugin — id плагина,
+     * если он известен (поставить или включить его). */
+    const char *unavail;
+    const char *unavail_plugin;
     /* Настройка вида — ровно одна из этих, по kind. */
     union {
         struct iface_cfg iface;
-        struct vless_cfg vless;
-        struct hy2_cfg hy2;
-        struct proxy_cfg proxy;
-        struct xsteer_cfg xs;
         struct awg_cfg awg;
         struct zapret_cfg zp;
-        struct tgws_cfg tg;
         struct group_cfg grp;
+        struct plugin_out plg;
     };
     uint32_t mark;      /* 0 for direct: claiming a packet needs no mark */
+    uint32_t ct_mask;   /* поле выхода в ct mark действующей раскладки (registry_plan) */
     int table;
     /* IPv6 ОТ ХОСТА (ключ `ipv6` спеки v2, шаг 8 выпуска 1.10; устройство — у struct v6pfx ниже):
-     * как написано в спеке. OUT_V6_KIND — ключа нет, поведение 1.9. Спросить, что действует на
+     * как написано в спеке. OUT_V6_KIND — ключа нет, выбор автоматический. Спросить, что действует на
      * этой платформе, — out_ipv6_mode. */
     enum out_ipv6 ipv6;
     /* routed: префикс хоста. v6pfx_given — записан в спеке (`prefix:`); иначе это СОСТОЯНИЕ, как
@@ -521,6 +440,7 @@ struct output {
 /* КТО: клиенты правила. */
 struct spec_client {
     char name[32];                  /* пусто — безымянный (перевод v1) */
+    const char *owner_plugin;       /* добавлен хуком pre_apply плагина (арена спеки); NULL — клиент человека */
     /* Адреса, подсети и MAC — как на роутере; на телефоне ещё «self» и «uid:N[-M]» (см.
      * from_is_local). Адреса и MAC в одном клиенте нельзя: nft не умеет «или» внутри правила. */
     char (*from)[64];               /* арена спеки, from_n записей (NULL при 0) */
@@ -530,6 +450,7 @@ struct spec_client {
 /* ЧТО: назначения правила. */
 struct spec_list {
     char name[32];                  /* пусто — безымянный (перевод v1) */
+    const char *owner_plugin;       /* добавлен хуком pre_apply плагина (арена спеки); NULL — список человека */
     /* Пути — указатели на копии строк в арене спеки, а сами массивы указателей — тоже куски
      * арены ровно на *_n записей: число файлов в списке константой не ограничено. */
     const char **prefixes_files;
@@ -552,6 +473,7 @@ struct spec_list {
 /* КТО → ЧТО → КУДА. Порядок правил в спеке — приоритет: при пересечении побеждает то, что выше
  * (с поправкой на правила на устройство, dev_scope). */
 struct spec_rule {
+    const char *owner_plugin;       /* добавлено хуком pre_apply плагина (арена спеки); NULL — правило человека */
     /* Подпись, а не идентификатор: у канала v1 — его имя, и по-русски можно (label_ok). Уходит в
      * status, в журнал резолвера и в сообщения. */
     char name[32];
@@ -569,6 +491,11 @@ struct spec_rule {
      * address the client addressed. real-IP keeps hops legible and loses precision
      * only where two domains share one backend address. */
     int realip;
+    /* `quic: block` — UDP/443 к назначениям правила отвергается (сам признак лежит у копии
+     * списка правила, см. quic_block у l4match; это поле нужно печати спеки). */
+    int quic_block;
+    /* `torrent` — TORRENT_* (признак — у копии списка, l4match.torrent; это поле нужно печати). */
+    int torrent;
     /* ПРАВИЛО НА ОДНО УСТРОЙСТВО и потому старше любого глобального.
      *
      * ЗАЧЕМ ОТДЕЛЬНЫЙ ПРИЗНАК, если клиент и так умеет и адрес, и MAC. Порядок совпадения
@@ -601,7 +528,44 @@ struct spec_rule {
     int disabled;
     /* Апстрим DNS правила (`dns` правила v2): номер в sp->dns.up плюс один; 0 — общий. */
     unsigned dns;
+    /* ПОЛИТИКА СЕМЕЙСТВА IP правила (R-154, `family` и `on_family_unavailable` правила v2).
+     * family: 0 — оба (как всегда), 4 — только IPv4, 6 — только IPv6. Правило семейства не
+     * касается ни трафика, ни имён другого семейства: на AAAA имени под family=4 резолвер отвечает
+     * пустым ответом, на A имени под family=6 — тоже, а правило «весь трафик» с family=4 отвергает
+     * IPv6 своих клиентов (утечка IPv6 мимо выхода хуже, чем его отказ).
+     * fam_block — что делать, если IPv6 нужен (family=6), а выход его не несёт (dom6_ok): 0 —
+     * `fallback`, правило работает по IPv4; 1 — `block`, имена правила не получают адресов вовсе, и
+     * по IPv4 трафик не уходит. У family 0 и 4 поле смысла не имеет (разбор отвергает его у 4).
+     * Режим fake-IP правила — не отдельное поле: это `resolve` (realip выше). */
+    int family;
+    int fam_block;
 };
+
+/* Хвост имени набора по политике семейства правила: 0 — политики нет (имя прежнее, до байта),
+ * иначе буква: «v» — только IPv4, «w» — только IPv6 с запасным IPv4, «k» — только IPv6 без запаса.
+ * Правила с разной политикой не сливаются в один набор (разные половины набора и правила), и
+ * имя у них разное; букву, а не цифру, берём, чтобы не совпасть с двойником «<имя>6». */
+static inline char fam_tag_of(int family, int block) {
+    return family == 4 ? 'v' : family == 6 ? (block ? 'k' : 'w') : 0;
+}
+static inline char rule_famtag(const struct spec_rule *r) { return fam_tag_of(r->family, r->fam_block); }
+/* Дописать хвост к имени набора (после group_set_name*); 0 — ничего. Хвост не длиннее одного
+ * знака, и имя из 28 знаков плюс «6» двойника по-прежнему укладывается в 31 (старые ядра). */
+void set_name_famtag(char *name, size_t n, char tag);
+/* Какие половины правила остаются у правила с политикой семейства: биты 1 — IPv4, 2 — IPv6.
+ * v6_ok — несёт ли выход и клиенты IPv6 (dom6_ok). *blocked — осталось «ничего»: IPv6 нужен, а его
+ * нет, и запасного IPv4 правило не просило. Одна функция на компилятор и резолвер: разойдись их
+ * ответы — резолвер выдавал бы адрес, которого нет ни в одном правиле. */
+static inline int rule_fam_eff(const struct spec_rule *r, int v6_ok, int *blocked) {
+    if (blocked) *blocked = 0;
+    if (r->family == 4) return 1;
+    if (r->family == 6) {
+        if (v6_ok) return 2;
+        if (r->fam_block) { if (blocked) *blocked = 1; return 2; }
+        return 1;
+    }
+    return 3;           /* без политики — как было: половину IPv6 решают dom6_ok и forward_v6 */
+}
 
 /* DNS спеки v2 (раздел `dns`, docs/spec-v2.md): кэш ответов, апстримы и путь запроса к ним.
  * Режим по умолчанию (`dns.mode`) в модель отдельным полем не идёт: он уже разложен в realip
@@ -609,13 +573,13 @@ struct spec_rule {
  * (src/dnsd/tabfmt.h), а тот разбирает адрес апстрима тем же dnsurl_parse.
  *
  * Апстрим — это ОДИН сервер и путь до него. Транспорт выводится из схемы адреса: udp://, tcp://,
- * tls:// (DoT), https:// (DoH), quic:// (DoQ, RFC 9250).
+ * tls:// (DoT), https:// (DoH), quic:// (DoQ, RFC 9250), h3:// (DoH по HTTP/3, RFC 9114).
  * Имя сервера в tls:// и https:// разрешается не системным резолвером, а bootstrap: адресами
  * `ips` апстрима либо серверами `bootstrap` (свои у апстрима, иначе общие из `dns`). Запрос к
  * апстриму уходит напрямую (out == -1) или с меткой выхода out: это метка выхода-подложки, та же,
  * что у сокета туннеля `over` (out_underlay_mark), и та же цепочка postrouting_guard не даёт ему
  * уйти мимо устройства выхода. */
-enum dns_proto { DNSP_NONE = 0, DNSP_UDP, DNSP_TCP, DNSP_DOT, DNSP_DOH, DNSP_QUIC };
+enum dns_proto { DNSP_NONE = 0, DNSP_UDP, DNSP_TCP, DNSP_DOT, DNSP_DOH, DNSP_QUIC, DNSP_DOH3 };
 struct spec_dns_up {
     char name[32];
     char url[256];
@@ -630,6 +594,9 @@ struct spec_dns_up {
     size_t ips_n;
     char (*boot)[46];               /* арена спеки, boot_n записей */
     size_t boot_n;
+    /* `fragment: true` (только DoT и DoH): ClientHello уходит двумя записями TLS с разрезом внутри
+     * имени сервера (SNI) и паузой между двумя отправками — против DPI, ищущего SNI в одной записи. */
+    unsigned char frag;
     unsigned char inl;             /* задан в самом правиле (`dns: { url: … }`), а не в dns.upstreams */
     /* ГРУППА СЕРВЕРОВ (`{ servers: [имя, …], mode: race | failover }`): несколько апстримов как
      * один. grp — DNSG_RACE или DNSG_FAILOVER, 0 — это сервер, а не группа. У группы url, out, ips
@@ -642,6 +609,8 @@ struct spec_dns_up {
 };
 enum { DNSG_NONE = 0, DNSG_RACE = 1, DNSG_FAILOVER = 2 };
 struct spec_dns {
+    /* DNS и правила LAN для клиентов Tailscale/ZeroTier, включая exit-node. Умолчание — 0. */
+    int mesh_clients;
     long cache;                     /* записей кэша; 0 — кэша нет */
     /* Пределы срока жизни записи кэша, секунд: ответ живёт не меньше ttl_min и не дольше
      * ttl_max, отрицательный (NXDOMAIN, пустой ответ) — ttl_neg. Умолчания ставит разбор. */
@@ -656,32 +625,6 @@ struct spec_dns {
     unsigned other;
     char (*boot)[46];               /* общие серверы bootstrap, арена спеки */
     size_t boot_n;
-    /* ИМЕНА ПРАВИЛ — ТОЛЬКО IPv4: на AAAA имени под доменным правилом резолвер отвечает пустым
-     * ответом, какой бы ни был выход. Ставит перевод v1 (spec_parse_v1, src/model/v1.c) и больше
-     * никто; у спеки v2 поле нулевое.
-     *
-     * Зачем. До 1.9 резолвер гасил AAAA всех имён под правилом, и спеки v1 написаны при этом
-     * поведении. С 1.9 правило в выход с IPv6 получало на AAAA поддельный или настоящий IPv6
-     * (dom6_ok ниже) — и у спеки v1 это поведение новое, о котором её автор не просил: если
-     * туннель на той стороне IPv6 не везёт, клиент с двумя стеками сперва тратит время на попытку
-     * по IPv6 и лишь потом переходит на IPv4 (замечания проверки 1.9). В
-     * спеке v2 IPv6 — явная часть модели (раздел «4б»), и там ответы AAAA остаются.
-     *
-     * Почему поле, а не проверка версии спеки в резолвере. Резолвер спеку не видит вовсе: в
-     * режиме --table-fd он получает от демона готовую таблицу каналов (src/dnsd/tabfmt.h), и
-     * решение про AAAA едет в ней полем семейства — «4» вместо «46». Читает поле сборка таблицы
-     * (dch_fam, src/dnsd/table.c) — та же, что у демона, у `steer dnsd-table` и у резолвера со
-     * --spec, поэтому решение одно на всех. Слой модели говорит, что значит спека, слой
-     * резолвера — что с этим делать; номер формата дальше перевода не уходит.
-     *
-     * Компилятор поле НЕ читает (build_groups ставит dom6 по dom6_ok, как раньше): набор правил
-     * спеки v1 остаётся тем же до байта, что давал 1.9 (снимок tests/snapshot.sh), — с набором
-     * «<группа>6», v6-двойником и картой fakeip6. Они стоят пустыми: резолвер туда ничего не
-     * кладёт. Такое расхождение безопасно в эту сторону — правило без адресов ничего не забирает;
-     * опасное обратное (адрес без правила, которое его заберёт) не возникает: поле только
-     * снимает IPv6, а не добавляет. Строки IPv6 в списках (парный набор и двойник) от поля не
-     * зависят — речь только об ответах на AAAA. */
-    int names_v4;
 };
 
 /* Пользуется ли резолвер апстримом номер u (с нуля): он общий (`dns.upstream`), для имён вне
@@ -769,7 +712,25 @@ struct spec {
     size_t lan_dev_n;
     int traceroute_hops;
     struct spec_dns dns;
+    /* Спека прочитана из ПОДГОТОВЛЕННОЙ (spec.prepared.json с совпавшим ключом: хуки плагинов
+     * исполнены, выходы видов с разворотом заведены) — а не из спеки человека. Только в
+     * подготовленной спеке разбор принимает `owner` и вид plugin-device. */
+    int prepared;
+    /* Как читалась спека (LOAD_* ниже): разбор v2 решает по ним, недоступный ли вид — отказ или
+     * недоступный выход. Заполняет load_spec_mode до разбора. */
+    int load_flags;
+    /* Ключ подготовки: sha256 (hex) спеки человека, версий и манифестов плагинов с хуками. Длина —
+     * свойство sha256 (64 знака и нуль), а не выбранный предел. */
+    char prepared_key[65];
 };
+
+/* Общие имена для матчера nft, модели и diag. В lan.devices сохраняются только имена пользователя. */
+#define MESH_TS "tailscale"
+#define MESH_ZT "zt"
+#define MESH_NFT_NAMES "\"" MESH_TS "*\", \"" MESH_ZT "*\""
+static inline int mesh_device(const char *name) {
+    return !strncmp(name, MESH_TS, sizeof(MESH_TS)-1) || !strncmp(name, MESH_ZT, sizeof(MESH_ZT)-1);
+}
 
 /* ---- память спеки --------------------------------------------------------------------------
  *
@@ -1026,6 +987,22 @@ static inline const struct output *rule_out(const struct spec *sp, const struct 
     return &sp->out[r->out];
 }
 
+/* Используется включённым правилом или как член группы. */
+static inline int output_trace_ref(const struct spec *s, const struct output *o, const struct output *skip_group) {
+    if (!s) return 0;
+    for (size_t i=0;i<s->rule_n;i++) if (!s->rule[i].disabled && rule_out(s,&s->rule[i])==o) return 1;
+    for (size_t i=0;i<s->out_n;i++) {
+        if (&s->out[i]==skip_group) continue;
+        const struct group_cfg *g = out_group(&s->out[i]);
+        for (size_t j=0;g && j<g->members_n;j++) if (spec_out(s,g->members[j])==o) return 1;
+    }
+    return 0;
+}
+
+static inline int output_trace_used(const struct spec *s, const struct output *o) {
+    return output_trace_ref(s, o, NULL);
+}
+
 /* The port `steer dnsd` listens on and the redirect points at. One constant, so
  * the two halves cannot disagree about where DNS is being steered. */
 #define DNS_PORT 5300
@@ -1046,6 +1023,41 @@ static inline unsigned out_caps(const struct output *o) {
 }
 static inline int out_has_cap(const struct output *o, unsigned cap) { return (out_caps(o) & cap) != 0; }
 
+/* ---- выход и плагин (spec-fields.md, раздел 1) ----------------------------------------------
+ *
+ * Поля владельца и недоступности читают только эти функции: как хранится «выход завёл плагин»,
+ * знает один заголовок, и перенос строк из арены в иное место не потребует правки читателей
+ * (supd, status, v2print, awg, помощник warpbox). */
+
+/* Выход принадлежит плагину plugin (NULL — любому) и развёрнут из его выхода out (NULL — любому
+ * выходу плагина, в том числе добавленному pre_apply). Выход человека не принадлежит никому. */
+static inline int out_owned_by(const struct output *o, const char *plugin, const char *out) {
+    if (!o || !o->owner_plugin) return 0;
+    if (plugin && strcmp(o->owner_plugin, plugin) != 0) return 0;
+    if (out && (!o->owner_out || strcmp(o->owner_out, out) != 0)) return 0;
+    return 1;
+}
+/* id плагина-владельца; NULL — выход человека. */
+static inline const char *out_owner_plugin(const struct output *o) { return o->owner_plugin; }
+/* Причина недоступности для человека; NULL — выход доступен. */
+static inline const char *out_unavail(const struct output *o) { return o->unavail; }
+/* Запись реестра вида плагина; NULL — вид ядра (и недоступный выход: записи у него нет). */
+static inline const struct plugin_kind *out_plugin_kind(const struct output *o) {
+    return kind_of(o)->plugin ? o->plg.pk : NULL;
+}
+/* Ключи вида плагина после проверки по схеме (JSON-объект); NULL — не плагинный выход. */
+static inline const char *out_plugin_keys(const struct output *o) {
+    return kind_of(o)->plugin ? o->plg.keys_json : NULL;
+}
+
+static inline const char *out_derived_from(const struct output *o) {
+    return out_plugin_kind(o) || o->unavail ? o->plg.derived_from : NULL;
+}
+static inline const char *out_member_name(const struct output *o) {
+    const char *origin = out_derived_from(o);
+    return origin ? origin : o->name;
+}
+
 /* Выход, у которого есть устройство и своя таблица маршрутизации. vless сюда входит:
  * его TUN — такое же устройство, и вся логика меток, маршрутов и проверок к нему
  * применима без изменений. Одна функция вместо повторения условия в пяти местах —
@@ -1055,12 +1067,11 @@ static inline int out_has_device(const struct output *o) { return out_has_cap(o,
 
 /* Выход, которому нужна СВОЯ МЕТКА, чтобы его трафик можно было узнать в ядре.
  *
- * Не то же самое, что out_has_device, и разошлись они на kind=zapret: у того устройства нет
- * и таблицы маршрутизации нет (пакет уходит обычным маршрутом), а метка есть — по ней
- * цепочка postrouting отдаёт пакет нужному экземпляру nfqws. Пока условие было одно на две
- * надобности, добавление такого вида означало бы выход, помеченный ничем: правило канала
- * встало бы, а трафик в очередь не попал бы, и понять это было бы нечем — правила выглядят
- * применёнными.
+ * Не то же самое, что out_has_device, и разошлись они на видах без устройства (tgws, модуль
+ * DPI): у них нет таблицы маршрутизации, а метка есть — по ней правила узнают трафик выхода.
+ * Пока условие было одно на две надобности, добавление такого вида означало бы выход,
+ * помеченный ничем: правило канала встало бы, а трафик никуда не попал бы, и понять это было
+ * бы нечем — правила выглядят применёнными.
  *
  * direct метки не получает по-прежнему: заявлять пакет ничем не нужно, он и так идёт туда. */
 static inline int out_needs_mark(const struct output *o) { return out_has_cap(o, KC_MARK); }
@@ -1073,7 +1084,7 @@ static inline int out_needs_mark(const struct output *o) { return out_has_cap(o,
  * срок жизни записи. Значит ставить её можно только тем выходам, которым она ДЕЙСТВИТЕЛЬНО
  * нужна, а не всем подряд «на всякий случай».
  *
- * Кому нужна. Выходу kind=zapret — по ней цепочка postrouting узнаёт соединение после
+ * Кому нужна. Выходу модуля DPI — по ней цепочка postrouting узнаёт соединение после
  * хука forward, где метку пакета переписывают чужие (Tailscale). Выходам с устройством —
  * из-за выгрузки потоков: после установления соединения наша цепочка видит единицы пакетов
  * вместо тысяч, и пересмотреть маршрут (или применить запрет on_fail=drop) можно только по
@@ -1109,6 +1120,17 @@ static inline int out_engine_managed(const struct output *o) { return out_has_ca
  * Отсюда одна функция для решения и разные тексты в сообщениях. */
 static inline int out_self_natting(const struct output *o) { return out_has_cap(o, KC_SELF_NAT); }
 
+/* Устройству нужна подмена IPv4 от steer, если её не обеспечивает внешний firewall.
+ * Генератор проверяет действующие правила зоны отдельно для каждого семейства. */
+static inline int out_nat4_by_steer(const struct output *o) {
+    /* lo — не туннель: подмена адреса на петле роняет локальные пакеты (EPERM у sendto), а выход на lo
+     * бывает у стендов и у схем, где «туннель» — локальный прокси (стенд tests/dnsgroups.sh). */
+    /* На телефоне (plat()->iptables_masq) подмену выходов и так ставит ядро — правилами iptables при apply
+     * (daemon/apply.c, iptables_masq_sync): своя цепочка nft там была бы второй. */
+    return out_has_device(o) && !out_group(o) && !out_self_natting(o) && o->device[0] &&
+           strcmp(o->device, "lo") != 0 && !plat()->iptables_masq;
+}
+
 /* Выход, трафик которого общий обход DPI трогать НЕ должен.
  *
  * Это все виды, кроме kind=direct, и исключение здесь ровно одно — оно же и есть смысл
@@ -1129,8 +1151,7 @@ static inline int out_self_natting(const struct output *o) { return out_has_cap(
  * вида выхода — и разошлись бы молча, потому что правила у обоих выглядят исправно. */
 static inline int out_skips_zapret(const struct output *o) {
     /* На телефоне zapret нет (решение владельца: «zapret не надо», .zapret = 0 в
-     * src/platform/android.c) — ни системного, которому бит говорит «не твоё», ни своего
-     * kind=zapret (спека его отвергает, см. src/kinds/zapret.c). Бит ставить некому читать, а
+     * src/platform/android.c) — системного, которому бит говорит «не твоё». Бит ставить некому читать, а
      * стоит он в бите 30 — там, где netd отдаёт производителю два бита метки (Fwmark.h:
      * vendor, 29-30). Ноль здесь снимает и бит в правилах разметки, и цепочку failopen,
      * которая существует только ради него (out_failopen_capable ниже). */
@@ -1166,11 +1187,14 @@ static inline int out_skips_zapret(const struct output *o) {
  * внешних пакетов туннеля. Набор же отвечает ровно на вопрос «пущен ли выход напрямую», и
  * ответ на него уже есть у сторожа.
  *
- * Только выходы с устройством (interface, vless, xsteer): у kind=zapret on_fail выражает
- * флаг bypass очереди (см. generate), у tgws on_fail бывает только drop. Цепочка и набор
+ * Только выходы с устройством (interface, vless, xsteer): у модуля DPI on_fail выражает
+ * флаг bypass очереди, у tgws on_fail бывает только drop. Цепочка и набор
  * ставятся, лишь если в спеке есть такой выход с on_fail не drop, — остальным на каждый
  * пакет лишний поиск ни к чему. */
 #define FAILOPEN_SET "failopen"
+/* Карта «метка выхода → порт слушателя модуля» (R-152): ставит compile (build_tcp_redir), ведёт
+ * демон (tcp_redir_sync в failover.c). */
+#define TCP_REDIR_MAP "tcp_redir"
 /* ВЫХОД, КОТОРЫЙ ВООБЩЕ БЫВАЕТ «ПУЩЕН НАПРЯМУЮ»: с устройством и с on_fail не drop. Отдельно от
  * out_failopen_capable, потому что у набора FAILOPEN_SET после проверки на QEMU 04664a5
  * (docs/architecture.md, раздел 2, «Набор правил») два читателя, а не один:
@@ -1189,16 +1213,22 @@ static inline int out_failopen_capable(const struct output *o) {
     return out_releasable(o) && out_skips_zapret(o);
 }
 
-/* Похожа ли строка списка на адресную запись: «10.0.0.1», «10.0.0.0/8» или диапазон
- * «10.0.0.1-10.0.0.9». Всё остальное непустое и не комментарий — доменное правило.
+/* Похожа ли строка списка на адресную запись ПО ФОРМЕ: «10.0.0.1», «10.0.0.0/8», диапазон
+ * «10.0.0.1-10.0.0.9», то же для IPv6 — и испорченные адреса вроде «300.1.1.1» или «10.0.0.0/33».
+ * Всё остальное непустое и не комментарий — доменное правило.
  *
  * Одна функция на двух читателей одного файла: компилятор берёт отсюда адреса, резолвер —
- * домены. Подробнее — у определения в parse.c. */
+ * домены. Годен ли адрес, говорит spec_line_family; подробнее — у определения в parse.c. */
 int spec_line_is_addr(const char *s);
-/* Семейство адресной строки: 4, 6 или 0 — не адрес. Компилятор кладёт строки 4 в набор
- * ipv4_addr, строки 6 — в парный набор ipv6_addr (docs/architecture.md, «4б»); резолвер
- * пропускает обе. */
+/* Семейство ГОДНОЙ адресной строки: 4, 6 или 0 — не адрес (имя или испорченный адрес: октет
+ * больше 255, длина префикса вне 0–32 и 0–128, диапазон задом наперёд). Компилятор кладёт строки
+ * 4 в набор ipv4_addr, строки 6 — в парный набор ipv6_addr (docs/architecture.md, «4б»), а строку
+ * с 0 в набор не кладёт вовсе: nft на одной негодной строке отверг бы весь набор правил. */
 int spec_line_family(const char *s);
+
+/* Одна физическая строка без крайних пробелов. 0 — конец файла (ошибка — ferror),
+ * 1 — строка целиком, -1 — не поместилась или содержит нулевой байт, пропущена. */
+int spec_text_line(FILE *in, char *line, size_t cap);
 /* MAC-адрес (шесть групп по 1-2 шестнадцатеричные цифры). В «кому» он отличается от адреса
  * IPv6 именно этим, а не двоеточием. */
 int spec_is_mac(const char *s);
@@ -1234,6 +1264,9 @@ int name_ok(const char *s);
 /* Годна ли ПОДПИСЬ (имя канала) к выводу в JSON и в текст ruleset. Мягче name_ok:
  * разрешает любой UTF-8, запрещает кавычку, обратную косую и управляющие символы. */
 int label_ok(const char *s);
+/* Годен ли путь файла из спеки: без «|», управляющих символов и начала «dns:» — путь списка идёт
+ * резолверу полем таблицы каналов (доводы — у определения). */
+int spec_path_ok(const char *s);
 
 /* Имя набора nftables для группы каналов. Вычисляют двое — компилятор и резолвер, — и
  * функция общая именно поэтому: разойдись они в имени, резолвер наполнял бы набор,
@@ -1242,43 +1275,55 @@ int label_ok(const char *s);
  * l4 в списке параметров по той же причине, по которой там уже стоят from и realip: это
  * ещё один признак, по которому компилятор РАЗДЕЛЯЕТ группы, а значит и наборы. NULL —
  * «сужения нет», и тогда имя получается прежним, байт в байт. */
+/* Часть имени выхода не длиннее width для составных имён; длинное — с хэшем (parse.c). */
+void name_part(char *dst, size_t n, const char *name, size_t width);
+/* seg — номер части группы (rule_segs): 0 — имя прежнее, иначе хвост «_s<seg+1>». */
 void group_set_name(const struct spec *sp, char *dst, size_t n, const char *out, const char *kind,
                     const char (*from)[64], size_t from_n, int realip,
-                    const struct l4match *l4);
+                    const struct l4match *l4, int seg);
+/* Номер части группы у каждого правила спеки (по индексу правила; у выключенных — 0): правила одной
+ * группы с правилом другого действия между ними — разные части, разные наборы и своё место в
+ * цепочке, чтобы первое совпавшее правило спеки решало и при пересечении списков (parse.c). Массив
+ * из rule_n чисел, отдаётся free; NULL — нехватка памяти. Одна функция на компилятор и резолвер. */
+int *rule_segs(const struct spec *sp);
 /* Одно ли сужение у двух каналов. Нужна компилятору: протокол и порты входят в ключ
  * слияния групп наравне с выходом и списком клиентов — см. build_groups в compile/groups.c. */
 int l4match_same(const struct l4match *a, const struct l4match *b);
 /* Имена наборов канала с наборами .srs: составного (смешанное сужение) и доп. группы (клаузы с
  * условиями, которых у канала нет) — см. parse.c и src/model/srsplan.c. */
 void group_set_name_mixed(const struct spec *sp, char *dst, size_t n, const char *out,
-                          const char *kind, const char (*from)[64], size_t from_n, int realip);
+                          const char *kind, const char (*from)[64], size_t from_n, int realip,
+                          int seg);
 void group_set_name_extra(const struct spec *sp, char *dst, size_t n, const char *out,
                           const char *kind, const char (*from)[64], size_t from_n, int realip,
-                          unsigned id);
+                          unsigned id, int seg);
 
 /* ДОМЕННЫЙ НАБОР С ПОЛОВИНОЙ IPv6 (docs/architecture.md, «4б»): получает ли доменная группа выхода
- * o с клиентами from и режимом realip парный набор «<имя>6», v6-двойника правила и ответы AAAA от
+ * o с клиентами from парный набор «<имя>6», v6-двойника правила и ответы AAAA от
  * резолвера (fake-IP v6 или настоящие адреса в «<имя>6»). Нет — резолвер отвечает на AAAA имён под
  * таким правилом пустым ответом, и клиент с двумя стеками сразу идёт по IPv4.
  *
  * Решают двое, и функция общая ровно поэтому (как group_set_name): компилятор заводит набор и
  * правило (build_groups, поле dom6), резолвер кладёт туда адреса (dch_build, поле family таблицы
  * «демон → dnsd»). Разойдись они — резолвер выдавал бы fake6 без правила, которое его заберёт, и
- * соединение уходило бы мимо выхода. nftc — раскладка ядра (NFTC_*).
+ * соединение уходило бы мимо выхода.
  *
- * Одно расхождение законно и сделано нарочно: у спеки v1 (sp->dns.names_v4, выше) резолвер
- * отвечает на AAAA пустым ответом и там, где эта функция IPv6 разрешает, а компилятор набор и
- * двойника всё равно заводит. Это сторона «правило без адресов», а не «адрес без правила», —
- * доводы у поля. Сама функция поле не читает: её ответ — про то, что выход и клиенты правила
- * способны нести, а не про то, чего просит спека. */
-int dom6_ok(const struct spec *sp, const struct output *o, const char (*from)[64], size_t from_n,
-            int realip, int nftc);
+ * Сама функция читает только выход и клиентов правила: её ответ — про то, что они способны
+ * нести, а не про формат спеки (у v1, переведённой в модель, ответы те же, что у v2). */
+int dom6_ok(const struct spec *sp, const struct output *o, const char (*from)[64], size_t from_n);
 
 /* ПУЛ fake-IP v6: fdfe:dcba:9876::/96, адрес — поддельный IPv4 (198.18.0.0/15) в младших 32 битах:
  * fdfe:dcba:9876::c612:5 — пара 198.18.0.5. Выбор и доводы — в шапке src/dnsd/fakeip.c. Префикс
  * нужен троим: компилятору (правило dnat), резолверу (ответ AAAA) и explain (узнать поддельный). */
 #define FAKEIP6_PREFIX_BYTES 0xfd, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0, 0, 0, 0, 0, 0
 #define FAKEIP6_NET "fdfe:dcba:9876::/96"
+/* Пул fake-IP v4 — 198.18.0.0/15 (RFC 2544), единое место для резолвера, печати карты и разбора.
+ * Диапазон не из спеки: он зашит в правила nft и в пару fdfe:dcba:9876::/96, а возврат адресов
+ * (dnsd/fakeip.c, fakeip_reclaim) делает размер неважным — занятыми остаются только имена,
+ * которые спрашивают или держат соединения. */
+#define FAKEIP_POOL_BASE 0xC6120000u /* 198.18.0.0 */
+#define FAKEIP_POOL_SIZE 131072u     /* 198.18.0.0 - 198.19.255.255 */
+#define FAKEIP_POOL_MASK (~(FAKEIP_POOL_SIZE - 1))
 void fakeip6_of(uint32_t fake4_host, uint8_t out[16]);
 uint32_t fakeip6_to4(const uint8_t a[16]);
 /* Разбор спеки — правило 5 (docs/architecture.md, раздел 2): модель ошибку ВОЗВРАЩАЕТ, а не
@@ -1286,6 +1331,18 @@ uint32_t fakeip6_to4(const uint8_t a[16]);
  * отказ, текст в e->msg. Завершает процесс только вызывающий, дошедший до точки входа:
  * `static struct spec spec; struct err e; if (load_spec(path, &spec, &e) < 0) err_die(&e);`. */
 int load_spec(const char *path, struct spec *s, struct err *e);
+/* Текст спеки в кучу (spec_read_text): тот же выбор файла и те же пределы, что у load_spec. */
+int spec_read_text(const char *path, char **buf, size_t *n, struct err *e);
+/* Как читать спеку (flags у load_spec_mode):
+ *   LOAD_PREPARED — умолчание, все места чтения (status, diag, сторож, супервизор): берётся
+ *     подготовленная спека, если её ключ совпал; нет — спека человека, а выходы видов с разворотом
+ *     читаются недоступными («спека не подготовлена — нужен reload»). Хуков load_spec не исполняет.
+ *   LOAD_HUMAN — только спека человека, как написана: `steer spec convert`, печать, v2print.
+ *   LOAD_STRICT — выход вида, которого нет (плагин не стоит или отключён), — отказ всей спеки, а не
+ *     недоступный выход: так читают apply и check из интерфейса (решение владельца: при старте и
+ *     reload остальное работает, при apply — отказ с причиной). */
+enum { LOAD_PREPARED = 0, LOAD_HUMAN = 1, LOAD_STRICT = 2 };
+int load_spec_mode(const char *path, struct spec *s, struct err *e, int flags);
 struct output *out_by_name(const struct spec *sp, const char *n);
 
 /* Кому ПРИНАДЛЕЖИТ устройство: выход, чей процесс его создал (vless, xsteer). NULL, если
@@ -1413,11 +1470,6 @@ static inline int out_over_depth(const struct spec *sp, const struct output *o) 
     return d;
 }
 
-/* Где лежит nfqws. Путь пакета zapret на OpenWrt (remittor/zapret-openwrt) — тот же, что у
- * оригинала bol-van. Литералом, а не поиском в PATH: у procd своё окружение, и «нашли не то»
- * здесь означало бы чужой процесс на нашей очереди. */
-#define NFQWS_PATH "/opt/zapret/nfq/nfqws"
-
 /* Поставить и снять правило маршрутизации выхода. Одна пара функций на четыре места, где эти
  * команды нужны (apply, уборка мёртвых правил, отказ выхода, привязка устройства): пока
  * команды стояли строками в каждом месте, добавление маски означало бы четыре шанса забыть
@@ -1431,7 +1483,7 @@ void rule_add(unsigned mark, int table);
 /* Снять установленные соединения выхода: следующий их пакет пройдёт обычным путём и получит
  * решение о маршруте заново. Нужна потому, что при включённой выгрузке потоков пакеты
  * установленного соединения до нашей цепочки не доходят — подробности у определения. */
-void conntrack_evict(unsigned mark);
+void conntrack_evict(unsigned mark, unsigned mask);
 /* Снять записи conntrack, у которых (метка & mask) == val, — самим движком, через ctnetlink
  * (lib/ctnl.c). Сколько снято, или -1, если разговора с ядром не вышло (нет сокета
  * NETLINK_NETFILTER или подсистемы conntrack в нём) — тогда conntrack_evict пробует внешний
@@ -1443,7 +1495,7 @@ void rule_drop(unsigned mark, int table);
 /* Правило выхода — ровно одной копией, НЕ СНИМАЯ стоящую: недостающее добавляется, лишние
  * копии и прежние формы снимаются уже после. Зачем так, а не rule_drop + rule_add, — у
  * определения в failover.c («без мгновения пустоты»). */
-void rule_ensure(unsigned mark, int table);
+int rule_ensure(unsigned mark, int table);
 
 /* ---- маршрутизация IPv6 выхода (docs/architecture.md, «4б») ------------------------------
  *
@@ -1455,22 +1507,35 @@ void rule_ensure(unsigned mark, int table);
 static inline int out_route6(const struct output *o) {
     return out_has_device(o) && out_has_cap(o, KC_IPV6);
 }
-void rule_ensure6(unsigned mark, int table);
+int rule_ensure6(const struct output *o);
 void rule_drop6(unsigned mark, int table);
 void route6_flush(int table);
-/* Половина IPv6 привязки: маршрут в dev (NULL — запрет) и правило. У выхода без out_route6 — ничего,
- * 0. Иначе 0 — маршрут встал; не встал — в таблице запрет. */
+/* Без out_route6 или семейства AF_INET6 — ничего. Иначе 0 подтверждает правило,
+ * запасной запрет и основной маршрут (в dev либо prohibit вместо него). */
 int route6_bind(const struct output *o, const char *dev);
 /* Маршрут по умолчанию таблицы выхода — в устройство dev (или запрет, если dev == NULL) одной
- * заменой, без сброса таблицы; всё прочее в таблице снимается после. 0 — встал; иначе
- * таблица осталась, как была, и решать вызывающему. Там же, в failover.c. */
-int table_bind(const struct output *o, const char *dev);
+ * заменой, без сброса таблицы. Отличать отказ основного от отказа только запасного:
+ * во втором случае основной уже встал, подменять устройство запретом нельзя. */
+enum table_bind_result { TABLE_BOUND, TABLE_MAIN_FAILED, TABLE_BACKSTOP_FAILED };
+enum table_bind_result table_bind(const struct output *o, const char *dev);
 
 /* Привязать таблицу выхода к устройству: правило по метке и маршрут по умолчанию. Живёт в
  * failover.c, и зовёт её только демон: сторож на смене устройства и сверке, группы, супервизор по
  * up помощника с именем устройства (daemon/supd.c, route_up). До 1.10 её звали и клиенты VLESS и
  * xsteer сами; с шага 3 модули маршрута не трогают (evline.h, поле dev). */
-void bind_device(struct output *o, const char *dev);
+int bind_device(struct output *o, const char *dev);
+
+/* TCP клиентов — к слушателю модуля (R-152): карта TCP_REDIR_MAP «метка → порт» идёт за
+ * привязкой таблицы выхода (table_bind). learn — устройства модулей с KC_TCP_REDIR и их порты из
+ * спеки этого процесса; sync — элемент выхода под устройство dev (NULL — снять); after_load —
+ * вернуть элементы в карту только что загруженного набора правил. Всё — в failover.c. */
+void tcp_redir_learn(const struct spec *sp);
+void tcp_redir_sync(const struct output *o, const char *dev);
+/* Порт слушателя модуля, чьё устройство — dev (0 — такого нет): то, чем tcp_redir_sync заполняет карту. Для стенда. */
+int tcp_redir_port_of(const char *dev);
+void tcp_redir_after_load(const struct spec *sp);
+/* Модуль устройства dev вышел — снять элементы, ведущие к его слушателю (supd.c, child_cb). */
+void tcp_redir_dev_gone(const char *dev);
 
 /* ---- IPv6 от хоста: вопросы к выходу и спеке (устройство — у enum out_ipv6 выше) ---------- */
 

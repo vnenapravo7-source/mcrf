@@ -14,6 +14,7 @@
 #include <sys/timerfd.h>
 
 #include "loop.h"
+#include "../lib/monotime.h"
 
 /* Запись дескриптора. Снятая (dead) доживает до конца пачки событий: указатель на неё мог
  * остаться в массиве, который epoll_wait уже вернул. */
@@ -28,7 +29,8 @@ struct loop_io {
 struct loop_timer {
     struct loop_timer *next;
     struct loop *l;
-    long due;                 /* срок, мс CLOCK_MONOTONIC; 0 — не заведён */
+    int64_t due;              /* срок, мс CLOCK_MONOTONIC; 0 — не заведён */
+    struct loop_timer *ready_next, **ready_prev; /* linked only during a due snapshot */
     loop_timer_cb cb;
     void *arg;
 };
@@ -47,25 +49,28 @@ struct loop_sig {
     void *arg;
 };
 
+/* At most 127 extra pointers per loop, independent of max fd. A prime
+ * bucket count also spreads out common power-of-two fd strides. */
+enum { IO_SMALL_LIMIT = 16, IO_BUCKETS = 127 };
+
 struct loop {
     int ep, sfd, tfd;
-    struct loop_io *ios;
+    struct loop_io *ios, **io_buckets; /* live: one small list OR fixed hash chains */
+    struct loop_io *retired;           /* unlinked from lookup, still visible to this batch */
+    size_t nio;
     struct loop_timer *timers;
     struct loop_kid *kids;
     struct loop_sig sigs[3];          /* SIGHUP, SIGTERM, SIGINT */
-    long armed;                       /* на какой срок взведён timerfd; 0 — снят */
+    int64_t armed;                    /* на какой срок взведён timerfd; 0 — снят */
     int stop, code;
-    int reap_dead;                    /* в ios есть снятые записи */
+    struct loop_timer *first;         /* candidate for earliest deadline */
+    int64_t other_min;                /* lower bound for all other deadlines; 0 = none */
 };
 
 /* Маркеры для data.ptr своих дескрипторов — сравниваются по адресу. */
 static char LOOP_SIG_TAG, LOOP_TIMER_TAG;
 
-long loop_now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+int64_t loop_now_ms(void) { return steer_mono_ms(); }
 
 static void loop_sigset(sigset_t *s) {
     sigemptyset(s);
@@ -82,9 +87,9 @@ struct loop *loop_new(void) {
     l->sigs[0].signo = SIGHUP;
     l->sigs[1].signo = SIGTERM;
     l->sigs[2].signo = SIGINT;
-    sigset_t s;
+    sigset_t s, old;
     loop_sigset(&s);
-    if (sigprocmask(SIG_BLOCK, &s, NULL) != 0) goto fail;
+    if (sigprocmask(SIG_BLOCK, &s, &old) != 0) { free(l); return NULL; }
     l->ep = epoll_create1(EPOLL_CLOEXEC);
     l->sfd = signalfd(-1, &s, SFD_CLOEXEC | SFD_NONBLOCK);
     l->tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
@@ -98,13 +103,27 @@ struct loop *loop_new(void) {
     if (epoll_ctl(l->ep, EPOLL_CTL_ADD, l->tfd, &ev) != 0) goto fail;
     return l;
 fail:
-    loop_free(l);
+    {
+        int saved = errno;
+        loop_free(l);
+        sigprocmask(SIG_SETMASK, &old, NULL);
+        errno = saved;
+    }
     return NULL;
+}
+
+static void io_list_free(struct loop_io *io) {
+    while (io) { struct loop_io *next = io->next; free(io); io = next; }
 }
 
 void loop_free(struct loop *l) {
     if (!l) return;
-    while (l->ios) { struct loop_io *n = l->ios->next; free(l->ios); l->ios = n; }
+    io_list_free(l->ios);
+    if (l->io_buckets) {
+        for (size_t i = 0; i < IO_BUCKETS; i++) io_list_free(l->io_buckets[i]);
+        free(l->io_buckets);
+    }
+    io_list_free(l->retired);
     while (l->timers) { struct loop_timer *n = l->timers->next; free(l->timers); l->timers = n; }
     while (l->kids) { struct loop_kid *n = l->kids->next; free(l->kids); l->kids = n; }
     if (l->ep >= 0) close(l->ep);
@@ -120,10 +139,38 @@ void loop_stop(struct loop *l, int code) {
 
 /* ---- дескрипторы ---------------------------------------------------------------------- */
 
-static struct loop_io *io_find(struct loop *l, int fd) {
-    for (struct loop_io *io = l->ios; io; io = io->next)
-        if (io->fd == fd && !io->dead) return io;
-    return NULL;
+static struct loop_io **io_bucket(struct loop *l, int fd) {
+    return l->io_buckets ? &l->io_buckets[(unsigned)fd % IO_BUCKETS] : &l->ios;
+}
+
+static void io_push(struct loop_io **head, struct loop_io *io) {
+    io->next = *head;
+    *head = io;
+}
+
+static void io_promote(struct loop *l) {
+    l->io_buckets = calloc(IO_BUCKETS, sizeof(*l->io_buckets));
+    if (!l->io_buckets) return; /* optional; crossing the threshold again may retry */
+
+    /* close without DEL followed by reuse can leave several live records for
+     * the same number. Reinsert oldest first so MOD/DEL still pick the newest. */
+    struct loop_io *oldest = NULL;
+    while (l->ios) {
+        struct loop_io *io = l->ios;
+        l->ios = io->next;
+        io_push(&oldest, io);
+    }
+    while (oldest) {
+        struct loop_io *io = oldest;
+        oldest = io->next;
+        io_push(io_bucket(l, io->fd), io);
+    }
+}
+
+static struct loop_io **io_find(struct loop *l, int fd) {
+    struct loop_io **p = io_bucket(l, fd);
+    while (*p && (*p)->fd != fd) p = &(*p)->next;
+    return p;
 }
 
 int loop_fd_add(struct loop *l, int fd, uint32_t events, loop_fd_cb cb, void *arg) {
@@ -137,13 +184,14 @@ int loop_fd_add(struct loop *l, int fd, uint32_t events, loop_fd_cb cb, void *ar
     ev.events = events;
     ev.data.ptr = io;
     if (epoll_ctl(l->ep, EPOLL_CTL_ADD, fd, &ev) != 0) { free(io); return -1; }
-    io->next = l->ios;
-    l->ios = io;
+    if (l->nio == IO_SMALL_LIMIT && !l->io_buckets) io_promote(l);
+    io_push(io_bucket(l, fd), io);
+    l->nio++;
     return 0;
 }
 
 int loop_fd_mod(struct loop *l, int fd, uint32_t events) {
-    struct loop_io *io = io_find(l, fd);
+    struct loop_io *io = *io_find(l, fd);
     if (!io) { errno = ENOENT; return -1; }
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
@@ -153,21 +201,20 @@ int loop_fd_mod(struct loop *l, int fd, uint32_t events) {
 }
 
 void loop_fd_del(struct loop *l, int fd) {
-    struct loop_io *io = io_find(l, fd);
+    struct loop_io **p = io_find(l, fd);
+    struct loop_io *io = *p;
     if (!io) return;
     epoll_ctl(l->ep, EPOLL_CTL_DEL, fd, NULL);
+    *p = io->next;
+    l->nio--;
     io->dead = 1;
-    l->reap_dead = 1;
+    io_push(&l->retired, io);
 }
 
 static void io_reap(struct loop *l) {
-    if (!l->reap_dead) return;
-    struct loop_io **pp = &l->ios;
-    while (*pp) {
-        if ((*pp)->dead) { struct loop_io *d = *pp; *pp = d->next; free(d); }
-        else pp = &(*pp)->next;
-    }
-    l->reap_dead = 0;
+    if (!l->retired) return;
+    io_list_free(l->retired);
+    l->retired = NULL;
 }
 
 /* ---- таймеры -------------------------------------------------------------------------- */
@@ -183,30 +230,59 @@ struct loop_timer *loop_timer_new(struct loop *l, loop_timer_cb cb, void *arg) {
     return t;
 }
 
-void loop_timer_set(struct loop_timer *t, long ms) {
-    long due = loop_now_ms() + (ms > 0 ? ms : 0);
-    t->due = due > 0 ? due : 1;
+/* A stop or postponement can leave other_min too early, never too late.
+ * Repair it only when it can affect the sleep deadline or the due snapshot. */
+static void timer_consider(struct loop *l, struct loop_timer *t) {
+    if (t == l->first) return;
+    if (!l->first || !l->first->due || t->due < l->first->due) {
+        struct loop_timer *old = l->first;
+        l->first = t;
+        t = old;
+    }
+    if (t && t->due && (!l->other_min || t->due < l->other_min)) l->other_min = t->due;
 }
 
-void loop_timer_stop(struct loop_timer *t) { if (t) t->due = 0; }
+/* ready_prev points to the link that owns t, including the snapshot's head.
+ * Cancel the old occurrence even if set() gives it exactly the same deadline. */
+static void timer_unready(struct loop_timer *t) {
+    if (!t->ready_prev) return;
+    *t->ready_prev = t->ready_next;
+    if (t->ready_next) t->ready_next->ready_prev = t->ready_prev;
+    t->ready_prev = NULL;
+}
+
+void loop_timer_set(struct loop_timer *t, long ms) {
+    int64_t due = steer_mono_after(loop_now_ms(),ms);
+    timer_unready(t);
+    t->due = due > 0 ? due : 1;
+    timer_consider(t->l, t);
+}
+
+void loop_timer_stop(struct loop_timer *t) { if (t) { timer_unready(t); t->due = 0; } }
 
 int loop_timer_armed(const struct loop_timer *t) { return t && t->due != 0; }
 
 void loop_timer_free(struct loop_timer *t) {
     if (!t) return;
     struct loop *l = t->l;
+    timer_unready(t);
+    if (l->first == t) l->first = NULL;
     for (struct loop_timer **pp = &l->timers; *pp; pp = &(*pp)->next)
         if (*pp == t) { *pp = t->next; break; }
     free(t);
 }
 
 /* Взвести timerfd на самый ранний срок — перед каждым сном. Ни одного заведённого — снять:
- * тогда сон действительно бессрочный. Пересчёт дешёвый (таймеров единицы), а системный
- * вызов делается, только если срок изменился. */
+ * тогда сон действительно бессрочный. Пока кандидат не позже остальных, обход не нужен. */
 static void timers_arm(struct loop *l) {
-    long first = 0;
-    for (struct loop_timer *t = l->timers; t; t = t->next)
-        if (t->due && (!first || t->due < first)) first = t->due;
+    int64_t first = l->first ? l->first->due : 0;
+    if (l->other_min && (!first || first > l->other_min)) {
+        l->first = NULL;
+        l->other_min = 0;
+        for (struct loop_timer *t = l->timers; t; t = t->next)
+            if (t->due) timer_consider(l, t);
+        first = l->first ? l->first->due : 0;
+    }
     if (first == l->armed) return;
     struct itimerspec its;
     memset(&its, 0, sizeof(its));
@@ -218,21 +294,42 @@ static void timers_arm(struct loop *l) {
     l->armed = first;
 }
 
-/* Сработавшие таймеры — по одному, заново ища следующий после каждого вызова: обратный вызов
- * может освободить или переставить любой таймер, включая соседей по списку. */
+/* Capture due occurrences before invoking callbacks. Rearmed/new work waits for
+ * another epoll turn; a zero-delay chain cannot starve fds/signals. */
+#define LOOP_TIMER_BATCH 64u
 static void timers_fire(struct loop *l) {
     uint64_t n;
     while (read(l->tfd, &n, sizeof(n)) > 0) {}
     l->armed = -1;                         /* взведённого больше нет — пересчитать перед сном */
-    for (;;) {
-        long now = loop_now_ms();
-        struct loop_timer *due = NULL;
-        for (struct loop_timer *t = l->timers; t; t = t->next)
-            if (t->due && t->due <= now && (!due || t->due < due->due)) due = t;
-        if (!due) break;
-        due->due = 0;
+    int64_t now = loop_now_ms();
+    if (!l->other_min || l->other_min > now) {
+        struct loop_timer *due = l->first;
+        if (due && due->due && due->due <= now) {
+            loop_timer_stop(due);
+            due->cb(l, due, due->arg);
+        }
+        return;
+    }
+
+    /* Only the snapshot is searched between callbacks; keep registration
+     * order for ties. Mutators unlink pending occurrences in O(1). */
+    struct loop_timer *ready = NULL, **tail = &ready;
+    for (struct loop_timer *t = l->timers; t; t = t->next) {
+        if (!t->due || t->due > now) continue;
+        timer_unready(t);                  /* transfer if loop_run was reentered */
+        *tail = t;
+        t->ready_prev = tail;
+        tail = &t->ready_next;
+    }
+    *tail = NULL;
+    for (unsigned fired = 0; ready && fired < LOOP_TIMER_BATCH && !l->stop; fired++) {
+        struct loop_timer *due = ready;
+        for (struct loop_timer *t = ready->ready_next; t; t = t->ready_next)
+            if (t->due < due->due) due = t;
+        loop_timer_stop(due);
         due->cb(l, due, due->arg);
     }
+    while (ready) timer_unready(ready);    /* the rest stay armed for the next turn */
 }
 
 /* ---- сигналы и дети ------------------------------------------------------------------- */
@@ -270,7 +367,8 @@ static void kids_reap(struct loop *l) {
     while (*pp) {
         struct loop_kid *k = *pp;
         int st = 0;
-        pid_t w = waitpid(k->pid, &st, WNOHANG);
+        pid_t w;
+        do w = waitpid(k->pid, &st, WNOHANG); while (w < 0 && errno == EINTR);
         if (w == k->pid || (w < 0 && errno == ECHILD)) {
             k->status = w < 0 ? (127 << 8) : st;
             *pp = k->next;

@@ -34,6 +34,7 @@
 #include <wolfssl/wolfcrypt/poly1305.h>
 #include <wolfssl/wolfcrypt/chacha20_poly1305.h>
 #include <wolfssl/wolfcrypt/curve25519.h>
+#include <wolfssl/wolfcrypt/ed25519.h>
 #include <wolfssl/wolfcrypt/rsa.h>
 #include <wolfssl/wolfcrypt/ecc.h>
 #include <wolfssl/wolfcrypt/random.h>
@@ -45,6 +46,7 @@
 
 #include "scrypto.h"
 #include "blake3.h"
+#include "poly1305_32.h"
 
 /* ---- хранилища против настоящих размеров --------------------------------------------------
  *
@@ -279,6 +281,110 @@ int sc_hkdf(enum sc_hash h, const void *salt, size_t salt_n, const void *ikm, si
 
 /* ---- AEAD ----------------------------------------------------------------------------------- */
 
+/* ---- ChaCha20-Poly1305 своим порядком на 32-битном MIPS --------------------------------------
+ *
+ * Два места, где поставляемая wolfSSL без ассемблера теряет на этих процессорах (MT7621 и родня:
+ * 880 МГц, ни AES, ни SIMD, а ChaCha20-Poly1305 тут единственный быстрый шифр туннеля):
+ *
+ *  1. Poly1305 — основание 2^26 с побайтовой сборкой слов; у нас poly1305_32.h (основание 2^32,
+ *     multu/maddu).
+ *  2. Гамма ChaCha20 накладывается xorbufout(): словами — только когда выход, вход и блок гаммы
+ *     выровнены одинаково, иначе по байту (64 итерации на блок, около 40 % времени самого ChaCha20).
+ *     Запись TLS и xsteer лежит в буфере со сдвигом на 5 байт заголовка, то есть невыровнена
+ *     как правило. Поэтому невыровненные данные идут через выровненный буфер: копия, шифр на месте, копия.
+ *
+ * Порядок тот же, что у wc_ChaCha20Poly1305_Encrypt_ex/_Decrypt_ex: ключ Poly1305 — первые 32 байта
+ * блока 0, данные с блока 1, дополнение нулями до 16, затем длины; при расшифровке сначала тег (по
+ * шифртексту), и только при совпадении — данные, а при несовпадении буфер обнуляется, как у wolfSSL.
+ * Включается на __mips__ без 64 битов; STEER_CP_OWN включает ту же ветку на другом процессоре (стенд
+ * tests/cpmatch.c гоняет её на хосте и сверяет с wolfSSL); STEER_CP_STOCK на MIPS возвращает путь
+ * wolfSSL — для замеров «до и после». */
+#if (defined(__mips__) && !defined(__mips64) && !defined(STEER_CP_STOCK)) || defined(STEER_CP_OWN)
+#define SC_CP_OWN 1
+
+#define CP_BOUNCE 256   /* кратно 64: блоки гаммы не рвутся на границе куска */
+
+/* ChaCha20 над buf на месте; ctx стоит на счётчике 1 и ведёт его дальше. */
+static int cp_stream(ChaCha *ch, unsigned char *buf, size_t n, struct sp32 *mac) {
+    if (((uintptr_t)buf & 3) == 0) {
+        if (wc_Chacha_Process(ch, buf, buf, (word32)n) != 0) return -1;
+        if (mac) sp32_update(mac, buf, n);
+        return 0;
+    }
+    uint32_t bounce[CP_BOUNCE / 4];
+    unsigned char *b = (unsigned char *)bounce;
+    while (n) {
+        size_t k = n < CP_BOUNCE ? n : CP_BOUNCE;
+        memcpy(b, buf, k);
+        if (wc_Chacha_Process(ch, b, b, (word32)k) != 0) { wc_ForceZero(b, sizeof(bounce)); return -1; }
+        if (mac) sp32_update(mac, b, k);
+        memcpy(buf, b, k);
+        buf += k; n -= k;
+    }
+    wc_ForceZero(b, sizeof(bounce));
+    return 0;
+}
+
+static void cp_pad16(struct sp32 *mac, size_t n) {
+    static const uint8_t zero[16];
+    if (n & 15) sp32_update(mac, zero, 16 - (n & 15));
+}
+
+static void cp_lens(struct sp32 *mac, size_t aad_n, size_t n) {
+    uint8_t l[16];
+    memset(l, 0, sizeof l);
+    for (int i = 0; i < 4; i++) { l[i] = (uint8_t)(aad_n >> (8 * i)); l[8 + i] = (uint8_t)(n >> (8 * i)); }
+    sp32_update(mac, l, 16);
+}
+
+/* Ключ Poly1305 и счётчик 1 для данных. */
+static int cp_begin(ChaCha *ch, struct sp32 *mac, const unsigned char nonce[12]) {
+    uint8_t pk[32];
+    memset(pk, 0, sizeof pk);
+    int rc = wc_Chacha_SetIV(ch, nonce, 0);
+    if (rc == 0) rc = wc_Chacha_Process(ch, pk, pk, sizeof pk);
+    if (rc == 0) rc = wc_Chacha_SetIV(ch, nonce, 1);
+    if (rc == 0) sp32_init(mac, pk);
+    wc_ForceZero(pk, sizeof pk);
+    return rc;
+}
+
+static int cp_seal(ChaCha *ch, const unsigned char nonce[12], const void *aad, size_t aad_n,
+                   unsigned char *buf, size_t n, unsigned char tag[16]) {
+    struct sp32 mac;
+    int rc = cp_begin(ch, &mac, nonce);
+    if (rc != 0) { wc_ForceZero(&mac, sizeof mac); return rc; }
+    if (aad_n) { sp32_update(&mac, aad, aad_n); cp_pad16(&mac, aad_n); }
+    if (n && cp_stream(ch, buf, n, &mac) != 0) { wc_ForceZero(&mac, sizeof mac); return -1; }
+    cp_pad16(&mac, n);
+    cp_lens(&mac, aad_n, n);
+    sp32_final(&mac, tag);
+    wc_ForceZero(&mac, sizeof mac);
+    return 0;
+}
+
+/* 0 — тег верен и данные расшифрованы; 1 — тег неверен (буфер обнулён); -1 — ошибка шифра. */
+static int cp_open(ChaCha *ch, const unsigned char nonce[12], const void *aad, size_t aad_n,
+                   unsigned char *buf, size_t n, const unsigned char tag[16]) {
+    struct sp32 mac;
+    unsigned char calc[16];
+    int rc = cp_begin(ch, &mac, nonce);
+    if (rc != 0) { wc_ForceZero(&mac, sizeof mac); return -1; }
+    if (aad_n) { sp32_update(&mac, aad, aad_n); cp_pad16(&mac, aad_n); }
+    if (n) sp32_update(&mac, buf, n);
+    cp_pad16(&mac, n);
+    cp_lens(&mac, aad_n, n);
+    sp32_final(&mac, calc);
+    wc_ForceZero(&mac, sizeof mac);
+    unsigned diff = 0;
+    for (int i = 0; i < 16; i++) diff |= (unsigned)(calc[i] ^ tag[i]);
+    wc_ForceZero(calc, sizeof calc);
+    if (diff) { if (n) wc_ForceZero(buf, n); return 1; }
+    if (n && cp_stream(ch, buf, n, NULL) != 0) { wc_ForceZero(buf, n); return -1; }
+    return 0;
+}
+#endif
+
 size_t sc_aead_key_len(enum sc_aead_alg a) {
     switch (a) {
         case SC_AES128_GCM: return 16;
@@ -323,8 +429,12 @@ int sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12],
     if (n > UINT32_MAX || aad_n > UINT32_MAX) return SC_EINVAL;
     if (k->alg == SC_CHACHA20_POLY1305) {
         struct chachapoly *cp = (struct chachapoly *)k->st;
+#ifdef SC_CP_OWN
+        rc = cp_seal(&cp->chacha, nonce, aad, aad_n, buf, n, tag);
+#else
         rc = wc_ChaCha20Poly1305_Encrypt_ex(&cp->chacha, &cp->poly, buf, buf, (word32)n, nonce,
                                             tag, aad, (word32)aad_n);
+#endif
     } else if (k->alg == SC_AES128_GCM || k->alg == SC_AES256_GCM) {
         rc = wc_AesGcmEncrypt((Aes *)k->st, buf, buf, (word32)n, nonce, 12, tag, 16,
                               aad, (word32)aad_n);
@@ -341,9 +451,14 @@ int sc_aead_open(struct sc_aead *k, const unsigned char nonce[12],
     if (n > UINT32_MAX || aad_n > UINT32_MAX) return SC_EINVAL;
     if (k->alg == SC_CHACHA20_POLY1305) {
         struct chachapoly *cp = (struct chachapoly *)k->st;
+#ifdef SC_CP_OWN
+        rc = cp_open(&cp->chacha, nonce, aad, aad_n, buf, n, tag);
+        if (rc == 1) return SC_EAUTH;
+#else
         rc = wc_ChaCha20Poly1305_Decrypt_ex(&cp->chacha, &cp->poly, buf, buf, (word32)n, nonce,
                                             tag, aad, (word32)aad_n);
         if (rc == WC_NO_ERR_TRACE(MAC_CMP_FAILED_E)) return SC_EAUTH;
+#endif
     } else if (k->alg == SC_AES128_GCM || k->alg == SC_AES256_GCM) {
         rc = wc_AesGcmDecrypt((Aes *)k->st, buf, buf, (word32)n, nonce, 12, tag, 16,
                               aad, (word32)aad_n);
@@ -502,46 +617,25 @@ int sc_x25519_base(unsigned char pub[32], const unsigned char scalar[32]) {
     return rc == 0 ? 0 : SC_ECRYPTO;
 }
 
-int sc_p256_keypair(unsigned char priv[32],unsigned char pub[65]){
-    int rc=SC_ECRYPTO,ki=0,ri=0;
-    ecc_key *key=calloc(1,sizeof *key);WC_RNG *rng=calloc(1,sizeof *rng);
-    if(!key||!rng)goto out;
-    if(wc_ecc_init(key))goto out;
-    ki=1;
-    if(wc_InitRng(rng))goto out;
-    ri=1;
-    if(wc_ecc_make_key_ex(rng,32,key,ECC_SECP256R1))goto out;
-    word32 pn=32,un=65;
-    if(wc_ecc_export_private_only(key,priv,&pn)||pn!=32||wc_ecc_export_x963(key,pub,&un)||un!=65)goto out;
-    rc=0;
-out:
-    if(ki)wc_ecc_free(key);
-    if(ri)wc_FreeRng(rng);
-    free(key);free(rng);
-    if(rc){wc_ForceZero(priv,32);wc_ForceZero(pub,65);}return rc;
-}
+/* ---- Ed25519: только проверка --------------------------------------------------------------- */
 
-int sc_p256_shared(unsigned char out[32],const unsigned char priv[32],const unsigned char pub[65]){
-    int rc=SC_ECRYPTO,oi=0,pi=0,ri=0;
-    ecc_key *ours=calloc(1,sizeof *ours),*peer=calloc(1,sizeof *peer);WC_RNG *rng=calloc(1,sizeof *rng);
-    if(!ours||!peer||!rng||pub[0]!=4)goto out;
-    if(wc_ecc_init(ours))goto out;
-    oi=1;
-    if(wc_ecc_init(peer))goto out;
-    pi=1;
-    if(wc_InitRng(rng))goto out;
-    ri=1;
-    if(wc_ecc_set_rng(ours,rng)||wc_ecc_import_private_key_ex(priv,32,NULL,0,ours,ECC_SECP256R1))goto out;
-    if(wc_ecc_make_pub_ex(ours,NULL,rng)||wc_ecc_check_key(ours))goto out;
-    if(wc_ecc_import_x963_ex(pub,65,peer,ECC_SECP256R1)||wc_ecc_check_key(peer))goto out;
-    word32 n=32;
-    if(wc_ecc_shared_secret(ours,peer,out,&n)||n!=32||all_zero(out,32))goto out;
-    rc=0;
-out:
-    if(pi)wc_ecc_free(peer);
-    if(oi)wc_ecc_free(ours);
-    if(ri)wc_FreeRng(rng);
-    free(peer);free(ours);free(rng);if(rc)wc_ForceZero(out,32);return rc;
+/* Ключ заводится на время вызова в куче: структура ed25519_key не входит в ABI между libsteer и
+ * libsteer-wolfssl — её размер знает только этот файл (как у ML-DSA ниже). */
+int sc_ed25519_verify(const unsigned char pk[SC_ED25519_PK], const unsigned char *msg, size_t msg_n,
+                      const unsigned char sig[SC_ED25519_SIG]) {
+    if (msg_n > 0xffffffffu) return SC_EINVAL;
+    ed25519_key *k = (ed25519_key *)calloc(1, sizeof(*k));
+    if (!k) return SC_ENOMEM;
+    int rc = SC_EPARSE, res = 0;
+    if (wc_ed25519_init(k) == 0) {
+        if (wc_ed25519_import_public(pk, SC_ED25519_PK, k) == 0) {
+            int vr = wc_ed25519_verify_msg(sig, SC_ED25519_SIG, msg, (word32)msg_n, &res, k);
+            rc = (vr == 0 && res == 1) ? 0 : SC_ESIG;
+        }
+        wc_ed25519_free(k);
+    }
+    free(k);
+    return rc;
 }
 
 /* ---- подписи -------------------------------------------------------------------------------- */
@@ -621,6 +715,7 @@ int sc_mlkem768_decaps(unsigned char ss[SC_MLKEM768_SS], const unsigned char dk[
 int sc_mldsa65_verify(const unsigned char pk[SC_MLDSA65_PK], const unsigned char *msg, size_t msg_n,
                       const unsigned char *sig, size_t sig_n) {
     if (sig_n != SC_MLDSA65_SIG) return SC_ESIG;
+    if (msg_n > UINT32_MAX) return SC_EINVAL;
     wc_MlDsaKey *k = wc_MlDsaKey_New(NULL, INVALID_DEVID);
     if (!k) return SC_ENOMEM;
     int rc = SC_EPARSE, res = 0;
@@ -639,6 +734,7 @@ static int mgf_of(enum sc_hash h) {
         case SC_SHA256: return WC_MGF1SHA256;
         case SC_SHA384: return WC_MGF1SHA384;
         case SC_SHA512: return WC_MGF1SHA512;
+        case SC_SHA1: case SC_SHA224: case SC_MD5: break;
     }
     return WC_MGF1NONE;
 }
@@ -695,6 +791,81 @@ static int verify_ecdsa(const unsigned char *spki, word32 spki_n,
     }
     wc_ecc_free(key);
     free(key);
+    return rc;
+}
+
+/* ---- ECDSA P-256 ------------------------------------------------------------------------------ */
+
+static int p256_out(ecc_key *key, unsigned char priv[32], unsigned char pub[65]) {
+    word32 n = 65;
+    if (wc_ecc_export_x963(key, pub, &n) != 0 || n != 65) return SC_EPARSE;
+    if (priv) {
+        word32 pn = 32;
+        if (wc_ecc_export_private_only(key, priv, &pn) != 0 || pn != 32) return SC_EPARSE;
+    }
+    return 0;
+}
+
+int sc_p256_keygen(unsigned char priv[32], unsigned char pub[65]) {
+    ecc_key *key = malloc(sizeof(*key));
+    WC_RNG *rng = malloc(sizeof(*rng));
+    int rc = SC_ENOMEM;
+    if (!key || !rng) goto out;
+    rc = SC_EPARSE;
+    if (wc_InitRng(rng) != 0) goto out;
+    if (wc_ecc_init(key) == 0) {
+        if (wc_ecc_make_key_ex(rng, 32, key, ECC_SECP256R1) == 0) rc = p256_out(key, priv, pub);
+        wc_ecc_free(key);
+    }
+    wc_FreeRng(rng);
+out:
+    if (key) { wc_ForceZero(key, sizeof(*key)); free(key); }
+    free(rng);
+    return rc;
+}
+
+/* Ключ из скаляра: импорт закрытой половины и вывод открытой. */
+static int p256_import(ecc_key *key, const unsigned char priv[32]) {
+    if (wc_ecc_init(key) != 0) return SC_EPARSE;
+    if (wc_ecc_import_private_key_ex(priv, 32, NULL, 0, key, ECC_SECP256R1) != 0 ||
+        wc_ecc_make_pub(key, NULL) != 0) {
+        wc_ecc_free(key);
+        return SC_EPARSE;
+    }
+    return 0;
+}
+
+int sc_p256_public(const unsigned char priv[32], unsigned char pub[65]) {
+    ecc_key *key = malloc(sizeof(*key));
+    if (!key) return SC_ENOMEM;
+    int rc = p256_import(key, priv);
+    if (rc == 0) {
+        rc = p256_out(key, NULL, pub);
+        wc_ecc_free(key);
+    }
+    wc_ForceZero(key, sizeof(*key));
+    free(key);
+    return rc;
+}
+
+int sc_p256_sign(const unsigned char priv[32], const unsigned char digest[32],
+                 unsigned char *sig, size_t *sig_n) {
+    ecc_key *key = malloc(sizeof(*key));
+    WC_RNG *rng = malloc(sizeof(*rng));
+    int rc = SC_ENOMEM;
+    if (!key || !rng) goto out;
+    rc = p256_import(key, priv);
+    if (rc) goto out;
+    rc = SC_EPARSE;
+    if (wc_InitRng(rng) == 0) {
+        word32 n = SC_P256_SIG_MAX;
+        if (wc_ecc_sign_hash(digest, 32, sig, &n, rng, key) == 0) { *sig_n = n; rc = 0; }
+        wc_FreeRng(rng);
+    }
+    wc_ecc_free(key);
+out:
+    if (key) { wc_ForceZero(key, sizeof(*key)); free(key); }
+    free(rng);
     return rc;
 }
 
@@ -770,9 +941,22 @@ __attribute__((constructor)) static void sc_abi_check(void) {
     };
     for (int i = 0; i < SC_ABI_N; i++) {
         if (steer_wolfssl_abi[i] == want[i]) continue;
+        /* Начало строки — «steer: библиотека »: по нему менеджер плагинов узнаёт отказ ABI в выводе пробы
+         * (src/pluginmgr/pminst.c, ABI_MARK). У net1 и моста tgws (SC_ABI_NET1, SC_ABI_TGWS, build/build-libs.sh)
+         * лечение — их сборка под это ядро: библиотека ядра стоит та, что пришла с ним. */
+#ifdef SC_ABI_NET1
         static const char msg[] =
-            "steer: libsteer-wolfssl.so другой сборки, чем libsteer.so (версия wolfSSL или размеры "
-            "структур не совпали) — обновите пакеты libsteer и libsteer-wolfssl вместе\n";
+            "steer: библиотека libsteer-wolfssl.so ядра другой сборки, чем net1 (версия wolfSSL или размеры "
+            "структур не совпали) — net1 нужна сборка под это ядро: steer plugin migrate\n";
+#elif defined(SC_ABI_TGWS)
+        static const char msg[] =
+            "steer: библиотека libsteer-wolfssl.so ядра другой сборки, чем мост tgws (версия wolfSSL или размеры "
+            "структур не совпали) — tgws нужна сборка под это ядро: steer plugin update tgws\n";
+#else
+        static const char msg[] =
+            "steer: библиотека libsteer-wolfssl.so другой сборки, чем ядро steer (версия wolfSSL или размеры "
+            "структур не совпали) — переустановите пакет steer-core\n";
+#endif
         (void)!write(2, msg, sizeof(msg) - 1);
         _exit(3);
     }

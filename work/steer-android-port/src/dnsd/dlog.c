@@ -1,6 +1,9 @@
+#include "err.h"
 #include "dnsd_int.h"
 #include "sindex.h"
 #include "jsonw.h"
+#include "monotime.h"
+#include <poll.h>
 
 /* ---- журнал имён: `steer dns-log` (команда dns-log управляющего сокета) ----------------
  *
@@ -12,8 +15,10 @@
  * ЧТО ХРАНИТСЯ. По записи на имя: имя (нижним регистром), доменный канал, в который оно попало
  * при последнем запросе, счётчик запросов и время последнего. Ни адреса клиента, ни типа
  * запроса, ни ответа: «без персональных данных сверх имени» — журнал показывает, КУДА ушло
- * имя, а не КТО и что спросил. Записей — DLOG_N (256): это «недавние», а не история; самая
- * давняя запись уступает место новому имени.
+ * имя, а не КТО и что спросил. Записей — не меньше DLOG_MIN (256), и это «недавние», а не
+ * история: самая давняя запись уступает место новому имени, только если она старше DLOG_RECENT_SEC;
+ * пока все записи свежее, таблица растёт — у сервера с сотнями клиентов за десять минут бывают
+ * тысячи имён, и прежние 256 стирали их за секунды, не показывая человеку почти ничего.
  *
  * ГДЕ. Только в памяти резолвера. Никаких периодических записей на диск — флеш телефона и сон
  * устройства дороже истории, которая после перезапуска резолвера никому не нужна. Журнал
@@ -37,22 +42,36 @@
  * типа ему не нужно: подключается к нему только домен движка (steerd), в котором живёт и
  * сервер управляющего сокета. Приложение журнал получает только через управляющий сокет.
  *
- * СТОИМОСТЬ НА ЗАПРОС. Поиск имени — проход по 256 записям со сравнением 32-битного отпечатка
- * (FNV-1a, sidx_hash) и строки только при совпадении отпечатка; вытеснение — ещё один проход,
- * только для нового имени. Против системных вызовов, которых стоит каждый запрос DNS, это
- * незаметно и на роутерном MIPS. */
-#define DLOG_N 256
+ * СТОИМОСТЬ НА ЗАПРОС. Поиск имени — по хэшу (корзины с цепочками, FNV-1a, sidx_hash), давность —
+ * двусвязный список от свежих к давним: поиск, вытеснение и обновление не зависят от числа записей. */
+#define DLOG_MIN 256
+#define DLOG_RECENT_SEC 600
+
+/* Правило и выход — на момент последнего вопроса. После смены таблицы
+ * тот же индекс может указывать на совсем другое правило. Храним строки
+ * вместе, отводя под имя его длину вместо MAX_HOSTNAME на каждое. */
+struct dlog_names {
+    char chan[sizeof(g_dch->chan)], out[sizeof(g_dch->out)];
+    char name[];
+};
 
 struct dlog_ent {
-    char name[MAX_HOSTNAME];
+    struct dlog_names *names;
     uint32_t hash;
     uint32_t count;
     time_t last;                /* CLOCK_MONOTONIC, секунды: часы телефона после загрузки
                                  * переводит NTP, и «когда» по стенным часам прыгало бы */
-    int16_t hit;                /* индекс в g_dch; -1 — мимо всех доменных каналов */
+    int matched;                /* у последнего запроса был канал */
+    unsigned rules_gen;
+    int hit;                    /* индекс для поля dns в поколении rules_gen */
+    int32_t chain;              /* следующая запись той же корзины, -1 — конец */
+    int32_t newer, older;       /* список давности: свежее и давнее, -1 — край */
 };
-static struct dlog_ent g_dlog[DLOG_N];
-static size_t g_dlog_n;
+static struct dlog_ent *g_dlog;
+static size_t g_dlog_n, g_dlog_cap;
+static int32_t *g_dlog_bk;      /* головы цепочек; размер — степень двойки, вдвое больше g_dlog_cap */
+static size_t g_dlog_bkn;
+static int32_t g_dlog_head = -1, g_dlog_tail = -1;
 int g_dlog_fd = -1;
 static char g_dlog_path[PATH_MAX];
 static ino_t g_dlog_ino;
@@ -63,6 +82,52 @@ static time_t dlog_mono(void) {
     return t.tv_sec;
 }
 
+static void dlog_unlink_list(int32_t i) {
+    struct dlog_ent *e = &g_dlog[i];
+    if (e->newer >= 0) g_dlog[e->newer].older = e->older; else g_dlog_head = e->older;
+    if (e->older >= 0) g_dlog[e->older].newer = e->newer; else g_dlog_tail = e->newer;
+}
+
+static void dlog_push_head(int32_t i) {
+    struct dlog_ent *e = &g_dlog[i];
+    e->newer = -1;
+    e->older = g_dlog_head;
+    if (g_dlog_head >= 0) g_dlog[g_dlog_head].newer = i; else g_dlog_tail = i;
+    g_dlog_head = i;
+}
+
+static void dlog_unchain(int32_t i) {
+    int32_t *pp = &g_dlog_bk[g_dlog[i].hash & (g_dlog_bkn - 1)];
+    while (*pp != i) pp = &g_dlog[*pp].chain;
+    *pp = g_dlog[i].chain;
+}
+
+static void dlog_chain(int32_t i) {
+    int32_t *b = &g_dlog_bk[g_dlog[i].hash & (g_dlog_bkn - 1)];
+    g_dlog[i].chain = *b;
+    *b = i;
+}
+
+/* Расти вдвое; индексы записей остаются теми же, корзины строятся заново. */
+static int dlog_grow(void) {
+    size_t nc = g_dlog_cap ? g_dlog_cap * 2 : DLOG_MIN;
+    int32_t *nb = malloc(nc * 2 * sizeof(*nb));
+    if (!nb) return -1;
+    struct dlog_ent *ne = realloc(g_dlog, nc * sizeof(*ne));
+    if (!ne) { free(nb); return -1; }
+    g_dlog = ne;
+    free(g_dlog_bk);
+    g_dlog_bk = nb;
+    g_dlog_bkn = nc * 2;
+    for (size_t k = 0; k < g_dlog_bkn; k++) g_dlog_bk[k] = -1;
+    g_dlog_cap = nc;
+    for (size_t i = 0; i < g_dlog_n; i++) dlog_chain((int32_t)i);
+    return 0;
+}
+
+/* Сколько записей сейчас (для проверки). */
+size_t dlog_count(void) { return g_dlog_n; }
+
 /* Отметить запрос имени qname, попавшего в канал hit (-1 — мимо). */
 void dlog_note(const char *qname, int hit) {
     char lname[MAX_HOSTNAME];
@@ -70,24 +135,47 @@ void dlog_note(const char *qname, int hit) {
     str_lower(lname);
     uint32_t h = sidx_hash(lname);
     time_t now = dlog_mono();
-    struct dlog_ent *e = NULL;
-    for (size_t i = 0; i < g_dlog_n; i++)
-        if (g_dlog[i].hash == h && !strcmp(g_dlog[i].name, lname)) { e = &g_dlog[i]; break; }
-    if (!e) {
-        if (g_dlog_n < DLOG_N) {
-            e = &g_dlog[g_dlog_n++];
-        } else {
-            e = &g_dlog[0];
-            for (size_t i = 1; i < DLOG_N; i++)
-                if (g_dlog[i].last < e->last) e = &g_dlog[i];
+    int32_t ix = -1;
+    if (g_dlog_bkn)
+        for (int32_t i = g_dlog_bk[h & (g_dlog_bkn - 1)]; i >= 0; i = g_dlog[i].chain)
+            if (g_dlog[i].hash == h && !strcmp(g_dlog[i].names->name, lname)) { ix = i; break; }
+    if (ix >= 0) {
+        dlog_unlink_list(ix);
+    } else {
+        int stale = g_dlog_tail >= 0 && now - g_dlog[g_dlog_tail].last > DLOG_RECENT_SEC;
+        size_t len = strlen(lname) + 1;
+        struct dlog_names *names = malloc(sizeof(*names) + len);
+        if (!names) return;
+        if (g_dlog_n >= g_dlog_cap && !stale && dlog_grow() != 0 && g_dlog_tail < 0) {
+            free(names);
+            return;
         }
-        snprintf(e->name, sizeof(e->name), "%s", lname);
+        if (g_dlog_n < g_dlog_cap) {
+            ix = (int32_t)g_dlog_n++;
+        } else {
+            ix = g_dlog_tail;                    /* устарела либо расти некуда — самая давняя */
+            dlog_unlink_list(ix);
+            dlog_unchain(ix);
+            free(g_dlog[ix].names);
+        }
+        struct dlog_ent *e = &g_dlog[ix];
+        e->names = names;
+        memcpy(names->name, lname, len);
         e->hash = h;
         e->count = 0;
+        dlog_chain(ix);
     }
+    struct dlog_ent *e = &g_dlog[ix];
     e->count++;
     e->last = now;
-    e->hit = (int16_t)hit;
+    e->hit = hit;
+    e->rules_gen = g_rules_gen;
+    e->matched = hit >= 0 && (size_t)hit < g_dch_n;
+    if (e->matched) {
+        memcpy(e->names->chan, g_dch[hit].chan, sizeof(e->names->chan));
+        memcpy(e->names->out, g_dch[hit].out, sizeof(e->names->out));
+    }
+    dlog_push_head(ix);
 }
 
 static int dlog_cmp(const void *a, const void *b) {
@@ -103,36 +191,40 @@ static char *dlog_render(size_t *len) {
     size_t n = 0;
     FILE *f = open_memstream(&mem, &n);
     if (!f) return NULL;
-    struct dlog_ent *ord[DLOG_N];
+    struct dlog_ent **ord = malloc((g_dlog_n ? g_dlog_n : 1) * sizeof(*ord));
+    if (!ord) { fclose(f); free(mem); return NULL; }
     for (size_t i = 0; i < g_dlog_n; i++) ord[i] = &g_dlog[i];
     qsort(ord, g_dlog_n, sizeof(ord[0]), dlog_cmp);
     time_t mono = dlog_mono(), wall = time(NULL);
-    fprintf(f, "{\"schema\":1,\"running\":true,\"size\":%d,\"names\":[", DLOG_N);
+    fprintf(f, "{\"schema\":1,\"running\":true,\"size\":%zu,\"names\":[", g_dlog_cap > DLOG_MIN ? g_dlog_cap : (size_t)DLOG_MIN);
     for (size_t i = 0; i < g_dlog_n; i++) {
-        const struct dlog_ent *e = ord[i];
+        struct dlog_ent *e = ord[i];
         long ago = (long)(mono - e->last);
         fputs(i ? ",{\"name\":" : "{\"name\":", f);
-        jsonw_str_ascii(f, e->name);
+        jsonw_str_ascii(f, e->names->name);
         fputs(",\"channel\":", f);
-        /* Индекс вне таблицы быть не может (таблица каналов не пересобирается до выхода
-         * резолвера — см. dch_signature), но граница сверяется всё равно. */
-        if (e->hit >= 0 && (size_t)e->hit < g_dch_n) {
+        if (e->matched) {
             /* Имя канала — имя правила из спеки, и оно бывает кириллицей («Мои сайты»). Писатель
              * ASCII печатал каждый байт UTF-8 как \u00XX — то есть как символ Latin-1, и журнал
              * имён в splify2 показывал «ÐÐ¾Ð¸ ÑÐ°Ð¹ÑÑ» (снято с QEMU-стенда). Спека — JSON, то есть
              * уже UTF-8; экранируются кавычки, обратная черта и управляющие байты. Имя из
              * запроса (выше) и выход (name_ok — ASCII) остаются у писателя ASCII. */
-            jsonw_str(f, g_dch[e->hit].chan);
+            jsonw_str(f, e->names->chan);
             fputs(",\"out\":", f);
-            jsonw_str_ascii(f, g_dch[e->hit].out);
+            jsonw_str_ascii(f, e->names->out);
         } else {
             fputs("null,\"out\":null", f);
         }
         /* Каким сервером или группой отвечает резолвер на это имя (по нынешней таблице): у канала —
          * его апстрим, вне правил — `dns.other`; null — прежний путь (DNS роутера). */
         unsigned du = 0;
+        if (e->rules_gen != g_rules_gen) {
+            /* Пересчёт по имени один раз после замены правил, лишь при чтении журнала. */
+            e->hit = dch_first(dch_match_mask(e->names->name));
+            e->rules_gen = g_rules_gen;
+        }
         if (e->hit >= 0 && (size_t)e->hit < g_dch_n) du = (unsigned)g_dch[e->hit].up;
-        else if (e->hit == -1 && g_dup_other && !name_local(e->name)) du = g_dup_other;
+        else if (e->hit == -1 && g_dup_other && !name_local(e->names->name)) du = g_dup_other;
         fputs(",\"dns\":", f);
         /* Имя апстрима — ключ dns.upstreams (ASCII) или, у своего сервера правила, имя правила
          * (бывает кириллицей) — пишется как имя канала, UTF-8 как есть. */
@@ -143,6 +235,7 @@ static char *dlog_render(size_t *len) {
     }
     /* Апстримы со своим транспортом и кэш (1.11): состояние, счётчики, последняя ошибка. Ключи
      * добавлены в конец — читатель схемы 1 их не знает и не спотыкается. */
+    free(ord);
     fputs("],\"upstreams\":[", f);
     dup_render(f);
     fputs("],\"cache\":", f);
@@ -152,7 +245,7 @@ static char *dlog_render(size_t *len) {
      * годных ответов, отказов и вопросов, ушедших вместо него прежним путём. null — не задан. */
     fputs(",\"other\":", f);
     if (g_dup_other && g_dup_other <= g_dup_cfg_n) {
-        long now = dup_now_ms();
+        int64_t now = dup_now_ms();
         long left = dpause_on(&g_other_pause, now) ? (g_other_pause.until_ms - now + 999) / 1000 : 0;
         fputs("{\"name\":", f);
         jsonw_str(f, g_dup_cfg[g_dup_other - 1].u.name);
@@ -228,9 +321,6 @@ void dlog_serve(void) {
         int c = accept(g_dlog_fd, NULL, NULL);
         if (c < 0) return;
         fcntl(c, F_SETFD, FD_CLOEXEC);
-        /* Принятый сокет наследует O_NONBLOCK слушающего только в BSD; в Linux — нет, но
-         * полагаться на это незачем: запись ниже идёт со сроком, а не с неблокирующим. */
-        fcntl(c, F_SETFL, fcntl(c, F_GETFL) & ~O_NONBLOCK);
         struct dnsd_ucred uc;
         socklen_t l = sizeof(uc);
         if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &uc, &l) != 0 ||
@@ -241,13 +331,19 @@ void dlog_serve(void) {
         size_t n = 0;
         char *js = dlog_render(&n);
         if (js) {
-            struct timeval tv = { 0, 200000 };
-            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            /* SO_SNDTIMEO начинается с нуля с каждой частичной записью.
+             * Весь ответ должен укладываться в один срок. */
+            int64_t end = steer_mono_after(steer_mono_ms(), 200);
             size_t off = 0;
-            while (off < n) {
-                ssize_t w = send(c, js + off, n - off, MSG_NOSIGNAL);
-                if (w <= 0) break;
-                off += (size_t)w;
+            while (off < n && steer_mono_ms() < end) {
+                ssize_t w = send(c, js + off, n - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (w > 0) { off += (size_t)w; continue; }
+                if (w < 0 && errno == EINTR) continue;
+                if (w == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) break;
+                struct pollfd p = { .fd = c, .events = POLLOUT };
+                int64_t left = end - steer_mono_ms();
+                if (left <= 0) break;
+                if (poll(&p, 1, (int)left) < 0 && errno != EINTR) break;
             }
             free(js);
         }
@@ -264,7 +360,10 @@ int dlog_print(FILE *out) {
     memset(&a, 0, sizeof(a));
     a.sun_family = AF_UNIX;
     if ((size_t)snprintf(path, sizeof(path), "%s/dnsd.sock", steer_state_dir()) >= sizeof(a.sun_path)) {
-        fprintf(stderr, "steer[warn] dns-log: путь сокета журнала слишком длинный\n");
+        struct err e;
+        memset(&e, 0, sizeof(e));
+        err_setc(&e, "dnslog.path_long", "dns-log: путь сокета журнала слишком длинный", NULL);
+        err_print(&e);
         return 1;
     }
     memcpy(a.sun_path, path, strlen(path) + 1);                 /* длина сверена выше */
@@ -274,10 +373,13 @@ int dlog_print(FILE *out) {
         int e = errno;
         close(fd);
         if (e == ENOENT || e == ECONNREFUSED) {
-            fprintf(out, "{\"schema\":1,\"running\":false,\"size\":%d,\"names\":[]}\n", DLOG_N);
+            fprintf(out, "{\"schema\":1,\"running\":false,\"size\":%d,\"names\":[]}\n", DLOG_MIN);
             return 0;
         }
-        fprintf(stderr, "steer[warn] dns-log: %s: %s\n", path, strerror(e));
+        struct err er;
+        memset(&er, 0, sizeof(er));
+        err_setf(&er, "dnslog.socket", "dns-log: %s: %s", path, strerror(e));
+        err_print(&er);
         return 1;
     }
     struct timeval tv = { 3, 0 };
@@ -303,7 +405,10 @@ int dlog_print(FILE *out) {
     close(fd);
     if (!n || buf[n - 1] != '\n') {
         free(buf);
-        fprintf(stderr, "steer[warn] dns-log: резолвер не отдал журнал\n");
+        struct err er;
+        memset(&er, 0, sizeof(er));
+        err_setc(&er, "dnslog.no_reply", "dns-log: резолвер не отдал журнал", NULL);
+        err_print(&er);
         return 1;
     }
     fwrite(buf, 1, n, out);

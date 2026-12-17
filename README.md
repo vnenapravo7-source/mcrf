@@ -19,12 +19,12 @@ VPN и прокси для Android с гибкой маршрутизацией 
 
 ### Движки и протоколы
 
-Размеры указаны для APK ARM64 в десятичных МБ. Xray и Steer доступны для ARM64 и x86_64.
+Размеры указаны для APK ARM64 в десятичных МБ. Xray и Steer доступны для ARM64 и x86_64. Строка Steer описывает [исходники в этой ветке](work/steer-android-port/android-vpn/README.md). Версия в опубликованном APK может отличаться. Размер новой сборки пока не измерен.
 
 | Движок | Протоколы и назначение | Размер, МБ |
 | --- | --- | --- |
 | [sing-box-lx](https://github.com/Leadaxe/sing-box-lx)<br><sub>Кастомная сборка MCRF, модуль 23</sub> | VLESS / REALITY, VMess, Trojan, Shadowsocks, Hysteria / Hysteria 2<br>TUIC, AnyTLS, NaiveProxy, SSH, HTTP / HTTPS, SOCKS5, WireGuard / AmneziaWG | 30,4 |
-| [Steer 0.3.3](https://github.com/splify2/steer)<br><sub>Доработанный порт MCRF, модуль 18</sub> | VLESS / REALITY, VMess, Trojan, Shadowsocks, Hysteria 2<br>HTTP / HTTPS, SOCKS4 / 4a / 5 | 10,4 |
+| [Steer 2.5.1](https://github.com/splify2/steer/tree/v2.5.1)<br><sub>Апстрим без изменений, Android-обвязка MCRF</sub> | VLESS / REALITY, VMess, Trojan, Shadowsocks, Hysteria 2, SOCKS5. HTTP / HTTPS и SOCKS4 — только TCP с DoH или DoT | — |
 | **Xray**<br><sub>Основной движок, модуль 9</sub> | VLESS / REALITY, XHTTP, VMess, Trojan, Shadowsocks, HTTP / SOCKS; полные профили Xray | 20,3 |
 | [Компактный WireGuard / AmneziaWG](ports/android/transports/wg-backend/)<br><sub>Модуль MCRF на базе wireguard-go</sub> | WireGuard, AmneziaWG 3.0 / 3.1 | 3,5 |
 | [Telegram-прокси через WebSocket](https://github.com/y0sy4/telegram-proxy)<br><sub>Сторонний, адаптирован для MCRF</sub> | SOCKS5 → WebSocket для Telegram | 4,3 |

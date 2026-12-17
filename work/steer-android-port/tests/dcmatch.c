@@ -43,13 +43,6 @@ int sc_aesctr_init(struct sc_aesctr *c, const unsigned char key[32], const unsig
 int sc_aesctr_xor(struct sc_aesctr *c, const unsigned char *in, unsigned char *out, size_t n)
                                         { (void)c; memmove(out, in, n); return 0; }
 void sc_aesctr_free(struct sc_aesctr *c) { c->ready = 0; }
-/* Мосту (cmd_tgws) эти две функции нужны на этапе разбора спеки — этот стенд его ни разу не
- * зовёт (проверяются dc_of/dc_add напрямую), но символы обязаны разрешиться на линковке: спека
- * — значение, а не глобалы (правило 6, docs/architecture.md, раздел 2), поэтому здесь больше
- * нет и мока g_out/g_out_n — cmd_tgws с этого шага держит свой static struct spec сам. */
-int load_spec(const char *path, struct spec *s, struct err *e) { (void)path; (void)s; (void)e; return 0; }
-int registry_assign(struct spec *s, struct err *e) { (void)s; (void)e; return 0; }
-const struct tgws_cfg *out_tgws(const struct output *o) { (void)o; return NULL; }
 
 static int fails;
 
@@ -76,7 +69,7 @@ static void eq(const char *ip, short want_dc, short want_media, const char *what
 }
 
 int main(void) {
-    dc_table_init();
+    dc_table_init(NULL, 0);
 
     /* Ровно тот случай, из-за которого Telegram не работал на живом роутере. */
     eq("149.154.167.41",  2, 0, "соседний адрес подсети — тот же ДЦ");
@@ -99,6 +92,41 @@ int main(void) {
     /* Подсети целиком. */
     eq("91.108.56.200",   5, 0, "подсеть /22 пятого ДЦ");
     eq("91.105.192.7",    2, 0, "подсеть /23");
+
+    eq("149.154.175.101", 3, 0, "ДЦ3, не подсеть ДЦ1");
+    eq("149.154.175.102", 3, 0, "файловый адрес ДЦ3, знак задаёт клиент");
+    eq("149.154.167.118", 4, 0, "файловый адрес ДЦ4 в подсети ДЦ2");
+    eq("91.105.192.100", 203, 0, "точный адрес ДЦ203");
+    yes(dc_repr(203) == inet_addr("91.105.192.100"), "прямую пробу ДЦ203 есть куда отправить");
+    {
+        char hosts[2][160];
+        const char *const routes[] = { "2 direct", "203 ws tg.example", "203m direct" };
+        route_init(routes, 1);
+        yes(route_map_dc(203, 0) == 2, "без собственной строки 203 наследует маршрут 2");
+        route_init(routes, 2);
+        yes(route_map_dc(203, 1) == 203 && route_domain(203, 1), "медиа наследует свой 203 ws");
+        route_init(routes, 3);
+        yes(route_map_dc(203, 1) == 203 && route_direct_now(203, 1, 1), "203m direct действует отдельно");
+        tgws_hosts_at("tg.example", 203, 1, hosts);
+        yes(ws_second_name(hosts[0], hosts[1], 500, 1), "быстрый отказ допускает второй дозвон CF");
+        yes(!ws_second_name(hosts[0], hosts[1], 1000, 1), "после таймаута CF не повторяется то же имя");
+        tgws_hosts_at(TG_WS_DOMAIN, 2, 1, hosts);
+        yes(ws_second_name(hosts[0], hosts[1], 1000, 1), "у Telegram остаются обе разные точки");
+        tgws_hosts_at("tg.example", 203, 1, hosts);
+        yes(!strcmp(hosts[0], "kws203.tg.example"), "номер 203 сохраняется и у CF");
+    }
+
+    /* У этого стенда гамма нулевая. Пакеты test DC не переписываются в production. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        unsigned char hs[HS_LEN] = {0}, copy[HS_LEN], tag = 0;
+        memset(hs + TAG_POS, 0xee, 4);
+        short dc = 0, media = 0;
+        uint16_t test = (uint16_t)(sign * 10003);
+        hs[DC_POS] = (unsigned char)test; hs[DC_POS + 1] = test >> 8;
+        memcpy(copy, hs, sizeof hs);
+        yes(!hs_read_dc(hs, 3, 0, &tag, &dc, &media) && !memcmp(copy, hs, sizeof hs),
+            "тестовый ДЦ идёт насквозь с исходным init");
+    }
 
     /* Чужое остаётся чужим: иначе мост перехватывал бы то, что должен пропускать. */
     eq("8.8.8.8",         0, 0, "чужой адрес — не наш ДЦ");
@@ -132,22 +160,18 @@ int main(void) {
      * вовсе. До неё домен был один на все дата-центры, и домен с пятью живыми точками из
      * шести не работал ровно у того ДЦ, где лежит ключ авторизации человека. */
     {
-        char path[] = "/tmp/tgws-route.XXXXXX";
-        int fd = mkstemp(path);
-        FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
-        if (!f) { printf("не создать временный файл\n"); return 2; }
-        fputs("# карта\n"
-              "2   ws      dva.example.org\n"
-              "2m  direct\n"
-              "4   ws      chetyre.example.org\n"
-              "5   direct\n"
-              "9   ws\n"            /* без домена — строка негодная, молча пропускается */
-              "77  direct\n",       /* номера такого ДЦ нет */
-              f);
-        fclose(f);
-        setenv("STEER_TGWS_ROUTE", path, 1);
-        route_init();
-        unlink(path);
+        /* Настройка routes плагина — строки как есть. */
+        static const char *const lines[] = {
+            "# карта",
+            "2   ws      dva.example.org",
+            "2m  direct",
+            "4   ws      chetyre.example.org",
+            "5   direct",
+            "9   ws",                /* без домена — строка негодная, называется и пропускается */
+            "77  direct",            /* номера такого ДЦ нет */
+            "4 ws a.example b",      /* лишнее слово — негодная */
+        };
+        route_init(lines, sizeof(lines) / sizeof(lines[0]));
 
         yes(route_domain(2, 0) && !strcmp(route_domain(2, 0), "dva.example.org"),
             "у ДЦ2 свой домен");
@@ -190,6 +214,40 @@ int main(void) {
             a.s_addr = dc_repr(4);
             yes(dc_of(a.s_addr, &m) == 4, "точный адрес ДЦ4 опознаётся как ДЦ4");
         }
+    }
+
+    /* Одна и та же очередь используется обычным и фоновым дозвоном. */
+    {
+        const char *const pool[] = { "b.tg.example", "B.tg.example", TG_WS_DOMAIN, "c.tg.example" };
+        domain_init("tg.example");
+        alt_init(pool, 4);
+        route_init(NULL, 0);
+        const char *const picked[] = { "2 ws b.tg.example" };
+        tgws_route_pick(picked, 1);
+        struct dial_list l = dial_domains(2, 0, 1, 100);
+        yes(l.n == 3 && !strcmp(l.v[0], TG_WS_DOMAIN) && !strcmp(l.v[1], pool[0]), "старый порядок: Telegram, замер, свой");
+        g_cf_priority = 1;
+        l = dial_domains(2, 0, 1, 100);
+        yes(l.n == 3 && !strcmp(l.v[0], pool[0]) && !strcmp(l.v[2], TG_WS_DOMAIN), "CF перед прямым WS, для него оставлена попытка");
+        g_cf_balance = 1;
+        const char *const ring[] = { "tg.example", pool[0], pool[3], "tg.example" };
+        for (size_t i = 0; i < 4; i++) {
+            l = dial_domains(2, 0, 1, 100);
+            yes(l.n == 3 && !strcmp(l.v[0], ring[i]), "круг без дублей и без закрепления замером");
+        }
+        dom_cool(pool[0], 102);
+        l = dial_domains(2, 0, 1, 100);
+        yes(!strcmp(l.v[0], pool[3]), "круг пропускает отставленный домен");
+        route_init(picked, 1);
+        l = dial_domains(2, 0, 1, 103);
+        yes(!strcmp(l.v[0], pool[0]), "явный маршрут после отставки снова первый среди CF");
+        dom_cool(TG_WS_DOMAIN, 200); dom_cool(pool[0], 200);
+        dom_cool(pool[3], 200); dom_cool("tg.example", 200);
+        l = dial_domains(2, 0, 1, 105);
+        yes(l.n == 1 && !strcmp(l.v[0], pool[0]), "все в отставке: только один дозвон");
+        domain_init(TG_WS_DOMAIN); alt_init(NULL, 0); route_init(NULL, 0);
+        l = dial_domains(2, 0, 1, 300);
+        yes(l.n == 1 && !strcmp(l.v[0], TG_WS_DOMAIN), "пустой CF-пул не отключает Telegram");
     }
 
     if (fails) { printf("\nбрак: %d\n", fails); return 1; }

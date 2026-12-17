@@ -24,11 +24,14 @@
 #include <unistd.h>
 
 #include "spec.h"
+#include "device_check.h"
 #include "unit.h"
+#include "memcap.h"
 
 static char g_tmp[256];
 static struct spec g_spec;
 static char g_msg[sizeof(((struct err *)0)->msg)];
+static char g_code[sizeof(((struct err *)0)->code)];
 
 /* Спека из текста: «TMP» заменяется каталогом стенда. 0 — разобрана (и метки розданы), -1 —
  * отказ, текст в g_msg. */
@@ -46,15 +49,89 @@ static int load(const char *tmpl) {
     fputs(buf, f);
     fclose(f);
     struct err e = {0};
-    g_msg[0] = '\0';
+    g_msg[0] = g_code[0] = '\0';
     if (load_spec(p, &g_spec, &e) < 0 || registry_assign(&g_spec, &e) < 0) {
         snprintf(g_msg, sizeof(g_msg), "%s", e.msg);
+        snprintf(g_code, sizeof(g_code), "%s", e.code);
         return -1;
     }
     return 0;
 }
 
+/* Второй разбор начинается, когда первый уже прочитал каналы, но ещё
+ * не проверил их allow_all. Контексты не должны освобождать друг друга. */
+static int nested;
+int __real_spec_check_outputs(const struct spec *, const char *, int *, struct err *);
+int __wrap_spec_check_outputs(const struct spec *sp, const char *word, int *bad, struct err *e) {
+    if (nested) {
+        int v = nested;
+        nested = 0;
+        struct spec inner = {0};
+        char path[512];
+        snprintf(path, sizeof(path), "%s/spec.json", g_tmp);
+        if (v == 2) {
+            FILE *f = fopen(path, "w");
+            if (!f) exit(2);
+            fputs("version: 2\n", f);
+            fclose(f);
+        }
+        int rc = load_spec(path, &inner, e);
+        spec_release(&inner);
+        if (rc) return -1;
+    }
+    return __real_spec_check_outputs(sp, word, bad, e);
+}
+
+static int nested_v1(void *arg) {
+    (void)arg;
+    nested = 1;
+    int rc = load("{\"schema\":1,\"outputs\":{\"d\":{\"kind\":\"direct\"}},"
+                  "\"channels\":[{\"name\":\"a\",\"out\":\"d\",\"match\":{\"any\":true,\"allow_all\":true}}]}");
+    return rc || nested ? -1 : 0;
+}
+
 static int has(const char *needle) { return strstr(g_msg, needle) != NULL; }
+
+static char g_reserved[80];
+
+static void record_reserved(const char *out, const char *dev) {
+    snprintf(g_reserved, sizeof(g_reserved), "%s/%s", out, dev);
+}
+
+static int reserved_devices(void) {
+    int n = 0;
+    g_reserved[0] = '\0';
+    for (size_t i = 0; i < g_spec.out_n; i++)
+        n += out_report_reserved_devices(&g_spec, &g_spec.out[i], record_reserved);
+    return n;
+}
+
+static void t_reserved_device(void) {
+    check("v2: all у AWG становится именем устройства, но спека принимается", 0,
+          load("version: 2\noutputs:\n  all: { kind: awg }\n"));
+    check("  одно предупреждение", 1, reserved_devices());
+    check_str("  назван выход и его устройство", "all/all", g_reserved);
+    check("v2: явный default принимается, в том числе у члена группы", 0,
+          load("version: 2\noutputs:\n  vpn: { kind: interface, device: default }\n"
+               "  pool: { kind: group, pick: order, members: [vpn] }\n"));
+    check("  группа не дублирует предупреждение члена", 1, reserved_devices());
+    check_str("  отдельно названы выход и устройство", "vpn/default", g_reserved);
+    check("v1: зарезервированный кандидат не ломает пул devices", 0,
+          load("{\"schema\":2,\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"all\"]}}}"));
+    check("  предупреждение и для не первого кандидата", 1, reserved_devices());
+    check_str("  назван выход пула и кандидат", "vpn/all", g_reserved);
+    check("v2: важен device, а не имя выхода; сравнение точное", 0,
+          load("version: 2\noutputs:\n  all: { kind: awg, device: All }\n"
+               "  default: { kind: interface, device: default0 }\n"));
+    check("  предупреждений нет", 0, reserved_devices());
+    check("v2: имена выходов без устройства не ограничены", 0,
+          load("version: 2\noutputs:\n  all: { kind: direct }\n  default: { kind: block }\n"));
+    check("  предупреждений нет", 0, reserved_devices());
+    check("v2: имя группы не становится устройством", 0,
+          load("version: 2\noutputs:\n  default: { kind: group, pick: order, members: [vpn] }\n"
+               "  vpn: { kind: interface, device: wg0 }\n"));
+    check("  предупреждений нет", 0, reserved_devices());
+}
 
 /* ---- каналы → правила, списки, клиенты ------------------------------------------------ */
 
@@ -114,11 +191,42 @@ static void t_rules(void) {
     /* Имена наборов считаются по правилам: клиенты по умолчанию — без суффикса, свой клиент —
      * номер различного списка клиентов в порядке правил (у tv — второй, c1). */
     char n0[64], n1[64];
-    group_set_name(&g_spec, n0, sizeof(n0), "vpn", "dom", g_spec.lan.from, g_spec.lan.from_n, 0, NULL);
+    group_set_name(&g_spec, n0, sizeof(n0), "vpn", "dom", g_spec.lan.from, g_spec.lan.from_n, 0, NULL, 0);
     check_str("имя набора правила без своих клиентов", "vpn_dom", n0);
     const struct spec_client *tv = rule_who(&g_spec, &g_spec.rule[1]);
-    group_set_name(&g_spec, n1, sizeof(n1), "direct", "ip", tv->from, tv->from_n, 0, NULL);
+    group_set_name(&g_spec, n1, sizeof(n1), "direct", "ip", tv->from, tv->from_n, 0, NULL, 0);
     check_str("имя набора правила со своим клиентом", "direct_ip_c1", n1);
+
+    /* I-518: выходы с общим началом длиннее места в имени набора не сливаются, а короткие имена
+     * остаются прежними (от них зависит перенос счётчиков). */
+    char l0[64], l1[64];
+    group_set_name(&g_spec, l0, sizeof(l0), "provider-frankfurt-node-1", "ip", tv->from, tv->from_n, 0, NULL, 0);
+    group_set_name(&g_spec, l1, sizeof(l1), "provider-frankfurt-node-2", "ip", tv->from, tv->from_n, 0, NULL, 0);
+    check("длинные выходы с общим началом — разные наборы", 1, strcmp(l0, l1) != 0);
+    check("имя набора длинного выхода не длиннее 31", 1, strlen(l0) <= 31 && strlen(l1) <= 31);
+
+    /* Части группы (rule_segs): у первой имя прежнее, у следующих — хвост «_s<номер>», и имя с буквой
+     * семейства и «6» двойника по-прежнему в 31 знаке; номер 16 — с «x», иначе имя части 1 плюс «6»
+     * двойника совпало бы с ним. */
+    char s1[64], s2[64], s16[64], s15[64], sl[64];
+    group_set_name(&g_spec, s1, sizeof(s1), "vpn", "dom", g_spec.lan.from, g_spec.lan.from_n, 0, NULL, 1);
+    check_str("часть 2 группы: хвост _s2", "vpn_dom_s2", s1);
+    group_set_name(&g_spec, s2, sizeof(s2), "direct", "ip", tv->from, tv->from_n, 0, NULL, 1);
+    check_str("часть 2 со своим клиентом", "direct_ip_c1_s2", s2);
+    group_set_name(&g_spec, s15, sizeof(s15), "vpn", "dom", g_spec.lan.from, g_spec.lan.from_n, 0, NULL, 0);
+    check_str("часть 1 (seg 0) — имя прежнее", "vpn_dom", s15);
+    group_set_name(&g_spec, s16, sizeof(s16), "vpn", "dom", g_spec.lan.from, g_spec.lan.from_n, 0, NULL, 15);
+    check_str("часть 16: с «x», не двойник IPv6 части 1", "vpn_dom_s16x", s16);
+    int lmax = 1;
+    for (int sg = 0; sg < 1200; sg += 7) {
+        group_set_name(&g_spec, sl, sizeof(sl), "provider-frankfurt-node-1", "dom", tv->from, tv->from_n, 1,
+                       NULL, sg);
+        if (strlen(sl) + 2 > 31) lmax = 0;
+        group_set_name(&g_spec, sl, sizeof(sl), "provider-frankfurt-node-1-very-long", "ip",
+                       g_spec.lan.from, g_spec.lan.from_n, 0, NULL, sg);
+        if (strlen(sl) + 2 > 31) lmax = 0;
+    }
+    check("имя части длинного выхода с буквой семейства и «6» — не длиннее 31", 1, lmax);
 
     check("allow_all спеки v1 по-прежнему нужен", -1, load(
         "{\"schema\":1,\"from_default\":[\"192.168.1.0/24\"],"
@@ -220,6 +328,10 @@ static void t_groups(void) {
         "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg0\"]}},"
         "\"channels\":[]}"));
     check("… прежним текстом", 1, has("указано дважды"));
+    check("запасное устройство пула ведёт в LAN — отказ", -1, load(
+        "{\"schema\":2,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"br-lan\"]}}}"));
+    check("… названы выход и запасное устройство", 1,
+          !strcmp(g_code, "spec.device_is_lan") && has("p ведёт в br-lan"));
 
     check("пул с obfs — отказ", -1, load(
         "{\"schema\":1,\"outputs\":{\"p\":{\"kind\":\"interface\",\"devices\":[\"wg0\",\"wg1\"],"
@@ -562,15 +674,269 @@ static void t_pick(void) {
     check("гистерезис: несём лучшее — его и берём", 0, group_hysteresis(0, 0, 1, 5, 3, &ns));
 }
 
+/* Имя парного набора IPv6 — «<имя>6»: у набора с номером 1 это «..._c16» / «..._p16», то есть
+ * имя IPv4-набора 16-го списка клиентов / 16-го сужения. Номера с шестёркой на конце (от 10)
+ * получают хвост «x»; остальные имена — как были (от них зависит перенос счётчиков). */
+static void t_set_name_twin(void) {
+    char spec[8192], *o = spec;
+    o += sprintf(o, "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
+                    "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},\"channels\":[");
+    o += sprintf(o, "{\"name\":\"k0\",\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"vpn\"}");
+    for (int i = 1; i <= 16; i++)
+        o += sprintf(o, ",{\"name\":\"k%d\",\"from\":[\"10.0.0.%d\"],\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"vpn\"}", i, i);
+    sprintf(o, "]}");
+    check("17 списков клиентов разобраны", 0, load(spec));
+    if (g_msg[0]) printf("     %s\n", g_msg);
+    char a[64], b[64], b6[70];
+    const struct spec_client *c1 = rule_who(&g_spec, &g_spec.rule[1]);
+    const struct spec_client *c16 = rule_who(&g_spec, &g_spec.rule[16]);
+    group_set_name(&g_spec, a, sizeof(a), "vpn", "ip", c1->from, c1->from_n, 0, NULL, 0);
+    group_set_name(&g_spec, b, sizeof(b), "vpn", "ip", c16->from, c16->from_n, 0, NULL, 0);
+    check_str("клиенты 1: имя прежнее", "vpn_ip_c1", a);
+    snprintf(b6, sizeof(b6), "%s6", a);
+    check("клиенты 16: имя не совпадает с двойником IPv6 набора 1", 1, strcmp(b, b6) != 0);
+    check_str("клиенты 16: имя", "vpn_ip_c16x", b);
+    const struct spec_client *c15 = rule_who(&g_spec, &g_spec.rule[15]);
+    group_set_name(&g_spec, a, sizeof(a), "vpn", "ip", c15->from, c15->from_n, 0, NULL, 0);
+    check_str("клиенты 15: имя прежнее", "vpn_ip_c15", a);
+
+    o = spec;
+    o += sprintf(o, "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
+                    "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}},\"channels\":[");
+    for (int i = 1; i <= 16; i++)
+        o += sprintf(o, "%s{\"name\":\"p%d\",\"match\":{\"prefixes_files\":[\"TMP/a.lst\"],\"proto\":\"udp\",\"ports\":[\"%d\"]},\"out\":\"vpn\"}",
+                     i > 1 ? "," : "", i, 1000 + i);
+    sprintf(o, "]}");
+    check("16 сужений разобраны", 0, load(spec));
+    if (g_msg[0]) printf("     %s\n", g_msg);
+    const struct l4match *l1 = &rule_list(&g_spec, &g_spec.rule[0])->l4;
+    const struct l4match *l16 = &rule_list(&g_spec, &g_spec.rule[15])->l4;
+    group_set_name(&g_spec, a, sizeof(a), "vpn", "ip", g_spec.lan.from, g_spec.lan.from_n, 0, l1, 0);
+    group_set_name(&g_spec, b, sizeof(b), "vpn", "ip", g_spec.lan.from, g_spec.lan.from_n, 0, l16, 0);
+    check_str("сужение 1: имя прежнее", "vpn_ip_c0_p1", a);
+    snprintf(b6, sizeof(b6), "%s6", a);
+    check("сужение 16: имя не совпадает с двойником IPv6 сужения 1", 1, strcmp(b, b6) != 0);
+    check_str("сужение 16: имя", "vpn_ip_c0_p16x", b);
+
+    /* Соседа нет — имя прежнее: список клиентов 1 ведёт в другой выход, и «vpn_ip_c16» ни с чьим
+     * двойником IPv6 не совпадает. Переименование выпущенных наборов обнулило бы им счётчики. */
+    o = spec;
+    o += sprintf(o, "{\"schema\":2,\"from_default\":[\"192.168.1.0/24\"],"
+                    "\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"},"
+                    "\"other\":{\"kind\":\"interface\",\"device\":\"wg1\"}},\"channels\":[");
+    o += sprintf(o, "{\"name\":\"k0\",\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"vpn\"}");
+    for (int i = 1; i <= 16; i++)
+        o += sprintf(o, ",{\"name\":\"k%d\",\"from\":[\"10.0.0.%d\"],\"match\":{\"prefixes_files\":[\"TMP/a.lst\"]},\"out\":\"%s\"}",
+                     i, i, i == 1 ? "other" : "vpn");
+    sprintf(o, "]}");
+    check("17 списков клиентов, первый — в другой выход, разобраны", 0, load(spec));
+    if (g_msg[0]) printf("     %s\n", g_msg);
+    c16 = rule_who(&g_spec, &g_spec.rule[16]);
+    group_set_name(&g_spec, b, sizeof(b), "vpn", "ip", c16->from, c16->from_n, 0, NULL, 0);
+    check_str("клиенты 16 без соседа в том же выходе: имя прежнее", "vpn_ip_c16", b);
+}
+
+/* Строка списка: годный адрес, имя или испорченный адрес (parse.c, «что такое строка списка»).
+ * Компилятор берёт только годные (spec_line_family), резолвер не берёт ничего адресного по форме
+ * (spec_line_is_addr) — испорченную строку не берёт никто, и в текст nft она не попадает. */
+static void t_overlap(void) {
+    /* A, B, A: последнее правило нельзя поднимать над B у общего клиента. */
+    char from[2][1][64] = { { "uid:10000-10010" }, { "uid:10010" } };
+    struct output out[] = { { .name = "A" }, { .name = "B" } };
+    struct spec_client clients[] = { { .from = from[0], .from_n = 1 }, { .from = from[1], .from_n = 1 } };
+    unsigned idx[] = {0, 1};
+    struct spec_rule rules[] = { { .clients = &idx[0], .clients_n = 1 },
+                                 { .clients = &idx[1], .clients_n = 1, .out = 1 },
+                                 { .clients = &idx[0], .clients_n = 1 } };
+    struct spec s = { .rule = rules, .rule_n = 3, .client = clients, .out = out };
+    int *seg = rule_segs(&s);
+    check("UID на границе диапазона — правила A разделены", 1, seg ? seg[2] : -1);
+    free(seg);
+    strcpy(from[1][0], "uid:10011-10020");
+    seg = rule_segs(&s);
+    check("соседние диапазоны UID — одна группа A", 0, seg ? seg[2] : -1);
+    free(seg);
+    strcpy(from[0][0], "a:b:c:d:e:f");
+    strcpy(from[1][0], "0A:0B:0C:0D:0E:0F");
+    seg = rule_segs(&s);
+    check("короткая и полная запись одного MAC v1 — правила A разделены", 1, seg ? seg[2] : -1);
+    free(seg);
+}
+
+static void t_dns_url(void) {
+    static const char *const bad[] = {
+        "tls://[dns.example]", "udp://[192.0.2.1]", "tcp://192.0.2.1:+53",
+        "https://example.org: 443/dns-query", "tls://dns.example?test",
+        "https://dns.example/dns query", "https://dns.example/a\r\nb",
+        "https://dns.example/dns-query#tail", "h3://user@dns.example/x"
+    };
+    struct spec_dns_up u = {0};
+    char why[160];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        check("испорченный адрес DNS — отказ", -1, dnsurl_parse(bad[i], &u, why, sizeof(why)));
+    check("IPv6 в скобках и запрос в пути DoH", 0,
+          dnsurl_parse("https://[2001:db8::1]:8443/dns-query?x=3", &u, why, sizeof(why)));
+    check_str("запрос сохранён", "/dns-query?x=3", u.path);
+}
+
+static void t_line_class(void) {
+    static const struct { const char *s; int fam, shaped; } T[] = {
+        { "1.1.1.1", 4, 1 }, { "8.8.8.0/24", 4, 1 }, { "0.0.0.0/0", 4, 1 }, { "10.0.0.5/32", 4, 1 },
+        { "10.0.0.1-10.0.0.9", 4, 1 }, { "10.0.0.1-10.0.0.1", 4, 1 },
+        { "2001:db8::/32", 6, 1 }, { "::1", 6, 1 }, { "2001:db8::1-2001:db8::9", 6, 1 },
+        { "::ffff:1.2.3.4", 6, 1 },
+        /* испорченные: форма адреса, а адреса нет */
+        { "1.2.3.4/", 0, 1 }, { "1...2", 0, 1 }, { "300.1.1.1", 0, 1 }, { "10.0.0.0/33", 0, 1 },
+        { "104.16.0.", 0, 1 }, { "1.2.3.4/024", 0, 1 }, { "010.1.1.1", 0, 1 }, { "1.2.3.1234", 0, 1 },
+        { ".1.2.3", 0, 1 }, { "1.2.3.4//", 0, 0 }, { "10.0.0.9-10.0.0.1", 0, 1 },
+        { "10.0.0.0/24-10.0.1.0/24", 0, 1 }, { "1.2.3.4-", 0, 0 }, { "1.2.3.4-5.6.7.300", 0, 1 },
+        { "2001:db8::/129", 0, 1 }, { "2001:db8::9-2001:db8::1", 0, 1 }, { "2001:db8:::1", 0, 1 },
+        { "aa:bb:cc:dd:ee:ff", 0, 1 },
+        /* имена */
+        { "youtube.com", 0, 0 }, { "1.2.3", 0, 0 }, { "a.b.c.d", 0, 0 }, { "full:example.org", 0, 0 },
+        { "xn--80ak6aa92e.com", 0, 0 }, { "1-2.example", 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        char w[160];
+        snprintf(w, sizeof(w), "строка «%s»: семейство", T[i].s);
+        check(w, T[i].fam, spec_line_family(T[i].s));
+        snprintf(w, sizeof(w), "строка «%s»: адресная по форме", T[i].s);
+        check(w, T[i].shaped, spec_line_is_addr(T[i].s));
+    }
+}
+
+/* Имена и пути из спеки не становятся текстом набора правил, ключом командной строки и лишним
+ * полем таблицы резолвера. */
+static void t_names(void) {
+    check("имя: обычное", 1, name_ok("vpn-1.nl_a"));
+    check("имя: с дефиса — нет (ключ командной строки программы плагина)", 0, name_ok("-rf"));
+    check("имя: «.» — нет", 0, name_ok("."));
+    check("имя: «..» — нет", 0, name_ok(".."));
+    check("имя: с точки, но не каталог — да", 1, name_ok(".a"));
+    check("имя: дефис в середине — да", 1, name_ok("a-b"));
+    check("подпись: «|» разрешён (имя правила — текст человека)", 1, label_ok("YouTube | Видео"));
+    check("путь: обычный", 1, spec_path_ok("/etc/steer/lists/a.lst"));
+    check("путь: с «|» — нет", 0, spec_path_ok("/tmp/a.lst|/etc/shadow|dns:9"));
+    check("путь: с переводом строки — нет", 0, spec_path_ok("/tmp/a.lst\n1|x"));
+    check("путь: относительный с «dns:» — нет", 0, spec_path_ok("dns:9"));
+
+    /* Спека v1: from и from_default уходят в текст набора как есть — проверяются, как у v2. */
+    #define V1(body) "{\"schema\":2," body ",\"outputs\":{\"vpn\":{\"kind\":\"interface\",\"device\":\"wg0\"}}," \
+                     "\"channels\":[{\"name\":\"a\",%s\"match\":{\"prefixes_files\":[\"%s\"]},\"out\":\"vpn\"}]}"
+    char spec[2048];
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"), "", "TMP/a.lst");
+    check("v1: обычная спека читается", 0, load(spec));
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24 } accept; ip saddr { 1.1.1.1\"]"), "", "TMP/a.lst");
+    check("v1: from_default с текстом nft — отказ", -1, load(spec));
+    check("  назван", 1, has("from_default") && has("не адрес"));
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/33\"]"), "", "TMP/a.lst");
+    check("v1: from_default с длиной префикса 33 — отказ", -1, load(spec));
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\",\"fd00::/8\"]"),
+             "\"from\":[\"192.168.1.5\",\"192.168.1.9-192.168.1.20\",\"fd00::5\"],", "TMP/a.lst");
+    check("v1: адрес, диапазон и IPv6 в from — читается", 0, load(spec));
+    if (g_msg[0]) printf("     %s\n", g_msg);
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"),
+             "\"from\":[\"aa:bb:cc:dd:ee:ff\"],", "TMP/a.lst");
+    check("v1: MAC в from — читается", 0, load(spec));
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"),
+             "\"from\":[\"10.0.0.1, 10.0.0.2 } drop comment x {\"],", "TMP/a.lst");
+    check("v1: from с текстом nft — отказ", -1, load(spec));
+    check("  назван", 1, has("from:") && has("не адрес"));
+    snprintf(spec, sizeof(spec), V1("\"from_default\":[\"192.168.1.0/24\"]"), "", "TMP/a.lst|/etc/hostname|dns:9");
+    check("v1: путь списка с «|» — отказ", -1, load(spec));
+    check("  назван", 1, has("путь списка"));
+    #undef V1
+    check("v2: путь списка с «|» — отказ", -1,
+          load("version: 2\nlan: { devices: [br-lan] }\noutputs:\n  vpn: { kind: interface, device: wg0 }\n"
+               "lists:\n  d: { domains_file: 'TMP/a.lst|/etc/hostname|dns:9' }\n"
+               "rules:\n  - { name: d, to: d, out: vpn }\n"));
+    check("  назван", 1, has("путь"));
+    check("v2: имя правила с «|» — читается", 0,
+          load("version: 2\nlan: { devices: [br-lan] }\noutputs:\n  vpn: { kind: interface, device: wg0 }\n"
+               "lists:\n  d: { prefixes_file: 'TMP/a.lst' }\n"
+               "rules:\n  - { name: 'YouTube | Видео', to: d, out: vpn }\n"));
+    if (g_msg[0]) printf("     %s\n", g_msg);
+    check("v2: выход с именем с дефиса — отказ", -1,
+          load("version: 2\nlan: { devices: [br-lan] }\noutputs:\n  -vpn: { kind: interface, device: wg0 }\n"));
+}
+
+static void t_registry_bad(void) {
+    char p[320];
+    snprintf(p, sizeof(p), "%s/registry", g_tmp);
+    FILE *f = fopen(p, "w");
+    if (!f) exit(2);
+    fputs("a 100000 305\nb 100000 306\nc 200000 305\nd 300000 -1\n"
+          "e 400000 300лишнее\nоборвано\nf 500000 308\n", f);
+    fclose(f);
+    check("повреждённые записи не мешают загрузке", 0,
+          load("version: 2\noutputs:\n"
+               "  a: {kind: interface, device: wg0}\n  b: {kind: interface, device: wg1}\n"
+               "  c: {kind: interface, device: wg2}\n  d: {kind: interface, device: wg3}\n"
+               "  e: {kind: interface, device: wg4}\n  f: {kind: interface, device: wg5}\n"));
+    if (g_spec.out_n != 6) return;
+    const struct output *o = g_spec.out;
+    check("первая пара сохранена", 1, o[0].mark == 0x100000 && o[0].table == 305);
+    check("двум выходам не выдана одна метка", 1, o[0].mark != o[1].mark);
+    check("двум выходам не выдана одна таблица", 1, o[0].table != o[2].table);
+    check("отрицательная таблица отброшена", 1, o[3].table >= 300);
+    check("часть числа не становится таблицей", 1, o[4].table != 300);
+    check("после обрыва читается следующая пара", 1, o[5].mark == 0x500000 && o[5].table == 308);
+}
+
+static void t_registry_readers(void) {
+    char p[320], q[320], line[128];
+    snprintf(p, sizeof(p), "%s/registry", g_tmp);
+    snprintf(q, sizeof(q), "%s/steer.conf", g_tmp);
+    check("реестр первого выхода", 0, load("version: 2\noutputs: {old: {kind: interface, device: wg1}}\n"));
+    FILE *reg = fopen(p, "r"), *rt = fopen(q, "r");
+    if (!reg || !rt) exit(2);
+    check("смена выхода в реестре", 0, load("version: 2\noutputs: {fresh: {kind: interface, device: wg2}}\n"));
+    check("открытый реестр не меняется под читателем", 1,
+          fgets(line, sizeof(line), reg) && !strncmp(line, "old ", 4));
+    check("открытые имена таблиц не меняются под читателем", 1,
+          fgets(line, sizeof(line), rt) && strstr(line, " steer_old\n"));
+    fclose(reg);
+    fclose(rt);
+    reg = fopen(p, "r");
+    rt = fopen(q, "r");
+    if (!reg || !rt) exit(2);
+    check("новый читатель видит новую пару", 1,
+          fgets(line, sizeof(line), reg) && !strncmp(line, "fresh ", 6) &&
+          fgets(line, sizeof(line), rt) && strstr(line, " steer_fresh\n"));
+    fclose(reg);
+    fclose(rt);
+}
+
 int main(void) {
     snprintf(g_tmp, sizeof(g_tmp), "/tmp/modelmatch-XXXXXX");
     if (!mkdtemp(g_tmp)) { perror("mkdtemp"); return 2; }
     steer_set_state_dir(g_tmp);
+    steer_set_rt_tables_dir(g_tmp);
+    check("независимые контексты разбора v1", 1, memcap_run(nested_v1, NULL, 32, 4) >= 0);
+    nested = 2;
+    check("второй разбор v2 сохраняет отложенный отказ первого", 1,
+          load("version: 2\nlists: {a: {domains: [a.example]}}\n") == -1 &&
+          !strcmp(g_code, "spec.unsup_inline_list") && !nested);
+    t_reserved_device();
     t_rules();
     t_groups();
+    t_set_name_twin();
+    t_overlap();
     t_v2();
     t_groups_v2();
     t_pick();
+    t_dns_url();
+    t_line_class();
+    t_names();
+    t_registry_bad();
+    t_registry_readers();
+    char long_dir[512];
+    memset(long_dir, 'x', sizeof(long_dir)-1);
+    long_dir[sizeof(long_dir)-1] = 0;
+    steer_set_state_dir(long_dir);
+    struct err e = {0};
+    check("путь реестра не усекается", -1, registry_assign(&g_spec, &e));
+    steer_set_state_dir(g_tmp);
     char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_tmp);
     if (system(cmd) != 0) fprintf(stderr, "modelmatch: не убран %s\n", g_tmp);

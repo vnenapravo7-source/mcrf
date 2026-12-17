@@ -1,5 +1,5 @@
-/* Управляющий сокет движка: демон `steer daemon` (он же `steer ctl-serve` — прежнее имя, под
- * которым его запускает сервис телефона) и `steer ctl` (клиент для отладки).
+/* Управляющий сокет движка: демон `steer daemon` (он же `steer ctl-serve` — прежнее имя) и
+ * `steer ctl` (клиент для отладки).
  *
  * ЗАЧЕМ. На роутере управляющий слой splify2 зовёт движок как программу: rpcd исполняет
  * `steer status`, кладёт спеку в /etc/steer и зовёт `steer apply`. На телефоне так нельзя.
@@ -51,21 +51,22 @@
  * соединения, трубы детей, сигналы и таймеры — всё в одном epoll, и без событий он спит без
  * срока. Команды делятся на два рода.
  *
- *   В процессе, из памяти: version, status, explain, conns, dns-log и файлы списков. Спеку и
+ *   В процессе: version, status, быстрый diag, conns, dns-log и файлы списков. Спеку и
  *   группы демон держит в памяти (state.h) — прочитанными при старте и перечитанными после
- *   apply и reload, — поэтому status и explain не читают спеку на каждый вызов и не платят
+ *   apply и reload, — поэтому status и diag не читают спеку на каждый вызов и не платят
  *   запуском движка. Ответ при этом ровно тот же, что у подкоманды: его печатает тот же код
- *   (status_answer, explain_emit, ctnl_conns_print, dlog_print) — в поток в памяти, а не в
+ *   (status_answer, diag_emit, ctnl_conns_print, dlog_print) — в поток в памяти, а не в
  *   stdout, — а stderr на время команды перенаправлен в файл в памяти. Одна правда на двоих,
  *   как и прежде, только без второго процесса.
  *
  *   Через ребёнка: apply и reload (план и применение изменившихся частей — apply-сверка,
- *   recon.c; у reload ещё dnsd-sig), check, diag, vless-probe, vless-nodes, sub-check — работа
+ *   recon.c; у reload ещё dnsd-sig), check, vless-probe, vless-nodes, sub-check — работа
  *   ядра, компиляция или долгий срок. Ребёнок — fork+exec самого себя с подкомандой, в
  *   своей группе процессов; его stdout и stderr — неблокирующие трубы в том же epoll, выход —
  *   через signalfd, срок — таймером цикла. Пока ребёнок работает, демон отвечает остальным:
  *   долгий vless-probe больше не держит status. Сбой в ребёнке (die, зависание на nft) по-
- *   прежнему задевает только его.
+ *   прежнему задевает только его. Для explain и долгих проверок diag достаточно fork:
+ *   ребёнок отвечает по снимку спеки и состояния демона.
  *
  *   Изменяющие команды (apply, check, reload, rm-file) идут по одной: следующая ждёт в очереди
  *   демона, пока не кончится предыдущая. Раньше это делал flock на ctl.lock между процессами-
@@ -79,9 +80,9 @@
  *   резолвер на таблице. reload и apply тогда не ищут резолвер и супервизор по /proc и не шлют
  *   им сигналов: демон сам сверяет помощников и пишет резолверу новую таблицу, перечитав спеку.
  *
- *   SIGTERM гасит всех детей демона: помощников и резолвер (supd_stop), проход сторожа и детей
- *   команд, которые ещё идут (их группы процессов — SIGTERM, по сроку SIGKILL), — демон не
- *   оставляет после себя процессов без присмотра.
+ *   SIGTERM гасит помощников, резолвер (кроме перезапуска службы), проход сторожа и детей
+ *   команд, которые ещё идут (их группы процессов — SIGTERM, по сроку SIGKILL).
+ *   Уже начатое фоновое обновление плагинов менеджер доводит до конца самостоятельно.
  *
  * КОГО ПУСКАТЬ. Первый замок — SELinux: connectto к steerd разрешён splify2_app, и кроме него
  * к сокету может прийти разве что root (su на userdebug) и init. Второй замок — здесь, по
@@ -98,8 +99,8 @@
  * не даёт вторичным пользователям настройки сети устройства.
  *
  * ПРЕДЕЛЫ. Не больше четырёх запросов одновременно (пятому — busy сразу, не очередь: очередь
- * держала бы соединения открытыми на неопределённое время); подписчиков — не больше восьми, и
- * они в четыре запроса не входят. Строка 512 байт, тело 1 МиБ (файл списка — 16 МиБ); пять
+ * держала бы соединения открытыми на неопределённое время); подписчиков — сколько позволит RLIMIT_NOFILE
+ * процесса, и они в четыре запроса не входят. Строка 512 байт, тело 1 МиБ (файл списка — 16 МиБ); пять
  * секунд на запрос; у каждой команды через ребёнка свой срок, по истечении — SIGKILL всей
  * группе процессов команды (nft и ip, которых она запустила, тоже). Медленный или молчащий
  * клиент демон не держит: чтение и запись неблокирующие, со сроками, а очередь событий
@@ -140,8 +141,10 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #ifdef __BIONIC__
 #include <sys/system_properties.h>
@@ -150,6 +153,7 @@
 #include "platform.h"
 #include "spec.h"
 #include "groups.h"
+#include "plugin.h"
 #include "cli.h"
 #include "daemon.h"
 #include "loop.h"
@@ -162,10 +166,16 @@
 #include "fogroup.h"
 #include "nftcompat.h"
 #include "ctl.h"
+#include "ynode.h"
+#include "jsonw.h"
+#include "ownerlease.h"
+#include "ownergate.h"
+#include "plugso.h"
+#include "wandev.h"
+#include "nftdump.h"
+#include "torrent.h"
 
 /* Путь сокета по умолчанию — путь платформы (ctl_sock, src/platform/platform.h). */
-/* Выключатель движка — то же свойство, за которым следит init (vendor/der/init/steerd.rc). */
-#define STEER_CTL_PROP "persist.der.steer.enabled"
 
 #define CTL_LINE_MAX    512
 /* ТЕЛО СПЕКИ (check, apply) — защита демона от запроса, который просит памяти без меры (тело
@@ -194,7 +204,10 @@
 #define CTL_FILES_MAX   4096
 #define CTL_FILES_TOTAL (128LL * 1024 * 1024)
 #define CTL_FNAME_MAX   64
-#define CTL_OUT_MAX     (1024 * 1024)
+/* Вывод ребёнка и ответ из памяти — до 256 МиБ: это защита от ребёнка, который пишет без
+ * конца, а не рамка для честного ответа. Прежний мегабайт обрезал список соединений и status
+ * большой спеки посреди JSON; ответ сверх предела по-прежнему помечается "truncated". */
+#define CTL_OUT_MAX     (256LL * 1024 * 1024)
 #define CTL_ERR_MAX     (64 * 1024)
 #define CTL_CLIENTS_MAX 4
 #define CTL_REQ_MS      5000
@@ -202,8 +215,10 @@
  * дочитывать непрочитанный остаток запроса после ответа (см. conn_drain). */
 #define CTL_SEND_MS     5000
 #define CTL_DRAIN_MS    1000
-/* ПОДПИСЧИКИ. Восемь — с запасом на приложение (экран и фоновая служба) и отладку из adb;
- * больше незачем, а каждый — открытый дескриптор и очередь в памяти демона.
+/* ПОДПИСЧИКИ. Число не ограничено: подписчики — приложение, отладка из adb и плагины (у
+ * каждого свой), а каждый — открытый дескриптор и очередь в памяти демона. Предел у числа один —
+ * RLIMIT_NOFILE процесса: мягкий предел при старте поднимается до жёсткого (ctl_serve_main), а
+ * упёршись, accept ждёт освободившегося дескриптора (accept_tm).
  *
  * Очередь событий подписчика — 32 КиБ поверх буфера сокета (его демон уменьшает до 16 КиБ,
  * чтобы очередь, которую он видит, и была той, что ограничена). Событие — сотня байт, и
@@ -211,10 +226,8 @@
  * держать для него память дальше значило бы дать одному зависшему клиенту расти в демоне без
  * предела. Переполнение — отключить: подписчик переподключится и спросит status заново, это
  * честнее, чем тихо выбрасывать события из середины потока. */
-#define CTL_SUBS_MAX    8
 #define CTL_SUBQ_MAX    (32 * 1024)
 #define CTL_SUB_SNDBUF  (16 * 1024)
-#define CTL_ALLOW_UIDS  8
 #define CTL_AID_SYSTEM  1000
 #define CTL_USER_RANGE  100000   /* AID_USER_OFFSET: uid = пользователь * 100000 + приложение */
 
@@ -229,13 +242,13 @@ struct ctl_conf {
     const char *state_dir;       /* NULL — умолчание движка, флаг подкомандам не передаётся */
     const char *lists_dir;       /* куда put-file кладёт файлы (lists_dir платформы, --lists-dir) */
     const char *allow_domain;    /* NULL или "" — по домену не пускать */
-    uid_t allow_uid[CTL_ALLOW_UIDS];
+    uid_t *allow_uid;            /* куча: --allow-uid столько раз, сколько дано */
     int allow_uid_n;
     int watch;                   /* --watch: демон — сторож выходов (watchd.c) */
     int watch_period;            /* --watch-period, секунд */
     int supervise;               /* --supervise: помощники и резолвер — дети демона (supd.c) */
     int apply;                   /* --apply: применить спеку при старте (как reload) */
-    const char *dnsd_flags[9];   /* --dnsd-flag: лишние флаги резолверу-ребёнку, NULL в конце */
+    const char **dnsd_flags;     /* --dnsd-flag: лишние флаги резолверу-ребёнку, NULL в конце (куча) */
     int dnsd_flag_n;
     char exe[PATH_MAX];
 };
@@ -336,14 +349,105 @@ static void resp_begin(struct cbuf *r, const char *cmd) {
     if (cmd) { cb_str(r, ",\"cmd\":"); cb_jstr(r, cmd); }
 }
 
-static void resp_error(struct cbuf *r, const char *err, const char *msg) {
+/* Код отказа сервера (docs/errors.md): по тексту — для отказов с постоянной фразой, иначе по виду. */
+static const char *ctl_err_code(const char *err, const char *msg) {
+    static const struct { const char *msg, *code; } T[] = {
+        { "слишком много слов в запросе", "ctl.too_many_words" },
+        { "пустое слово: слова разделяются одним пробелом", "ctl.empty_word" },
+        { "такой команды нет", "ctl.unknown_command" },
+        { "сервер занят другими запросами — повторите позже", "ctl.busy" },
+        { "нужна длина тела последним словом", "ctl.need_body_length" },
+        { "длина тела — десятичное число байт", "ctl.bad_body_length" },
+        { "не то число слов у команды", "ctl.wrong_word_count" },
+        { "нет памяти под тело", "ctl.no_memory" },
+        { "нет памяти под ответ", "ctl.no_memory" },
+        { "нет памяти", "ctl.no_memory" },
+        { "тело не пришло целиком за 5 секунд", "ctl.body_timeout" },
+        { "запрос не пришёл целиком за 5 секунд", "ctl.request_timeout" },
+        { "строка запроса длиннее 512 байт", "ctl.line_too_long" },
+        { "этому процессу управлять ядром steer нельзя", "ctl.denied" },
+        { "не удалось начать обработку запроса", "ctl.cannot_start" },
+        { "не удалось дождаться ядра", "ctl.wait_failed" },
+        { "не удалось запустить ядро", "ctl.spawn_failed" },
+        { "команда не уложилась в свой срок и остановлена", "ctl.timeout" },
+        { "проверка не уложилась в свой срок и остановлена", "ctl.timeout" },
+        { "применение не уложилось в свой срок и остановлено", "ctl.timeout" },
+        { "не удалось записать временный файл спеки", "ctl.spec_tmp_failed" },
+        { "не удалось записать временный файл тела", "ctl.body_tmp_failed" },
+        { "не записать тело во временный файл", "ctl.body_tmp_failed" },
+        { "план применения не разобран", "ctl.plan_unreadable" },
+        { "не удалось заменить спеку", "ctl.spec_replace_failed" },
+        { "не удалось создать каталог списков", "ctl.lists_dir_failed" },
+        { "каталог списков — не каталог", "ctl.lists_dir_not_dir" },
+        { "слишком длинный путь каталога списков", "ctl.lists_path_long" },
+        { "не удалось создать временный файл в каталоге списков", "ctl.lists_tmp_failed" },
+        { "не удалось записать файл (нет места?)", "ctl.file_write_failed" },
+        { "файлы списков заняли бы больше 128 МиБ — уберите ненужные (rm-file)", "ctl.lists_total_big" },
+        { "не удалось прочитать сохранённую спеку", "ctl.saved_spec_unreadable" },
+        { "файл упомянут в сохранённой спеке — сначала примените спеку без него", "ctl.file_in_use" },
+        { "не удалось удалить файл", "ctl.file_remove_failed" },
+        { "недопустимое имя плагина в теле", "ctl.bad_plugin_name" },
+        { "тело — id плагинов через пробел", "ctl.body_plugin_ids" },
+        { "тело — объект JSON с id и state", "ctl.body_plugin_event" },
+        { "не удалось прочитать спеку", "ctl.spec_unreadable" },
+    };
+    for (size_t i = 0; i < sizeof(T) / sizeof(*T); i++)
+        if (!strcmp(T[i].msg, msg)) return T[i].code;
+    if (!strcmp(err, "bad-request")) return "ctl.bad_request";
+    if (!strcmp(err, "too-large")) return "ctl.too_large";
+    if (!strcmp(err, "unknown-command")) return "ctl.unknown_command";
+    if (!strcmp(err, "denied")) return "ctl.denied";
+    if (!strcmp(err, "busy")) return "ctl.busy";
+    if (!strcmp(err, "timeout")) return "ctl.timeout";
+    if (!strcmp(err, "in-use")) return "ctl.in_use";
+    return "ctl.internal";
+}
+
+/* error — вид отказа (прежнее слово), message — фраза для журнала и командной строки, code — машинное слово
+ * (docs/errors.md), args — подстановки (у отказов с числами в тексте — они же; у остальных пусто). */
+static void resp_errorc(struct cbuf *r, const char *err, const char *msg, const char *code, const char *args) {
     cb_str(r, ",\"error\":");
     cb_jstr(r, err);
     cb_str(r, ",\"message\":");
     cb_jstr(r, msg);
+    cb_str(r, ",\"code\":");
+    cb_jstr(r, code ? code : ctl_err_code(err, msg));
+    cb_str(r, ",\"args\":");
+    cb_str(r, args ? args : "{}");
+}
+
+static void resp_error(struct cbuf *r, const char *err, const char *msg) {
+    resp_errorc(r, err, msg, NULL, NULL);
+}
+
+/* Строка JSON отказа подкоманды (err_json, STEER_ERR_JSON) — последняя строка stderr: вынуть её из stderr и
+ * положить в ответ как ecode и args. Поле code здесь занято кодом возврата подкоманды, поэтому слово — ecode. */
+static void resp_ecode(struct cbuf *r, struct cbuf *err) {
+    if (!err->p || err->n < 16) return;
+    char *end = err->p + err->n;
+    while (end > err->p && (end[-1] == '\n' || end[-1] == ' ')) end--;
+    char *ls = end;
+    while (ls > err->p && ls[-1] != '\n') ls--;
+    if (strncmp(ls, "{\"ok\":false,\"error\":\"", 21) != 0) return;
+    *end = 0;
+    char *c = strstr(ls, ",\"code\":\"");
+    if (c) {
+        c += 9;
+        char *q = strchr(c, '"');
+        char *a = q ? strstr(q, "\"args\":") : NULL;
+        if (q && a && end[-1] == '}') {
+            cb_str(r, ",\"ecode\":\"");
+            cb_put(r, c, (size_t)(q - c));
+            cb_str(r, "\",\"args\":");
+            cb_put(r, a + 7, (size_t)(end - 1 - (a + 7)));
+        }
+    }
+    err->n = (size_t)(ls - err->p);
+    err->p[err->n] = 0;
 }
 
 static void resp_run(struct cbuf *r, int code, struct cbuf *out, struct cbuf *err) {
+    resp_ecode(r, err);
     cb_utf8_trim(out);
     cb_utf8_trim(err);
     cb_fmt(r, ",\"code\":%d,\"stdout\":", code);
@@ -372,12 +476,13 @@ static void resp_bool(struct cbuf *r, const char *k, int v) {
  * шлёт целиком, прежде чем читать ответ, и сброс на середине его записи он увидел бы ошибкой
  * записи, а не нашим too-large. По локальному сокету это десятки миллисекунд; дальше —
  * секунда срока, и хватит. */
-static void ctl_close_now(int c) {
+static void ctl_close_cap(int c, size_t cap) {
     shutdown(c, SHUT_WR);
     size_t total = 0;
     char buf[16384];
-    while (total < 2 * (size_t)CTL_FILE_MAX) {
-        ssize_t m = recv(c, buf, sizeof(buf), MSG_DONTWAIT);
+    while (total < cap) {
+        size_t want = cap - total < sizeof(buf) ? cap - total : sizeof(buf);
+        ssize_t m = recv(c, buf, want, MSG_DONTWAIT);
         if (m < 0 && errno == EINTR) continue;
         if (m <= 0) break;
         total += (size_t)m;
@@ -385,9 +490,18 @@ static void ctl_close_now(int c) {
     close(c);
 }
 
+/* Дочитывание у того, кого не пустили (denied): одно чтение, не больше CTL_DENIED_DRAIN. Предел
+ * в два тела файла — ради своих, чей слишком большой put-file надо принять и отвергнуть словом;
+ * чужому процессу он давал рычаг: каждое его соединение стоило демону чтения десятков мегабайт
+ * прямо в приёме, в единственном потоке цикла. Строка запроса честного клиента (до 512 байт)
+ * уходит из очереди, и он видит конец ответа, а не сброс; всё сверх остаётся непрочитанным, и
+ * приславший это получает сброс — ему и положено. */
+#define CTL_DENIED_DRAIN 4096
+
 /* Отказ одной строкой — для тех, кого не пустили или кому некогда: соединения у них нет,
- * отвечает сам приём. Ответ короче буфера сокета, запись не блокирует. */
-static void ctl_refuse_now(int c, const char *err, const char *msg) {
+ * отвечает сам приём. Ответ короче буфера сокета, запись не блокирует. drain — сколько
+ * дочитать перед закрытием (ctl_close_cap). */
+static void ctl_refuse_cap(int c, const char *err, const char *msg, size_t drain) {
     struct cbuf r = {0};
     resp_begin(&r, NULL);
     resp_error(&r, err, msg);
@@ -397,12 +511,19 @@ static void ctl_refuse_now(int c, const char *err, const char *msg) {
         do w = send(c, r.p, r.n, MSG_NOSIGNAL | MSG_DONTWAIT); while (w < 0 && errno == EINTR);
     }
     free(r.p);
-    ctl_close_now(c);
+    ctl_close_cap(c, drain);
+}
+
+static void ctl_refuse_now(int c, const char *err, const char *msg) {
+    ctl_refuse_cap(c, err, msg, 2 * (size_t)CTL_FILE_MAX);
 }
 
 /* ---- выключатель движка ---------------------------------------------------------------- */
 
 #ifdef __BIONIC__
+/* Выключатель движка — то же свойство, за которым следит init (vendor/der/init/steerd.rc). */
+#define STEER_CTL_PROP "persist.der.steer.enabled"
+
 static void ctl_prop_cb(void *cookie, const char *name, const char *value, uint32_t serial) {
     (void)name; (void)serial;
     snprintf((char *)cookie, PROP_VALUE_MAX, "%s", value);
@@ -445,11 +566,21 @@ static int ctl_enabled(void) {
 
 enum ctl_argkind {
     CA_NONE = 0,
+    CA_MEMBER, /* имя или --auto */
     CA_NAME,      /* имя выхода: [A-Za-z0-9_.-], до 31 знака, не с «-» и не с «.» */
     CA_TARGET,    /* адрес или имя для explain: ещё «:» и «/», до 253 знаков */
     CA_INT,       /* целое в [lo, hi] */
     CA_LIT,       /* ровно слово lit; уходит в argv одним флагом без значения */
     CA_FILE,      /* имя файла списка: [A-Za-z0-9_.-], до 64 знаков, не с «-»/«.», без «..» */
+    /* Слова команд плагинов (plugin-*, src/pluginmgr): */
+    CA_PLUGIN,    /* id плагина: [a-z0-9][a-z0-9-]*, до 64 знаков (manifest.md) */
+    CA_VER,       /* версия: semver, [0-9A-Za-z.+~-], начинается с цифры, до 64 знаков */
+    CA_WORD,      /* слово поиска: печатное без пробелов, не с «-», до 64 знаков */
+    CA_URL,       /* адрес репозитория: http(s)://, печатное без пробелов, до 400 знаков */
+    CA_KEYID,     /* номер ключа usign: ровно 16 знаков hex */
+    CA_REPO,      /* имя репозитория: [A-Za-z0-9_.-], не с «-»/«.», до 64 знаков */
+    CA_ONOFF,     /* on или off */
+    CA_JOBID,     /* номер задания менеджера: [0-9-], до 32 знаков */
 };
 
 struct ctl_arg {
@@ -522,7 +653,7 @@ struct conn {
     struct ctl_srv *srv;
     int fd;
     enum conn_state st;
-    int counted;              /* входит в четыре одновременных запроса */
+    int counted;              /* занимает одно из четырёх мест (CTL_CLIENTS_MAX) */
     int hup;                  /* собеседник ушёл, пока команда шла: ответ отдавать некому */
     int eof;                  /* подписчик закрыл свою половину — читать больше нечего */
     struct loop_timer *tm;    /* срок запроса, отдачи или дочитывания */
@@ -547,6 +678,7 @@ struct conn {
     void (*after_reload)(struct conn *c);
     struct steerd_sub sub;
     /* Apply-сверка (recon.c): план новой спеки, решение, stderr плана, код и stderr reload. */
+    char plan_source[17];
     struct recon_plan plan;
     struct recon_diff diff;
     struct cbuf perr;
@@ -560,6 +692,10 @@ struct conn {
      * (srv_lan). */
     int resync;
     struct recon_kernel kern; /* ядро после nft -f apply-commit (строка recon-kernel) */
+    char *pcflags[3];
+    unsigned long long pcbuild;
+    char pcowner[80];
+    struct ctl_cmd pcmd;      /* строка команды плагина (plugin_ctl_cmd): её адрес — в q.cmd */
 };
 
 struct ctl_srv {
@@ -574,33 +710,48 @@ struct ctl_srv {
     struct conn *lock_owner, *lockq;
     int hup_pending;
     struct watchd *watch;     /* сторож выходов; NULL — без --watch */
+    struct conn lease_guard;  /* no client; only while an admitted local commit drains */
+    struct loop_timer *lease_tm;
+    int lease_fd;
+    char applied_source[17];
+    uint64_t owner_epoch;
     struct recon_state rec;   /* что демон применил сам (apply-сверка, recon.c) */
     struct loop_timer *snap_tm;   /* освежение снимка status (с --watch), см. srv_snap */
     struct rulewd *rules;     /* страж правил выходов (с --watch); NULL — без него */
     int on;                   /* движок включён — как сказали последние apply, reload, SIGHUP */
     /* Когда ставились последние починки по сверке прохода (srv_resync), мс монотонных, по кругу;
      * 0 — не было. Размер — RESYNC_BURST. */
-    long resync_at[3];
+    int64_t resync_at[3];
     int resync_i;
     /* Устройство раздачи пересоздано (srv_lan): сверка набора правил через LAN_SETTLE_MS; ещё
      * одна после идущей (lan_again) — та могла собрать план до нового устройства. Сверок по
      * устройствам раздачи за окно — lan_n с начала окна lan_win. */
     struct loop_timer *lan_tm;
     int lan_again;
-    long lan_win;
+    int64_t lan_win;
     int lan_n;
-    long lan_said;
+    int64_t lan_said;
     /* Лимит сверок прохода (srv_kcheck): когда устройство раздачи последний раз пропадало или
      * появлялось (lan_at) и когда начинался последний план (plan_at), мс монотонных. Расхождение
      * после смены устройства раздачи, которую ещё не видел ни один план, — объяснимое и не в счёт
      * RESYNC_BURST. resync_said — окно (самая старая починка в нём), о котором отказ уже сказан. */
-    long lan_at, plan_at, resync_said;
+    int64_t lan_at, plan_at, resync_said;
+    /* Повтор стартового применения (boot_retry): таймер, номер следующей попытки и пауза перед ней. */
+    struct loop_timer *boot_tm;
+    int boot_try;
+    long boot_pause_ms;
+    /* Журнал отказов приёма (srv_deny_log): начало окна, строк в нём и сколько опущено. */
+    int64_t deny_win;
+    int deny_n;
+    unsigned long deny_more;
 };
+
+static void boot_retry_arm(struct ctl_srv *s);
 
 static void mem_version(struct conn *c, struct cbuf *r);
 static void mem_status(struct conn *c, struct cbuf *r);
-static void mem_diag(struct conn *c, struct cbuf *r);
-static void mem_explain(struct conn *c, struct cbuf *r);
+static void st_report(struct conn *c);
+static int report_run(struct conn *c, FILE *out);
 static void mem_conns(struct conn *c, struct cbuf *r);
 static void mem_dns_log(struct conn *c, struct cbuf *r);
 static void ctl_do_put_file(struct conn *c, struct cbuf *r);
@@ -611,9 +762,13 @@ static void mem_helper(struct conn *c, struct cbuf *r);
 static void st_apply(struct conn *c);
 static void st_check(struct conn *c);
 static void st_reload(struct conn *c);
-static void st_sub_check(struct conn *c);
+static void st_plugcmd_body(struct conn *c);
+static int plugin_ctl_cmd(const char *name, struct ctl_cmd *k);
 static void st_subscribe(struct conn *c);
 static void st_repair(struct conn *c);
+static void st_plugin(struct conn *c);
+static void st_plugin_reload(struct conn *c);
+static void mem_plugin_event(struct conn *c, struct cbuf *r);
 
 /* ТАБЛИЦА — единственное, что сервер умеет. Команда, которой здесь нет, не исполняется ни в
  * каком виде: слова запроса никогда не становятся именем подкоманды, в argv идут только
@@ -628,18 +783,18 @@ static void st_repair(struct conn *c);
  * с каталогом, которую делает сам демон, и подкоманда ради неё была бы вторым путём записи в
  * каталог, которым никто, кроме сервера, не пользуется.
  *
- * Сроки детей: vless-probe без номера узла перебирает узлы подписки по очереди, каждый со своим --timeout;
- * check и apply — свои (см. st_check, st_apply). */
+ * Сроки детей — у строк; check и apply — свои (см. st_check, st_apply).
+ *
+ * КОМАНДЫ ПЛАГИНОВ (steer-api.md, 4.3). Подкоманда из манифеста с `ctl` получает строку здесь же,
+ * собранную из манифеста (plugin_ctl_cmd): слова — по видам ctl.args, срок — ctl.timeout_s, тело —
+ * файлом (ctl.body: file). Исполняет её ребёнок `steerd <команда> <слова…>` — тот же путь, что у
+ * человека в shell (plugin_cmd_exec), с --spec и --state-dir демона: у команды с conf по ним ядро
+ * кладёт {conf} выхода. Имён команд плагинов ядро не знает; команда ядра с тем же именем — первая. */
 static const struct ctl_cmd CTL_CMDS[] = {
     {"version",     NULL, mem_version, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"status",      NULL, mem_status, NULL, 0, 0, 1, {{CA_LIT, "--fast", "fast", 0, 0}}, 0, 0, 0},
-    {"diag",        NULL, mem_diag, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
-    {"explain",     NULL, mem_explain, NULL, 0, 1, 1, {{CA_TARGET, NULL, NULL, 0, 0}}, 0, 0, 0},
-    {"vless-nodes", "vless-nodes", NULL, NULL, 0, 1, 1, {{CA_NAME, NULL, NULL, 0, 0}}, 15, 1, 0},
-    {"vless-probe", "vless-probe", NULL, NULL, 0, 1, 3,
-        {{CA_NAME, NULL, NULL, 0, 0},
-         {CA_INT, "--node", NULL, -1, 9999},
-         {CA_INT, "--timeout", NULL, 1, 30}}, 180, 1, 0},
+    {"diag",        NULL, NULL, st_report, 0, 0, 0, {{0}}, 120, 0, 0},
+    {"explain",     NULL, NULL, st_report, 0, 1, 1, {{CA_TARGET, NULL, NULL, 0, 0}}, 120, 0, 0},
     {"check",       NULL, NULL, st_check,  CTL_BODY_MAX, 0, 0, {{0}}, 0, 1, 1},
     {"apply",       NULL, NULL, st_apply,  CTL_BODY_MAX, 0, 0, {{0}}, 0, 1, 1},
     {"reload",      NULL, NULL, st_reload, 0, 0, 0, {{0}}, 0, 1, 1},
@@ -649,12 +804,43 @@ static const struct ctl_cmd CTL_CMDS[] = {
     {"put-file",    NULL, ctl_do_put_file, NULL, CTL_FILE_MAX, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 0},
     {"list-files",  NULL, ctl_do_list_files, NULL, 0, 0, 0, {{0}}, 0, 0, 0},
     {"rm-file",     NULL, ctl_do_rm_file, NULL, 0, 1, 1, {{CA_FILE, NULL, NULL, 0, 0}}, 0, 0, 1},
-    {"sub-check",   NULL, NULL, st_sub_check, CTL_FILE_MAX, 0, 0, {{0}}, 0, 0, 0},
     {"subscribe",   NULL, NULL, st_subscribe, 0, 0, 0, {{0}}, 0, 0, 0},
     /* Выбор члена группы pick: manual (docs/ctl.md): в процессе, без apply — изменяющая, идёт по
      * одной с apply и reload (они пишут те же таблицы). */
     {"select",      NULL, mem_select, NULL, 0, 2, 2,
-        {{CA_NAME, NULL, NULL, 0, 0}, {CA_NAME, NULL, NULL, 0, 0}}, 0, 0, 1},
+        {{CA_NAME, NULL, NULL, 0, 0}, {CA_MEMBER, NULL, NULL, 0, 0}}, 0, 0, 1},
+    /* МЕНЕДЖЕР ПЛАГИНОВ (steer-api.md, 4.2; src/pluginmgr): ребёнок `steerd plugin <действие> … --json`,
+     * тот же, что у человека в shell. Изменяющие идут под СВОЕЙ блокировкой менеджера (flock), а не в
+     * очереди apply: установка ждёт сеть и проверку здоровья до десяти минут, а проверке здоровья
+     * нужен plugin-reload — изменяющая команда демона; в общей очереди они ждали бы друг друга.
+     * Занятый менеджер отвечает «busy: …» кодом 1. Сам plugin-reload — в очереди apply.
+     * Тело plugin-repo-add — открытый ключ, plugin-install-file — архив .s2p, plugin-ensure — id
+     * плагинов через пробел (их может быть сколько угодно, а слов в строке запроса — пять). */
+    {"plugin-list",         "list", NULL, st_plugin, 0, 0, 0, {{0}}, 60, 0, 0},
+    {"plugin-search",       "search", NULL, st_plugin, 0, 0, 1, {{CA_WORD, NULL, NULL, 0, 0}}, 180, 0, 0},
+    {"plugin-status",       "status", NULL, st_plugin, 0, 0, 1, {{CA_PLUGIN, NULL, NULL, 0, 0}}, 60, 0, 0},
+    {"plugin-install",      "install", NULL, st_plugin, 0, 1, 2,
+        {{CA_PLUGIN, NULL, NULL, 0, 0}, {CA_VER, NULL, NULL, 0, 0}}, 600, 0, 0},
+    {"plugin-install-file", "install", NULL, st_plugin, 64L * 1024 * 1024, 0, 1,
+        {{CA_LIT, "--unsigned", "unsigned", 0, 0}}, 600, 0, 0},
+    {"plugin-update",       "update", NULL, st_plugin, 0, 0, 1, {{CA_PLUGIN, NULL, NULL, 0, 0}}, 3600, 0, 0},
+    {"plugin-remove",       "remove", NULL, st_plugin, 0, 1, 3,
+        {{CA_PLUGIN, NULL, NULL, 0, 0}, {CA_LIT, "--force", "force", 0, 0}, {CA_LIT, "--purge", "purge", 0, 0}}, 300, 0, 0},
+    {"plugin-enable",       "enable", NULL, st_plugin, 0, 1, 1, {{CA_PLUGIN, NULL, NULL, 0, 0}}, 300, 0, 0},
+    {"plugin-disable",      "disable", NULL, st_plugin, 0, 1, 1, {{CA_PLUGIN, NULL, NULL, 0, 0}}, 300, 0, 0},
+    {"plugin-autoupdate",   "autoupdate", NULL, st_plugin, 0, 2, 2,
+        {{CA_PLUGIN, NULL, NULL, 0, 0}, {CA_ONOFF, NULL, NULL, 0, 0}}, 30, 0, 0},
+    {"plugin-ensure",       "ensure", NULL, st_plugin, 64 * 1024, 0, 0, {{0}}, 3600, 0, 0},
+    {"plugin-job",          "job", NULL, st_plugin, 0, 1, 1, {{CA_JOBID, NULL, NULL, 0, 0}}, 10, 0, 0},
+    {"plugin-repo-list",    "repo list", NULL, st_plugin, 0, 0, 0, {{0}}, 30, 0, 0},
+    {"plugin-repo-add",     "repo add", NULL, st_plugin, 64 * 1024, 2, 2,
+        {{CA_URL, NULL, NULL, 0, 0}, {CA_KEYID, NULL, NULL, 0, 0}}, 120, 0, 0},
+    {"plugin-repo-del",     "repo del", NULL, st_plugin, 0, 1, 1, {{CA_REPO, NULL, NULL, 0, 0}}, 30, 0, 0},
+    /* Перечитать плагины (реестр ядра, kinds/plugin.c) и спеку — как reload; зовёт менеджер после
+     * каждого изменения. Изменяющая: в очереди с apply. */
+    {"plugin-reload",       NULL, NULL, st_plugin_reload, 0, 0, 0, {{0}}, 0, 1, 1},
+    /* Событие `plugin` подписчикам: менеджер сообщает, что сделал (тело — объект JSON). */
+    {"plugin-event",        NULL, mem_plugin_event, NULL, 64 * 1024, 0, 0, {{0}}, 0, 0, 0},
 };
 
 static const struct ctl_cmd *ctl_lookup(const char *name) {
@@ -679,9 +865,12 @@ static const char *ctl_arg_bad(const struct ctl_arg *a, const char *w) {
         if (v < a->lo || v > a->hi) return "число вне допустимого";
         return NULL;
     }
+    case CA_MEMBER:
+        if (!strcmp(w,"--auto")) return NULL;
+        /* fall through */
     case CA_NAME:
     case CA_TARGET: {
-        size_t lim = a->kind == CA_NAME ? 31 : 253;
+        size_t lim = a->kind == CA_TARGET ? 253 : 31;
         if (!n || n > lim) return "слишком длинное или пустое";
         if (w[0] == '-' || w[0] == '.') return "не может начинаться с «-» или «.»";
         for (size_t i = 0; i < n; i++) {
@@ -710,6 +899,48 @@ static const char *ctl_arg_bad(const struct ctl_arg *a, const char *w) {
         }
         return NULL;
     }
+    case CA_PLUGIN:
+        if (!n || n > 64) return "недопустимое имя плагина";
+        if (!((w[0] >= 'a' && w[0] <= 'z') || (w[0] >= '0' && w[0] <= '9'))) return "недопустимое имя плагина";
+        for (size_t i = 0; i < n; i++)
+            if (!((w[i] >= 'a' && w[i] <= 'z') || (w[i] >= '0' && w[i] <= '9') || w[i] == '-'))
+                return "недопустимое имя плагина";
+        return NULL;
+    case CA_VER:
+        if (!n || n > 64 || !(w[0] >= '0' && w[0] <= '9')) return "недопустимая версия";
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)w[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '+' || c == '~' || c == '-'))
+                return "недопустимая версия";
+        }
+        return NULL;
+    case CA_WORD:
+    case CA_URL:
+        if (!n || n > (a->kind == CA_URL ? 400u : 64u)) return "слишком длинное или пустое слово";
+        if (w[0] == '-') return "слово не может начинаться с «-»";
+        for (size_t i = 0; i < n; i++)
+            if ((unsigned char)w[i] <= ' ' || w[i] == 0x7f) return "недопустимый знак";
+        if (a->kind == CA_URL && strncmp(w, "https://", 8) && strncmp(w, "http://", 7))
+            return "адрес репозитория — https://…";
+        return NULL;
+    case CA_KEYID:
+        if (n != 16 || strspn(w, "0123456789abcdefABCDEF") != 16) return "номер ключа — 16 знаков hex";
+        return NULL;
+    case CA_REPO:
+        if (!n || n > 64 || w[0] == '-' || w[0] == '.') return "недопустимое имя репозитория";
+        for (size_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)w[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '.' || c == '-'))
+                return "недопустимое имя репозитория";
+        }
+        return NULL;
+    case CA_ONOFF:
+        return strcmp(w, "on") && strcmp(w, "off") ? "нужно on или off" : NULL;
+    case CA_JOBID:
+        if (!n || n > 32 || strspn(w, "0123456789-") != n || w[0] == '-') return "недопустимый номер задания";
+        return NULL;
     default:
         return "лишнее слово";
     }
@@ -749,21 +980,97 @@ static void conn_ev(struct loop *l, int fd, uint32_t ev, void *arg);
 static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
                              const struct recon_diff *d, int watch, struct cbuf *changed);
 
+static void lock_release(struct ctl_srv *s);
+static void lease_tick(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)l;
+    (void)t;
+    lock_release(arg);
+}
+/* Called on the daemon event loop, from the authorized owner's event socket.
+ * Byte 1 is already held by the helper. Death/close releases it even on a lost
+ * ACK. */
+static int owner_used(struct steerd *d, const struct output *o) {
+    int used = 0;
+    for (size_t i = 0; i < d->sp->rule_n; i++) {
+        const struct spec_rule *r = &d->sp->rule[i];
+        const struct output *t = rule_out(d->sp, r);
+        if (!r->disabled && (t == o || out_owned_by(t, o->owner_plugin, o->name)))
+            used = 1;
+    }
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *t = &d->sp->out[i];
+        if (t == o)
+            continue;
+        const struct output *under = out_over(d->sp, t);
+        if (under && (under == o || out_owned_by(under, o->owner_plugin, o->name)))
+            used = 1;
+        const struct group_cfg *tg = out_group(t);
+        for (size_t k = 0; tg && k < tg->members_n; k++) {
+            const struct output *m = out_member(d->sp, t, k);
+            if (m == o || out_owned_by(m, o->owner_plugin, o->name))
+                used = 1;
+        }
+    }
+    for (size_t i = 0; i < d->sp->dns.up_n; i++) {
+        int k = d->sp->dns.up[i].out;
+        if (k >= 0 && spec_dns_up_used(d->sp, i) &&
+            (&d->sp->out[k] == o || out_owned_by(&d->sp->out[k], o->owner_plugin, o->name)))
+            used = 1;
+    }
+    return used;
+}
+static int phase_gate(void *arg, const struct output *group, const char *revision, int lease, char *observed,
+                      int *used) {
+    struct ctl_srv *s = arg;
+    struct steerd *d = &s->d;
+    char rev[33], fp[17];
+    if (s->lock_owner || s->lockq || s->hup_pending)
+        return OG_BUSY;
+    if (!d->have || d->err[0] || !s->on || !s->rec.valid || !s->watch || !s->owner_epoch || !group->owner_revision ||
+        strcmp(s->applied_source, d->fp))
+        return OG_STALE;
+    snprintf(rev, sizeof rev, "%016llx%016llx", (unsigned long long)s->owner_epoch,
+             (unsigned long long)group->owner_revision);
+    steerd_spec_fp(plat_spec_resolve(d->spec_path), fp);
+    if (strcmp(fp, d->fp) || (revision && strcmp(rev, revision)))
+        return OG_STALE;
+    if (observed) {
+        strcpy(observed, rev);
+        *used = owner_used(d, group);
+    }
+    s->lease_fd = fcntl(lease, F_DUPFD_CLOEXEC, 5);
+    if (s->lease_fd < 0)
+        return OG_IO;
+    s->lock_owner = &s->lease_guard;
+    loop_timer_set(s->lease_tm, 10);
+    return OG_OK;
+}
 static void lock_release(struct ctl_srv *s) {
-    s->lock_owner = NULL;
-    struct conn *n = s->lockq;
-    if (n) {
-        s->lockq = n->qnext;
-        n->qnext = NULL;
-        conn_exec(n);
-        return;
+  if (s->lease_fd >= 0) {
+    owner_lock(s->lease_fd, 0,
+               F_UNLCK); /* no new commits, even from a delayed adapter */
+    if (owner_lock(s->lease_fd, 1, F_WRLCK) < 0) {
+      s->lock_owner = &s->lease_guard;
+      loop_timer_set(s->lease_tm, 10);
+      return;
     }
-    if (s->hup_pending) {
-        s->hup_pending = 0;
-        srv_spec_changed(s, "hup", ctl_enabled(), NULL, 1, NULL);
-    }
-    /* Проверка правил, отложенная до конца своей операции (rulewd.h). */
-    rulewd_kick(s->rules);
+    close(s->lease_fd);
+    s->lease_fd = -1;
+  }
+  s->lock_owner = NULL;
+  struct conn *n = s->lockq;
+  if (n) {
+    s->lockq = n->qnext;
+    n->qnext = NULL;
+    conn_exec(n);
+    return;
+  }
+  if (s->hup_pending) {
+    s->hup_pending = 0;
+    srv_spec_changed(s, "hup", ctl_enabled(), NULL, 1, NULL);
+  }
+  /* Проверка правил, отложенная до конца своей операции (rulewd.h). */
+  rulewd_kick(s->rules);
 }
 
 static void conn_events(struct conn *c, uint32_t ev) {
@@ -827,12 +1134,17 @@ static void conn_reply(struct conn *c) {
 }
 
 /* Отказ посреди запроса: всё, что успели дописать в ответ, выбрасывается. */
-static void conn_refuse(struct conn *c, const char *cmd, const char *err, const char *msg) {
+static void conn_refusec(struct conn *c, const char *cmd, const char *err, const char *msg, const char *code,
+                         const char *args) {
     c->resp.n = 0;
     c->resp.trunc = 0;
     resp_begin(&c->resp, cmd);
-    resp_error(&c->resp, err, msg);
+    resp_errorc(&c->resp, err, msg, code, args);
     conn_reply(c);
+}
+
+static void conn_refuse(struct conn *c, const char *cmd, const char *err, const char *msg) {
+    conn_refusec(c, cmd, err, msg, NULL, NULL);
 }
 
 /* ---- ребёнок ------------------------------------------------------------------------------ */
@@ -901,9 +1213,21 @@ static void job_timer(struct loop *l, struct loop_timer *t, void *arg) {
     job_check(c);
 }
 
+/* Без регистрации выхода навсегда останется занятой очередь команд или
+ * фоновое обновление. Ребёнок ещё мог не успеть создать свою группу. */
+static int ctl_track_child(struct loop *l, pid_t pid, loop_child_cb cb, void *arg) {
+    if (loop_child(l, pid, cb, arg) == 0) return 0;
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return -1;
+}
+
 /* Запустить движок с argv: вывод копится в job.out/job.err (с пределами outmax/errmax), по
  * выходу — done(c, код) (убитый сигналом — 128 + номер, как в shell). -1 — запустить не
  * удалось (done не будет). */
+static int cap_fd(void);
+static int owner_context(struct conn *, const struct plugin_cmd *);
 static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t outmax,
                      size_t errmax, job_done_fn done) {
     struct ctl_srv *s = c->srv;
@@ -922,45 +1246,87 @@ static int job_start(struct conn *c, char *const argv[], int timeout_s, size_t o
     /* Ход перебора узлов vless из памяти супервизора (--supervise) — ребёнку в окружение: клиенты
      * с трубой событий файлов probe-* не пишут, а подкоманды спрашивают probe_read. Запись
      * потерянного узла несёт причину (закодированной — до пятисот байт на выход), отсюда запас. */
-    char pmem[4096];
-    supd_probe_env(s->d.sup, pmem, sizeof(pmem));
-    if (pipe2(po, O_CLOEXEC) != 0) return -1;
-    if (pipe2(pe, O_CLOEXEC) != 0) { close(po[0]); close(po[1]); return -1; }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
-        return -1;
+    char *pmem = argv ? supd_probe_env(s->d.sup) : NULL;  /* без exec доступен сам супервизор */
+    if (pipe2(po, O_CLOEXEC) != 0) { free(pmem); return -1; }
+    if (pipe2(pe, O_CLOEXEC) != 0) { close(po[0]); close(po[1]); free(pmem); return -1; }
+    const struct plugin_cmd *pc = c->q.cmd == &c->pcmd ? plugin_cmd_find(c->q.cmd->name) : NULL;
+    if (pc && pc->ctl_context && pc->ctl_lock && s->lock_owner == c) {
+        s->lease_fd = cap_fd();
+        if (s->lease_fd < 0 || owner_lock(s->lease_fd, 0, F_WRLCK) < 0) {
+            close(po[0]);
+            close(po[1]);
+            close(pe[0]);
+            close(pe[1]);
+            free(pmem);
+            return -1;
+        }
     }
+    /* До запуска проверяем оба канала. Потеря stdout лишила бы нас плана, а
+     * блокирующее чтение остановило бы заодно и таймер команды. */
+    int of = fcntl(po[0], F_GETFL), ef = fcntl(pe[0], F_GETFL);
+    if (of < 0 || ef < 0 || fcntl(po[0], F_SETFL, of | O_NONBLOCK) < 0 ||
+        fcntl(pe[0], F_SETFL, ef | O_NONBLOCK) < 0 ||
+        loop_fd_add(s->l, po[0], EPOLLIN, job_pipe, c) != 0 ||
+        loop_fd_add(s->l, pe[0], EPOLLIN, job_pipe, c) != 0) goto fail;
+    if (!argv) fflush(stdout);
+    pid_t pid = fork();
+    if (pid > 0 && ctl_track_child(s->l, pid, job_child, c) != 0) goto fail;
+    if (pid < 0) goto fail;
     if (pid == 0) {
         /* Своя группа процессов: по сроку убивается и то, что команда успела запустить
          * (nft, ip, iptables), а не только она сама. */
         setpgid(0, 0);
         int nul = open("/dev/null", O_RDONLY);
         if (nul >= 0) dup2(nul, 0);
-        dup2(po[1], 1);
-        dup2(pe[1], 2);
+        if (dup2(po[1], 1) < 0 || dup2(pe[1], 2) < 0) _exit(127);
         /* Сигналы цикла заблокированы, SIGPIPE игнорируется — и то и другое наследуется
          * через exec, а подкоманды рассчитывают на обычное поведение. */
         loop_child_reset();
-        if (pmem[0]) putenv(pmem);
+        if (!argv) {
+            /* Отчёт без exec: не удерживать чужие сокеты, трубы и блокировки. */
+#ifdef SYS_close_range
+            if (syscall(SYS_close_range, 3u, ~0u, 0) != 0)
+#endif
+            {
+                long mx = sysconf(_SC_OPEN_MAX);
+                if (mx < 0 || mx > 1048576) mx = 1048576;
+                for (int fd = 3; fd < mx; fd++) close(fd);
+            }
+            int rc = report_run(c, stdout);
+            _exit(fflush(stdout) == 0 ? rc : 1);
+        }
+        if (pmem) putenv(pmem);
+        setenv("STEER_ERR_JSON", "1", 1);   /* отказ подкоманды — ещё и строкой JSON с кодом (docs/errors.md) */
+        if (pc && pc->ctl_context && owner_context(c, pc) != 0) _exit(1);
+        if (pc && pc->ctl_context) setenv("STEER_CTL_CONTEXT", "1", 1);
+        else unsetenv("STEER_CTL_CONTEXT");
+        /* Without conf there is no --state-dir in argv. Execute in the forked
+         * daemon context so STEER_PLUGIN_STATE names this instance, not the
+         * platform default. Owner commands also retain their verified manifest. */
+        if (pc && (pc->ctl_context || !pc->conf)) {
+            int argc = 0;
+            while (argv[argc]) ++argc;
+            _exit(plugin_cmd_exec(pc, argc - 2, (char **)argv + 2));
+        }
         execv(s->cf.exe, argv);
         dprintf(2, LOG_W "не запустить %s: %s\n", s->cf.exe, strerror(errno));
         _exit(127);
     }
+    free(pmem);
     close(po[1]);
     close(pe[1]);
-    /* Неблокирующим — только наш конец: у ребёнка stdout обычный. */
-    fcntl(po[0], F_SETFL, fcntl(po[0], F_GETFL) | O_NONBLOCK);
-    fcntl(pe[0], F_SETFL, fcntl(pe[0], F_GETFL) | O_NONBLOCK);
     j->pid = pid;
     j->po = po[0];
     j->pe = pe[0];
     j->running = 1;
-    if (loop_fd_add(s->l, j->po, EPOLLIN, job_pipe, c) != 0) { close(j->po); j->po = -1; }
-    if (loop_fd_add(s->l, j->pe, EPOLLIN, job_pipe, c) != 0) { close(j->pe); j->pe = -1; }
-    loop_child(s->l, pid, job_child, c);
     loop_timer_set(j->tm, (long)timeout_s * 1000L);
     return 0;
+fail:
+    loop_fd_del(s->l, po[0]);
+    loop_fd_del(s->l, pe[0]);
+    close(po[0]); close(po[1]); close(pe[0]); close(pe[1]);
+    free(pmem);
+    return -1;
 }
 
 /* Общий случай: подкоманда целиком — её код и вывод. */
@@ -1010,6 +1376,102 @@ static int cap_fd(void) {
     return fd2;
 }
 
+/* Called after fork: the child owns this snapshot, not the live event loop.
+ * Hand off only the named output of the invoking plugin, never the spec path
+ * or another plugin's state. stdin is a private, already unlinked descriptor. */
+static int owner_context(struct conn *c, const struct plugin_cmd *pc) {
+    struct ctl_srv *s = c->srv;
+    struct steerd *d = &s->d;
+    const char *name = c->q.argc ? c->q.argv[0] : "";
+    const struct output *o = d->have ? out_by_name(d->sp, name) : NULL;
+    int applied = d->have && !d->err[0] && s->on && s->rec.valid && s->owner_epoch && s->applied_source[0] &&
+                  !strcmp(s->applied_source, d->fp) && (!s->lock_owner || s->lock_owner == c || s->lease_fd >= 0);
+    if (applied && pc->ctl_lock) {
+        char saved[17];
+        steerd_spec_fp(plat_spec_resolve(d->spec_path), saved);
+        applied = !strcmp(saved, d->fp);
+    }
+    int fd = cap_fd();
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w+");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    unsigned long long instance = KIND_SIG_INIT;
+    const char *dir = steer_state_dir();
+    kind_sig_mix(&instance, dir, strlen(dir));
+    fprintf(f, "{\"broker\":1,\"instance\":\"%016llx\",\"epoch\":\"%016llx\",\"watch\":%s,\"out\":", instance,
+            (unsigned long long)s->owner_epoch, s->watch ? "true" : "false");
+    jsonw_str(f, name);
+    fputs(",\"router_etc\":", f);
+    jsonw_str(f, plat()->etc_dir);
+    const char *error = !o         ? "not_found"
+                        : !applied ? "not_applied"
+                        : !out_owned_by(o, pc->owner->id, name) || !o->owner_revision || !o->owner_kind || !out_group(o)
+                            ? "not_warp"
+                            : NULL;
+    if (error)
+        fprintf(f, ",\"error\":\"%s\"", error);
+    else {
+        const struct helper *h = supd_owner(d, pc->owner->id, name);
+        if (h && !helper_matches(d->sp, o, h)) h = NULL;
+        const struct group_cfg *g = out_group(o);
+        fprintf(f, ",\"config_rev\":\"%016llx%016llx\",\"pid\":%ld,\"kind\":", (unsigned long long)s->owner_epoch,
+                (unsigned long long)o->owner_revision, h ? (long)h->pid : 0L);
+        jsonw_str(f, o->owner_kind);
+        if (h) {
+            fputs(",\"run\":", f);
+            jsonw_str(f, h->owner_run);
+        }
+        fprintf(f, ",\"keys\":%s,\"pick\":\"%s\",\"order\":[", o->owner_keys ?: "{}", group_pick_name(g->pick));
+        int selected = d->outs ? fog_groups_cur(d->outs, d->sp, o) : -1;
+        for (size_t i = 0; i < g->members_n; i++) {
+            if (i) fputc(',', f);
+            jsonw_str(f, out_member(d->sp, o, i)->name);
+        }
+        fputs("],\"selected\":", f);
+        if (h && selected >= 0)
+            jsonw_str(f, out_member(d->sp, o, (size_t)selected)->name);
+        else
+            fputs("null", f);
+        int used = owner_used(d, o);
+        fprintf(f, ",\"in_use\":%s,\"members\":[", used ? "true" : "false");
+        size_t n = 0;
+        for (size_t i = 0; i < d->sp->out_n; i++) {
+            const struct output *m = &d->sp->out[i];
+            if (m == o || !out_owned_by(m, pc->owner->id, name)) continue;
+            fprintf(f, "%s{\"out\":", n++ ? "," : "");
+            jsonw_str(f, m->name);
+            fputs(",\"device\":", f);
+            jsonw_str(f, m->device);
+            fprintf(f, ",\"eligible\":%d", supd_member_verdict(d, m->name));
+            if (h && kind_of(m)->status) kind_of(m)->status(f, d->sp, m);
+            fputc('}', f);
+        }
+        fputs("],\"state_json\":", f);
+        char *state = h ? plugin_out_state(o) : NULL;
+        if (state)
+            jsonw_str(f, state);
+        else
+            fputs("null", f);
+        free(state);
+        if (h && pc->ctl_lock && s->lock_owner == c) {
+            int owner = fcntl(h->evfd, F_DUPFD, 5);
+            int lease = fcntl(s->lease_fd, F_DUPFD, 5);
+            if (owner < 0 || lease < 0) {
+                fclose(f);
+                return -1;
+            }
+            fprintf(f, ",\"owner_fd\":%d,\"lease_fd\":%d", owner, lease);
+        }
+    }
+    fputs("}\n", f);
+    int ok = !ferror(f) && !fflush(f) && lseek(fd, 0, SEEK_SET) == 0 && dup2(fd, STDIN_FILENO) >= 0;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
 static FILE *mem_begin(struct mem_run *m) {
     memset(m, 0, sizeof(*m));
     m->saved = m->fd = -1;
@@ -1026,6 +1488,13 @@ static FILE *mem_begin(struct mem_run *m) {
         }
     }
     return m->f;
+}
+
+/* Отказ команды в процессе: текст и строка JSON с кодом в stderr (resp_ecode вынет её в ecode/args). */
+static void mem_err_print(const struct err *e) {
+    fprintf(stderr, "steer: %s\n", e->msg);
+    char b[2048];
+    if (err_json(e, b, sizeof(b)) > 0) fprintf(stderr, "%s\n", b);
 }
 
 static void mem_end(struct mem_run *m, struct cbuf *r, int code) {
@@ -1051,6 +1520,15 @@ static void mem_end(struct mem_run *m, struct cbuf *r, int code) {
 /* Отказ разбора спеки — тем же текстом, что err_die у подкоманды. */
 static int mem_no_spec(const struct steerd *d) {
     fprintf(stderr, "%s%s\n", "steer: ", d->err);
+    if (d->err_code[0]) {               /* слово и подстановки — строкой JSON, её вынет resp_ecode */
+        struct err e;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.msg, sizeof(e.msg), "%s", d->err);
+        snprintf(e.code, sizeof(e.code), "%s", d->err_code);
+        snprintf(e.args, sizeof(e.args), "%s", d->err_args);
+        char b[4096];
+        if (err_json(&e, b, sizeof(b)) > 0) fprintf(stderr, "%s\n", b);
+    }
     return 2;
 }
 
@@ -1088,58 +1566,75 @@ static void mem_status(struct conn *c, struct cbuf *r) {
         /* запомненное отдано */
     } else if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
-        memcpy(d->view, d->sp, sizeof(*d->view));
         /* Выбор устройств — из памяти сторожа, если сторож — сам демон (--watch); иначе из
-         * файла, который пишет `failover --loop`. */
+         * файла, который пишет `steer failover`. */
         outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
         /* Дамп ruleset для fw_check — один на процесс подкоманды; у демона процесс один на
          * всё время, и дамп берётся заново на каждый ответ. */
         fwcheck_reset_cache();
         status_answer(d->view, d->gr, f);
+        spec_release(d->view);
     }
     mem_end(&m, r, code);
 }
 
-/* diag из памяти — тем же кодом, что подкоманда (diag_emit), и без единого процесса: прежде это
- * был ребёнок `steerd diag`, а он сам запускал около двадцати (nft, pgrep, ip, пробы `nft -c`).
- * Спека и группы — демона, устройство — по выбору сторожа, как у status. Цикл на время отчёта
- * занят: проверки — вопросы ядру по netlink, обход /proc и чтение файлов списков (публичный
- * резолвер в списке канала vless), то есть миллисекунды, а не секунды пробы. */
-static void mem_diag(struct conn *c, struct cbuf *r) {
-    struct steerd *d = &c->srv->d;
-    struct mem_run m;
-    FILE *f = mem_begin(&m);
-    if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
-    int code;
-    if (!d->have) {
-        code = mem_no_spec(d);
-    } else {
-        memcpy(d->view, d->sp, sizeof(*d->view));
-        outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
-        fwcheck_reset_cache();
-        code = diag_emit(d->view, d->gr, f);
-    }
-    mem_end(&m, r, code);
-}
-
-static void mem_explain(struct conn *c, struct cbuf *r) {
+/* Отчёт по снимку из памяти. Не перечитываем файл: во время apply на диске уже
+ * может лежать другая спека. */
+static int report_run(struct conn *c, FILE *out) {
     struct steerd *d = &c->srv->d;
     const char *what = c->q.argv[0];
-    struct mem_run m;
-    FILE *f = mem_begin(&m);
-    if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
-    int code;
-    /* Тот же порядок проверок, что у подкоманды (main.c): форма аргумента, затем спека. */
-    if (!addr_ok(what) && !looks_like_name(what)) {
-        fprintf(stderr, "%s%s%s\n", "steer: ", "это не адрес и не имя: ", what);
-        code = 2;
-    } else if (!d->have) {
-        code = mem_no_spec(d);
-    } else {
-        code = explain_emit(d->sp, d->gr, what, f);
+    if (what && !addr_ok(what) && !looks_like_name(what)) {
+        fprintf(stderr, "steer: это не адрес и не имя: %s\n", what);
+        return 2;
     }
-    mem_end(&m, r, code);
+    if (!d->have) return mem_no_spec(d);
+    if (what) return explain_emit(d->sp, d->gr, what, out);
+    fwcheck_reset_cache();
+    return diag_emit(d->view, d->gr, out, supd_dnsd_state(d->sup));
+}
+
+/* В обычном случае diag обходится быстрыми запросами netlink. Проба IPv6 ждёт
+ * до 800 мс на выход, поиск публичных резолверов читает списки целиком, а
+ * проверка offload вызывает программу fw4. Цикл их ждать не должен. */
+static int diag_slow(const struct steerd *d) {
+    if (torrent_used(d->gr, 0) || plugin_queue_used(d->sp)) return 1;
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *o = &d->sp->out[i];
+        enum out_ipv6 mode = out_ipv6_mode(o);
+        if (mode == OUT_V6_ROUTED || mode == OUT_V6_NAT || out_has_cap(o, KC_FLOW_UDP)) return 1;
+    }
+    return 0;
+}
+
+static void st_report(struct conn *c) {
+    struct steerd *d = &c->srv->d;
+    int diag = !c->q.argc;
+    if (diag && d->have) {
+        /* Выбор устройств и стран читаем до fork: exitwatch_sample берёт мьютекс. */
+        if (spec_clone(d->view, d->sp)) {
+            resp_error(&c->resp, "internal", "нет памяти под ответ");
+            conn_reply(c);
+            return;
+        }
+        outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
+    }
+    if (d->have && (!diag || diag_slow(d))) {
+        int rc = job_start(c, NULL, c->q.cmd->timeout_s, CTL_OUT_MAX, CTL_ERR_MAX, sub_done);
+        if (diag) spec_release(d->view);
+        if (!rc) return;
+        resp_error(&c->resp, "internal", "не удалось запустить ядро");
+    } else {
+        struct mem_run m;
+        FILE *f = mem_begin(&m);
+        if (f) mem_end(&m, &c->resp, report_run(c, f));
+        else resp_error(&c->resp, "internal", "нет памяти под ответ");
+        if (diag) spec_release(d->view);
+    }
+    conn_reply(c);
 }
 
 static void mem_conns(struct conn *c, struct cbuf *r) {
@@ -1170,14 +1665,18 @@ static void mem_select(struct conn *c, struct cbuf *r) {
     int code;
     if (!d->have) {
         code = mem_no_spec(d);
+    } else if (spec_clone(d->view, d->sp) != 0) {
+        fputs("steer: нет памяти для копии спеки\n", stderr);
+        code = 2;
     } else {
         watchd_preempt(s->watch);
-        memcpy(d->view, d->sp, sizeof(*d->view));
         code = fog_select(d->view, d->outs ? d->outs : &fo_store_files, c->q.argv[0], c->q.argv[1],
                           ctl_enabled(), sel_emit, d, f);
+        spec_release(d->view);
         if (code == 0) watchd_spec_changed(s->watch);
     }
     mem_end(&m, r, code);
+    if (!code) cb_str(r, ",\"by\":\"select\"");
 }
 
 /* helper ВЫХОД — живое состояние помощников выхода из памяти супервизора (--supervise): процесс,
@@ -1191,7 +1690,10 @@ static void mem_helper(struct conn *c, struct cbuf *r) {
     if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
     int code = 0;
     if (supd_helper_json(d->sup, c->q.argv[0], f) != 0) {
-        fprintf(stderr, "steer: helper: у выхода %s нет помощника под этим демоном\n", c->q.argv[0]);
+        struct err e;
+        memset(&e, 0, sizeof(e));
+        err_setf(&e, "ctl.helper_missing", "helper: у выхода %s нет помощника под этим демоном", c->q.argv[0]);
+        mem_err_print(&e);
         code = 1;
     }
     mem_end(&m, r, code);
@@ -1204,7 +1706,9 @@ static void mem_dns_log(struct conn *c, struct cbuf *r) {
     struct mem_run m;
     FILE *f = mem_begin(&m);
     if (!f) { resp_error(r, "internal", "нет памяти под ответ"); return; }
+    setenv("STEER_ERR_JSON", "1", 1);          /* отказ — ещё и строкой JSON с кодом, как у подкоманд */
     int code = dlog_print(f);
+    unsetenv("STEER_ERR_JSON");
     mem_end(&m, r, code);
 }
 
@@ -1224,13 +1728,13 @@ static void srv_snap(struct loop *l, struct loop_timer *t, void *arg) {
     struct steerd *d = &s->d;
     if (d->have && !s->lock_owner) {
         FILE *f = fopen("/dev/null", "w");
-        if (f) {
-            memcpy(d->view, d->sp, sizeof(*d->view));
+        if (f && !spec_clone(d->view, d->sp)) {
             outputs_adopt_active_st(d->view, d->outs ? d->outs : &fo_store_files);
             fwcheck_reset_cache();
             status_answer(d->view, d->gr, f);
-            fclose(f);
+            spec_release(d->view);
         }
+        if (f) fclose(f);
     }
     /* Выключенному движку снимок не нужен (и пробуждение раз в пять минут — тоже): таймер
      * заведёт srv_set_enabled, когда движок включат. */
@@ -1275,11 +1779,17 @@ static int ctl_read_file(const char *path, struct cbuf *b, size_t max) {
     char buf[16384];
     ssize_t m;
     b->max = max;
-    while ((m = read(fd, buf, sizeof(buf))) > 0) cb_put(b, buf, (size_t)m);
+    for (;;) {
+        m = read(fd, buf, sizeof(buf));
+        if (m < 0 && errno == EINTR) continue;
+        if (m <= 0) break;
+        cb_put(b, buf, (size_t)m);
+        if (b->trunc) break;
+    }
     close(fd);
     if (m < 0 || b->trunc) return -1;
     if (!b->p) cb_put(b, "", 0);
-    return 1;
+    return b->trunc ? -1 : 1;
 }
 
 /* Поле changed ответа и события applied (docs/ctl.md): что тронула сверка. Набор правил и
@@ -1331,6 +1841,8 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
      * правил: без него маршрут соединений не менялся. */
     struct rr_snap *rr = d && d->ruleset && s->d.have ? reroute_snap(s->d.sp) : NULL;
     if (steerd_load(&s->d) == 0) {
+        /* SIGHUP и перечитывание без apply-commit тоже могут сменить выходы. */
+        if (watch) watchd_preempt(s->watch);
         if (rr) reroute_evict(rr, s->d.sp, s->d.gr);
         supd_spec_changed(s->d.sup, &ch, d && d->ruleset);
         changed_json(&cj, d, &ch);
@@ -1340,13 +1852,17 @@ static void srv_spec_changed(struct ctl_srv *s, const char *by, int enabled,
         if (cj.p) cb_put(&f, cj.p, cj.n);
         steerd_emit(&s->d, "applied", f.p ? f.p : "");
         free(f.p);
+        if (ch.helpers_n && !watch) watchd_preempt(s->watch);
         if (watch || ch.helpers_n) watchd_spec_changed(s->watch);
     } else {
         changed_json(&cj, d, NULL);
         fprintf(stderr, LOG_W "спека не прочитана (%s): %s\n", by, s->d.err);
-        char m[2304], f[2560];
+        char m[2304], f[3400];
         steerd_json_str(m, sizeof(m), s->d.err);
-        snprintf(f, sizeof(f), ",\"by\":\"%s\",\"message\":%s", by, m);
+        size_t fn = (size_t)snprintf(f, sizeof(f), ",\"by\":\"%s\",\"message\":%s", by, m);
+        if (s->d.err_code[0] && fn < sizeof(f))     /* слово и подстановки отказа (docs/errors.md) */
+            snprintf(f + fn, sizeof(f) - fn, ",\"code\":\"%s\",\"args\":%s", s->d.err_code,
+                     s->d.err_args[0] ? s->d.err_args : "{}");
         steerd_emit(&s->d, "spec-error", f);
     }
     if (changed && cj.p) cb_put(changed, cj.p, cj.n);
@@ -1383,9 +1899,8 @@ static void check_done(struct conn *c, int code) {
  * --dry-run` по нему; текст набора правил (stdout) не нужен и не копится, stderr —
  * предупреждения и причина отказа — идёт в ответ.
  *
- * Идёт в очереди изменяющих, хотя спеку не трогает: dry-run не чисто читающий — он раздаёт
- * выходам метки в реестре каталога состояния (registry_assign в cmd_apply), и проверка,
- * идущая одновременно с чужим apply, писала бы реестр посреди его применения. */
+ * Остаётся в общей очереди: dry-run читает действующие назначения и файлы списков,
+ * которые меняют соседние команды, но не записывает назначения кандидата. */
 static void st_check(struct conn *c) {
     if (ctl_write_tmp(c->srv->cf.spec, c->q.body, c->q.body_n, c->tmp, sizeof(c->tmp)) != 0) {
         resp_error(&c->resp, "internal", "не удалось записать временный файл спеки");
@@ -1409,11 +1924,14 @@ static void reload_begin(struct conn *c);
  * (проверки dry-run и отпечатки частей), решение recon_decide, ребёнок `apply-commit` только с
  * изменившимися частями — или никакого, если меняться нечему. */
 
-/* Ребёнок-план по спеке path; раскладку набора правил, узнанную у прежнего плана, — готовой. */
-static int plan_start(struct conn *c, const char *path, job_done_fn done) {
+/* Ребёнок-план по спеке path; раскладку набора правил, узнанную у прежнего плана, — готовой. start —
+ * план стартового применения и reload (apply-plan --start): выход вида без плагина недоступен, а не
+ * отказ всей спеки; apply из интерфейса проверяется строго. */
+static int plan_start(struct conn *c, const char *path, int start, job_done_fn done) {
     struct ctl_srv *s = c->srv;
-    char *av[12], nb[16];
+    char *av[13], nb[16];
     size_t n = 0;
+    steerd_spec_fp(plat_spec_resolve(path),c->plan_source);
     s->plan_at = loop_now_ms();     /* после него устройства раздачи план уже видел (srv_kcheck) */
     av[n++] = s->cf.exe;
     av[n++] = "apply-plan";
@@ -1428,6 +1946,7 @@ static int plan_start(struct conn *c, const char *path, job_done_fn done) {
     /* Сводка элементов статических наборов ядра — только когда есть с чем её сравнить
      * (recon.c, «СВЕРКА ЭЛЕМЕНТОВ»): дамп больших списков стоит своих миллисекунд. */
     if (s->rec.valid && s->rec.kel_ok) av[n++] = "--kernel-elems";
+    if (start) av[n++] = "--start";
     av[n] = NULL;
     return job_start(c, av, 120, CTL_OUT_MAX, CTL_ERR_MAX, done);
 }
@@ -1435,7 +1954,7 @@ static int plan_start(struct conn *c, const char *path, job_done_fn done) {
 /* План пришёл: разобрать и запомнить его stderr (предупреждения проверки). 0 — годный. */
 static int plan_take(struct conn *c) {
     struct job *j = &c->job;
-    if (recon_plan_parse(j->out.p ? j->out.p : "", j->out.n, &c->plan) != 0) return -1;
+    if (j->out.trunc || recon_plan_parse(j->out.p ? j->out.p : "", j->out.n, &c->plan) != 0) return -1;
     free(c->perr.p);
     c->perr = j->err;
     memset(&j->err, 0, sizeof(j->err));
@@ -1446,7 +1965,7 @@ static int plan_take(struct conn *c) {
 
 /* Решить, что применять, и применить: ребёнок apply-commit или сразу done(c, 0), если в ядро
  * идти незачем. */
-static void commit_start(struct conn *c, job_done_fn done) {
+static void commit_start(struct conn *c, job_done_fn done, int explicit_apply) {
     struct ctl_srv *s = c->srv;
     /* Снятые снаружи правила выходов — сначала страж, одним сообщением rtnetlink на правило, и
      * только потом решение (srv_rules_busy — доводы): иначе решение, увидев «правила нет»,
@@ -1456,14 +1975,30 @@ static void commit_start(struct conn *c, job_done_fn done) {
     rulewd_settle(s->rules);
     /* Спека в памяти — последняя применённая: по ней сверка знает, как должна стоять
      * маршрутизация выходов, чья подпись не изменилась; память сторожа — какие из них в отказе. */
-    recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff);
+    if (recon_decide(&s->rec, &c->plan, s->d.have ? s->d.sp : NULL, s->d.outs, &c->diff)) {
+        cb_str(&c->perr, LOG_W "нет памяти для сверки маршрутов\n");
+        done(c, -1);
+        return;
+    }
     /* Расхождение в ядре — сторожу внеочередной проход после применения (recon.c). */
     if (c->diff.watch) c->watch = 1;
     c->committed = 0;
-    if (!recon_diff_any(&c->diff)) { done(c, 0); return; }
+    int unchanged = !recon_diff_any(&c->diff);
+    /* busy запрещает начать новый проход, но уже идущий мог бы записать старый
+     * выбор и маршруты поверх работы ребёнка. При пустой сверке его не трогаем. */
+    if (!unchanged || c->watch) watchd_preempt(s->watch);
+    /* Обычный reload по событию сети остаётся дешёвым. Явный apply повторяет
+     * проверку fw4, даже если спека не менялась (например, после отказа UCI). */
+    int fw4_only = unchanged && explicit_apply && fw4_offload_available();
+    if (unchanged && !fw4_only) { done(c, 0); return; }
     char *av[24];
     char *abuf = recon_commit_argv(&c->diff, s->cf.exe, s->cf.spec, s->cf.state_dir, s->rec.nftc, av);
     if (!abuf) { done(c, -1); return; }
+    size_t n = 0;
+    while (av[n]) n++;
+    if (c->boot && s->cf.watch) av[n++] = "--start";
+    if (fw4_only) av[n++] = "--fw4-offload-only";
+    av[n] = NULL;
     c->committed = 1;
     int jrc = job_start(c, av, 300, CTL_OUT_MAX, CTL_ERR_MAX, done);
     free(abuf);                     /* строки argv нужны до запуска ребёнка — job_start уже вернулся */
@@ -1493,6 +2028,7 @@ static void commit_output(struct conn *c, struct cbuf *out, struct cbuf *err) {
 }
 
 static void apply_finish(struct conn *c) {
+    snprintf(c->srv->applied_source,17,"%s",c->rcode ? "" : c->plan_source);
     srv_spec_changed(c->srv, "apply", 1, &c->diff, c->watch, &c->resp);
     conn_reply(c);
 }
@@ -1526,6 +2062,12 @@ static void apply_planned(struct conn *c, int code) {
     free(c->old.p);
     memset(&c->old, 0, sizeof(c->old));
     c->had_old = ctl_read_file(spec, &c->old, 4 * CTL_BODY_MAX);
+    if (c->had_old < 0) {
+        unlink(c->tmp);
+        resp_error(&c->resp, "internal", "не удалось прочитать сохранённую спеку");
+        conn_reply(c);
+        return;
+    }
     if (rename(c->tmp, spec) != 0) {
         unlink(c->tmp);
         resp_error(&c->resp, "internal", "не удалось заменить спеку");
@@ -1547,7 +2089,7 @@ static void apply_planned(struct conn *c, int code) {
         conn_reply(c);
         return;
     }
-    commit_start(c, apply_committed);
+    commit_start(c, apply_committed, 1);
 }
 
 /* Шаг 3 apply: ядро приняло изменившиеся части — или нет, и тогда прежняя спека возвращается на
@@ -1599,6 +2141,18 @@ static void apply_committed(struct conn *c, int code) {
     resp_bool(&c->resp, "saved", 1);
     resp_bool(&c->resp, "applied", 1);
     resp_bool(&c->resp, "enabled", 1);
+    /* Что изменили хуки плагинов при подготовке спеки (pre_apply, expand): отчёт шага
+     * подготовки (model/plugprep.c) — поле plugins. Нет хуков, нет и поля. */
+    {
+        char *rep = NULL;
+        if (spec_prepare_report(spec, &rep) == 0) {
+            size_t rl = strlen(rep);
+            while (rl && (rep[rl - 1] == '\n' || rep[rl - 1] == ' ')) rep[--rl] = '\0';
+            cb_str(&c->resp, ",\"plugins\":");      /* отчёт любой длины: cb_fmt режет на 1 КиБ */
+            cb_str(&c->resp, rep);
+            free(rep);
+        }
+    }
     c->after_reload = apply_finish;
     reload_begin(c);
 }
@@ -1631,7 +2185,7 @@ static void st_apply(struct conn *c) {
         conn_reply(c);
         return;
     }
-    if (plan_start(c, c->tmp, apply_planned) != 0) {
+    if (plan_start(c, c->tmp, 0, apply_planned) != 0) {
         unlink(c->tmp);
         resp_error(&c->resp, "internal", "не удалось запустить ядро");
         conn_reply(c);
@@ -1750,11 +2304,20 @@ static void reload_begin(struct conn *c) {
 static void reload_done(struct conn *c) {
     /* Починка по сверке прохода сторожа — событие applied с by: watch (docs/ctl.md): интерфейс
      * отличает её от reload, который позвал человек или init. */
+    snprintf(c->srv->applied_source,17,"%s",c->rcode ? "" : c->plan_source);
     srv_spec_changed(c->srv, c->resync ? "watch" : "reload", ctl_enabled(), &c->diff, c->watch,
                      &c->resp);
     /* Стартовое применение кончилось — удачно или нет: теперь первый проход сторожа (см.
      * «ПЕРВЫЙ ПРОХОД — ПОСЛЕ СТАРТОВОГО APPLY» в watchd.c). */
     if (c->boot) watchd_release(c->srv->watch);
+    /* Стартовое применение не прошло — повторить (boot_retry_arm): прежнего набора правил после
+     * перезагрузки нет, и ждать ручного reload значило бы стоять без маршрутизации. */
+    if (c->boot) {
+        if (c->rcode != 0) boot_retry_arm(c->srv);
+        else c->srv->boot_try = 0;
+    }
+    /* @wan_dev напечатан заново; маршрут мог смениться, пока шло применение. */
+    wandev_sync(1);
     struct ctl_srv *s = c->srv;
     int resync = c->resync;
     conn_reply(c);
@@ -1771,9 +2334,11 @@ static void reload_done(struct conn *c) {
 static void reload_head(struct conn *c, int enabled, struct cbuf *err) {
     if (c->boot) {
         if (c->rcode != 0)
-            fprintf(stderr, LOG_W "применение при старте не прошло (код %d)%s%.*s", c->rcode,
+            fprintf(stderr, LOG_W "применение при старте не прошло (код %d) — повторю%s%.*s", c->rcode,
                     err && err->n ? ":\n" : "\n", err ? (int)err->n : 0,
                     err && err->p ? err->p : "");
+        else if (enabled && c->srv->boot_try)
+            fprintf(stderr, LOG_I "спека применена при старте — с попытки %d\n", c->srv->boot_try + 1);
         else if (enabled)
             fprintf(stderr, LOG_I "спека применена при старте\n");
     }
@@ -1827,7 +2392,7 @@ static void reload_planned(struct conn *c, int code) {
         reload_head(c, 1, &j->err);
         return;
     }
-    commit_start(c, reload_committed);
+    commit_start(c, reload_committed, 0);
 }
 
 /* reload — то же, что apply, без новой спеки: сверка той, что на диске, с применённой (набор
@@ -1842,7 +2407,7 @@ static void st_reload(struct conn *c) {
         reload_head(c, 0, NULL);
         return;
     }
-    if (plan_start(c, c->srv->cf.spec, reload_planned) != 0) {
+    if (plan_start(c, c->srv->cf.spec, 1, reload_planned) != 0) {
         struct cbuf e = {0};
         cb_str(&e, LOG_W "не удалось запустить ядро\n");
         c->rcode = 127;
@@ -1931,10 +2496,11 @@ static void ctl_do_put_file(struct conn *c, struct cbuf *r) {
     long long bytes;
     ctl_lists_usage(dir, name, &files, &bytes);
     if (files >= CTL_FILES_MAX) {
-        char why[256];
+        char why[256], a[48];
         snprintf(why, sizeof(why), "в каталоге списков уже %d файлов — предел от бесконечной заливки; "
                  "уберите ненужные (rm-file)", CTL_FILES_MAX);
-        resp_error(r, "too-large", why);
+        snprintf(a, sizeof(a), "{\"1\":\"%d\"}", CTL_FILES_MAX);
+        resp_errorc(r, "too-large", why, "ctl.lists_files_max", a);
         return;
     }
     if (bytes + (long long)q->body_n > CTL_FILES_TOTAL) {
@@ -2018,18 +2584,42 @@ static void ctl_do_list_files(struct conn *c, struct cbuf *r) {
 
 /* Упомянут ли путь в тексте спеки — строкой JSON, как его пишет приложение ("…/lists/имя"),
  * или с экранированными косыми ("…\/lists\/имя": так пишут некоторые сериализаторы JSON). */
-static int ctl_spec_mentions(const struct cbuf *spec, const char *path) {
-    char want[PATH_MAX + 2], esc[2 * PATH_MAX + 2];
-    snprintf(want, sizeof(want), "\"%s\"", path);
-    size_t k = 0;
-    esc[k++] = '"';
-    for (const char *p = path; *p && k + 3 < sizeof(esc); p++) {
-        if (*p == '/') esc[k++] = '\\';
-        esc[k++] = *p;
+/* Упоминает ли спека файл path. Спека разбирается тем же ynode, что читает её ядро (YAML и JSON), и
+ * путь сверяется с КАЖДЫМ скаляром: прежде путь искался текстом только в двойных кавычках, а в YAML
+ * путь пишется без них — и rm-file удалял файл, на который спека ссылается. Относительный путь спеки
+ * v2 считается от её каталога (docs/spec-v2.md), так и сверяется. Спека не разобралась — поиск
+ * текстом, и без кавычек тоже: лишний отказ «in-use» дешевле пропавшего файла списка. */
+static int ynode_mentions(const struct ynode *n, const char *path, const char *dir) {
+    if (!n) return 0;
+    if (n->kind == YN_SCALAR) {
+        if (!n->str) return 0;
+        if (!strcmp(n->str, path)) return 1;
+        if (n->str[0] != '/' && dir[0]) {
+            char full[PATH_MAX];
+            if ((size_t)snprintf(full, sizeof(full), "%s/%s", dir, n->str) < sizeof(full) && !strcmp(full, path))
+                return 1;
+        }
+        return 0;
     }
-    esc[k++] = '"';
-    esc[k] = '\0';
-    return spec->p && (strstr(spec->p, want) || strstr(spec->p, esc));
+    size_t cnt = n->kind == YN_MAP ? 2 * n->len : n->len;
+    for (size_t i = 0; i < cnt; i++)
+        if (ynode_mentions(n->items[i], path, dir)) return 1;
+    return 0;
+}
+
+static int ctl_spec_mentions(const struct cbuf *spec, const char *path, const char *spec_path) {
+    if (!spec->p) return 0;
+    char dir[PATH_MAX] = "";
+    const char *sl = spec_path ? strrchr(spec_path, '/') : NULL;
+    if (sl && (size_t)(sl - spec_path) < sizeof(dir)) snprintf(dir, sizeof(dir), "%.*s", (int)(sl - spec_path), spec_path);
+    struct err e = {0};
+    struct ydoc *d = ydoc_parse_buf(spec->p, strlen(spec->p), "spec", &e);
+    if (d) {
+        int m = ynode_mentions(ydoc_root(d), path, dir);
+        ydoc_free(d);
+        return m;
+    }
+    return strstr(spec->p, path) != NULL;
 }
 
 /* rm-file <имя> — убрать файл из каталога списков. Ответ: "code":0, "name", "removed" (false —
@@ -2052,10 +2642,11 @@ static void ctl_do_rm_file(struct conn *c, struct cbuf *r) {
         return;
     }
     struct cbuf spec = {0};
-    int have = ctl_read_file(plat_spec_resolve(q->cf->spec), &spec, 4 * CTL_BODY_MAX);
+    const char *spec_path = plat_spec_resolve(q->cf->spec);
+    int have = ctl_read_file(spec_path, &spec, 4 * CTL_BODY_MAX);
     if (have < 0) {
         resp_error(r, "internal", "не удалось прочитать сохранённую спеку");
-    } else if (have == 1 && ctl_spec_mentions(&spec, path)) {
+    } else if (have == 1 && ctl_spec_mentions(&spec, path, spec_path)) {
         resp_error(r, "in-use", "файл упомянут в сохранённой спеке — сначала примените спеку без него");
     } else {
         int removed = unlink(path) == 0;
@@ -2074,40 +2665,78 @@ static void ctl_do_rm_file(struct conn *c, struct cbuf *r) {
     free(spec.p);
 }
 
-static void sub_check_done(struct conn *c, int code) {
+/* ---- команды плагинов (steer-api.md, 4.3) --------------------------------------------------------- */
+
+/* Строка таблицы для подкоманды плагина name из манифеста. 0 — есть; -1 — такой подкоманды с ctl нет
+ * или слов у неё больше, чем держит строка таблицы (args). */
+static int plugin_ctl_cmd(const char *name, struct ctl_cmd *k) {
+    const struct plugin_cmd *pc = plugin_cmd_find(name);
+    if (!pc || !pc->ctl || pc->ctl_args_n > sizeof(k->args) / sizeof(k->args[0])) return -1;
+    memset(k, 0, sizeof(*k));
+    k->name = pc->name;
+    k->sub = pc->name;
+    k->start = pc->ctl_body_max ? st_plugcmd_body : NULL;
+    k->body = pc->ctl_body_max;
+    k->argmax = (int)pc->ctl_args_n;
+    k->argmin = k->argmax - pc->ctl_optional < 0 ? 0 : k->argmax - pc->ctl_optional;
+    for (size_t i = 0; i < pc->ctl_args_n; i++) {
+        const struct plugin_ctl_arg *a = &pc->ctl_args[i];
+        struct ctl_arg *t = &k->args[i];
+        t->kind = !strcmp(a->kind, "name") ? CA_NAME : !strcmp(a->kind, "int") ? CA_INT :
+                  !strcmp(a->kind, "target") ? CA_TARGET : !strcmp(a->kind, "file") ? CA_FILE : CA_WORD;
+        t->flag = a->flag;
+        t->lo = a->lo;
+        t->hi = a->hi;
+    }
+    k->timeout_s = pc->ctl_timeout_s > 0 ? pc->ctl_timeout_s : 60;
+    k->spec = pc->conf;
+    k->lock = pc->ctl_lock;
+    return 0;
+}
+
+static void plugcmd_body_done(struct conn *c, int code) {
     unlink(c->tmp);
     if (code < 0) { resp_error(&c->resp, "internal", "не удалось дождаться ядра"); conn_reply(c); return; }
     resp_run(&c->resp, code, &c->job.out, &c->job.err);
-    if (c->job.timed_out) resp_error(&c->resp, "timeout", "разбор подписки не уложился в свой срок и остановлен");
+    if (c->job.timed_out) resp_error(&c->resp, "timeout", "команда не уложилась в свой срок и остановлена");
     conn_reply(c);
 }
 
-/* sub-check <длина> + тело — разобрать присланный файл подписки, ничего не сохраняя: сколько
- * узлов пригодно, сколько пропущено и почему. Нужно приложению ДО того, как подписка станет
- * файлом выхода: скачав её, логика показывает человеку «пригодно 12, пропущено 3 — ws не
- * поддерживается» и решает, заливать ли (put-file).
- *
- * Разбирает не демон, а `steer vless-nodes <файл>` ребёнком — та же подкоманда, тем же
- * разбором (vless_parse_sub), что и подъём выхода: второй разбор «для проверки» разошёлся бы с
- * тем, которым узлы потом поднимаются. Тело кладётся во временный файл каталога времянок
- * движка (путь абсолютный — по нему vless-nodes отличает файл от имени выхода) и удаляется
- * сразу после разбора. В ответе — код и вывод подкоманды как есть; поле sub_file в её JSON —
- * имя этого временного файла, для приложения оно ничего не значит. В базовой сборке (без
- * VLESS) подкоманда честно отказывает кодом 2, как vless-nodes. */
-static void st_sub_check(struct conn *c) {
+/* Команда плагина с телом (ctl.body: file): тело — во временный файл каталога времянок движка, его путь
+ * (абсолютный) — последним словом подкоманды; файл удаляется, когда она кончится. Так `sub-check`
+ * плагина vless разбирает присланную подписку, ничего не сохраняя. */
+static void st_plugcmd_body(struct conn *c) {
+    const struct plugin_cmd *pc = plugin_cmd_find(c->q.cmd->name);
+    int body_fd = -1;
     char stem[PATH_MAX];
-    snprintf(stem, sizeof stem, "%s/sub-check", plat()->tmp_dir);
-    if (ctl_write_tmp(stem, c->q.body, c->q.body_n, c->tmp, sizeof(c->tmp)) != 0) {
-        resp_error(&c->resp, "internal", "не удалось записать временный файл подписки");
+    snprintf(stem, sizeof stem, "%s/%s", plat()->tmp_dir, c->q.cmd->name);
+    if (pc && pc->ctl_context) {
+        body_fd = cap_fd();
+        if (body_fd < 0 || write(body_fd, c->q.body, c->q.body_n) != (ssize_t)c->q.body_n ||
+            lseek(body_fd, 0, SEEK_SET) < 0 || fcntl(body_fd, F_SETFD, 0) < 0) {
+            if (body_fd >= 0) close(body_fd);
+            resp_error(&c->resp, "internal", "не записано тело команды");
+            conn_reply(c);
+            return;
+        }
+        snprintf(c->tmp, sizeof c->tmp, "/proc/self/fd/%d", body_fd);
+    } else if (ctl_write_tmp(stem, c->q.body, c->q.body_n, c->tmp, sizeof(c->tmp)) != 0) {
+        resp_error(&c->resp, "internal", "не удалось записать временный файл тела");
         conn_reply(c);
         return;
     }
-    char *av[4] = { c->srv->cf.exe, "vless-nodes", c->tmp, NULL };
-    if (job_start(c, av, 15, CTL_OUT_MAX, CTL_ERR_MAX, sub_check_done) != 0) {
-        unlink(c->tmp);
+    char *av[20];
+    size_t n = ctl_argv(&c->q, c->q.cmd->sub, av, sizeof(av) / sizeof(av[0]) - 1);
+    /* Путь тела — после слов, до --spec (ctl_argv кладёт его последним). */
+    size_t at = n;
+    for (size_t i = 2; i < n; i++) if (!strcmp(av[i], "--spec")) { at = i; break; }
+    memmove(&av[at + 1], &av[at], (n - at + 1) * sizeof(*av));
+    av[at] = c->tmp;
+    if (job_start(c, av, c->q.cmd->timeout_s, CTL_OUT_MAX, CTL_ERR_MAX, plugcmd_body_done) != 0) {
+        if(body_fd>=0)close(body_fd);else unlink(c->tmp);
         resp_error(&c->resp, "internal", "не удалось запустить ядро");
         conn_reply(c);
-    }
+    } else if(body_fd>=0){close(body_fd); c->tmp[0]=0;}
 }
 
 /* ---- subscribe ------------------------------------------------------------------------------
@@ -2141,11 +2770,6 @@ static void sub_push(struct steerd_sub *sb, const char *line, size_t n) {
 
 static void st_subscribe(struct conn *c) {
     struct ctl_srv *s = c->srv;
-    if (s->subs >= CTL_SUBS_MAX) {
-        resp_error(&c->resp, "busy", "подписчиков уже восемь — повторите позже");
-        conn_reply(c);
-        return;
-    }
     if (c->counted) { c->counted = 0; s->active--; }
     s->subs++;
     c->st = C_SUB;
@@ -2160,6 +2784,254 @@ static void st_subscribe(struct conn *c) {
     c->sub.arg = c;
     steerd_sub_add(&s->d, &c->sub);
     conn_flush(c);
+}
+
+/* ---- менеджер плагинов ---------------------------------------------------------------------------
+ *
+ * Команды plugin-* — дети `steerd plugin <действие> … --json` (src/pluginmgr/pmmain.c): ответ — их код,
+ * stdout (объект JSON) и stderr (ход). Тело, если есть, — во временный файл каталога состояния, путь —
+ * флагом (--file, --key-file); у plugin-ensure тело — id плагинов, они идут словами. */
+
+/* Реестр плагинов ядра (src/kinds/plugin.c): слабо — в сборке без него plugin-reload просто
+ * перечитывает спеку. */
+int plugin_reload(const char *root) __attribute__((weak));
+
+static void plugin_done(struct conn *c, int code) {
+    if (c->tmp[0]) { unlink(c->tmp); c->tmp[0] = '\0'; }
+    sub_done(c, code);
+}
+
+static int plugin_id_ok(const char *w, size_t n) {
+    if (!n || n > 64 || !((w[0] >= 'a' && w[0] <= 'z') || (w[0] >= '0' && w[0] <= '9'))) return 0;
+    for (size_t i = 0; i < n; i++)
+        if (!((w[i] >= 'a' && w[i] <= 'z') || (w[i] >= '0' && w[i] <= '9') || w[i] == '-')) return 0;
+    return 1;
+}
+
+static void st_plugin(struct conn *c) {
+    const struct ctl_req *q = &c->q;
+    const char *name = q->cmd->name;
+    c->tmp[0] = '\0';
+    /* Слова тела plugin-ensure — сколько угодно; argv — в куче по их числу. */
+    size_t nwords = 0;
+    if (!strcmp(name, "plugin-ensure")) {
+        for (size_t i = 0; i < q->body_n; ) {
+            while (i < q->body_n && (q->body[i] == ' ' || q->body[i] == '\n' || q->body[i] == '\t' || q->body[i] == '\r')) i++;
+            size_t st = i;
+            while (i < q->body_n && !(q->body[i] == ' ' || q->body[i] == '\n' || q->body[i] == '\t' || q->body[i] == '\r')) i++;
+            if (i == st) continue;
+            if (!plugin_id_ok(q->body + st, i - st)) {
+                resp_error(&c->resp, "bad-request", "недопустимое имя плагина в теле");
+                conn_reply(c);
+                return;
+            }
+            nwords++;
+        }
+        if (!nwords) { resp_error(&c->resp, "bad-request", "тело — id плагинов через пробел"); conn_reply(c); return; }
+    }
+    size_t cap = nwords + 16;
+    char **av = calloc(cap, sizeof(char *));
+    char *words = NULL;
+    if (!av) { resp_error(&c->resp, "internal", "нет памяти"); conn_reply(c); return; }
+    size_t n = 0;
+    av[n++] = (char *)q->cf->exe;
+    av[n++] = "plugin";
+    char sub[32];
+    snprintf(sub, sizeof(sub), "%s", q->cmd->sub);
+    char *sp = strchr(sub, ' ');
+    if (sp) { *sp = '\0'; av[n++] = sub; av[n++] = sp + 1; }
+    else av[n++] = sub;
+    for (int i = 0; i < q->argc; i++) {
+        const struct ctl_arg *a = &q->cmd->args[i];
+        if (a->flag) av[n++] = (char *)a->flag;
+        if (a->kind != CA_LIT || !a->flag) av[n++] = (char *)q->argv[i];
+    }
+    if (nwords) {
+        words = malloc(q->body_n + 1);
+        if (!words) { free(av); resp_error(&c->resp, "internal", "нет памяти"); conn_reply(c); return; }
+        memcpy(words, q->body, q->body_n);
+        words[q->body_n] = '\0';
+        for (char *t = strtok(words, " \t\r\n"); t; t = strtok(NULL, " \t\r\n")) av[n++] = t;
+    } else if (q->cmd->body) {
+        const char *flag = !strcmp(name, "plugin-repo-add") ? "--key-file" : "--file";
+        char final[PATH_MAX];
+        snprintf(final, sizeof(final), "%s/plugin-%s", ctl_state_dir(q->cf),
+                 !strcmp(name, "plugin-repo-add") ? "key.pub" : "upload.s2p");
+        if (ctl_write_tmp(final, q->body ? q->body : "", q->body_n, c->tmp, sizeof(c->tmp)) != 0) {
+            free(av);
+            c->tmp[0] = '\0';
+            resp_error(&c->resp, "internal", "не записать тело во временный файл");
+            conn_reply(c);
+            return;
+        }
+        av[n++] = (char *)flag;
+        av[n++] = c->tmp;
+    }
+    av[n++] = "--json";
+    av[n] = NULL;
+    int rc = job_start(c, av, q->cmd->timeout_s, CTL_OUT_MAX, CTL_ERR_MAX, plugin_done);
+    free(av);
+    free(words);
+    if (rc != 0) {
+        if (c->tmp[0]) { unlink(c->tmp); c->tmp[0] = '\0'; }
+        resp_error(&c->resp, "internal", "не удалось запустить ядро");
+        conn_reply(c);
+    }
+}
+
+/* plugin-reload: реестр плагинов ядра заново, затем то же, что reload (спека, помощники, правила). */
+static void st_plugin_reload(struct conn *c) {
+    if (plugin_reload && plugin_reload(NULL) < 0) {
+        resp_error(&c->resp, "internal", "не удалось перечитать реестр плагинов");
+        conn_reply(c);
+        return;
+    }
+    st_reload(c);
+}
+
+/* plugin-event: тело — объект JSON от менеджера; подписчикам уходит событие `plugin` с полями id,
+ * state, version, from, why, by (steer-api.md, 4.1). Прочие поля тела не пересылаются. */
+static void mem_plugin_event(struct conn *c, struct cbuf *r) {
+    struct err e = {0};
+    struct ydoc *d = c->q.body_n ? ydoc_parse_buf(c->q.body, c->q.body_n, "plugin-event", &e) : NULL;
+    const struct ynode *root = d ? ydoc_root(d) : NULL;
+    const struct ynode *id = ynode_get(root, "id"), *st = ynode_get(root, "state");
+    if (!root || root->kind != YN_MAP || !id || id->kind != YN_SCALAR || !st || st->kind != YN_SCALAR) {
+        if (d) ydoc_free(d);
+        resp_error(r, "bad-request", "тело — объект JSON с id и state");
+        return;
+    }
+    struct cbuf f = {0};
+    static const char *const keys[] = {"id", "state", "version", "from", "why", "by", NULL};
+    for (int i = 0; keys[i]; i++) {
+        const struct ynode *v = ynode_get(root, keys[i]);
+        cb_fmt(&f, ",\"%s\":", keys[i]);
+        if (v && v->kind == YN_SCALAR && !(v->style == YS_PLAIN && ynode_is_null(v))) cb_jstr(&f, v->str);
+        else cb_str(&f, "null");
+    }
+    cb_put(&f, "", 0);
+    fprintf(stderr, LOG_I "плагин %s: %s\n", id->str, st->str);
+    steerd_emit(&c->srv->d, "plugin", f.p);
+    free(f.p);
+    ydoc_free(d);
+    cb_str(r, ",\"code\":0,\"stdout\":\"\",\"stderr\":\"\"");
+}
+
+/* ---- автообновление плагинов (s2p.md, «Фоновое автообновление») ----------------------------------
+ *
+ * Таймер в цикле демона, без cron и отдельного сторожа: по сроку — ребёнок `steerd plugin update
+ * --auto`, демон его не ждёт (только подбирает по выходу). Когда звать в следующий раз, решает сам
+ * менеджер: он пишет срок в state.json (auto.next — раз в сутки со сдвигом до часа, раньше — к
+ * началу ночного окна, если есть обновления, и повтор плагинов pending). Демон этот срок читает
+ * после каждого прохода. Нет каталога плагинов — таймера нет (стенды, телефон). */
+#define PLUGAUTO_FIRST_MS (5L * 60 * 1000)
+#define PLUGAUTO_RETRY_MS (10L * 60 * 1000)
+
+static const char *plugauto_root(void) {
+    const char *v = getenv("STEER_PLUGIN_DIR");
+    return v && *v ? v : "/usr/lib/steer/plugins";
+}
+
+/* До срабатывания таймера без срока ждём первые пять минут, после — запускаем
+ * сразу. За это время прежний менеджер мог дописать новый срок в state.json. */
+static long plugauto_delay_ms(int fired) {
+    const char *etc = getenv("STEER_PLUGIN_ETC");
+    char p[PATH_MAX];
+    if (fired) {
+        /* Прежнее обновление ещё идёт. Не плодить детей с отказом busy раз
+         * в секунду, пока срок в state.json просрочен. Сам менеджер перед
+         * изменениями по-прежнему берёт исключительную блокировку. */
+        static int busy_reported;
+        snprintf(p, sizeof(p), "%s/.lock", plugauto_root());
+        int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd >= 0) {
+            int busy = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+            close(fd);
+            if (busy) {
+                if (!busy_reported)
+                    fprintf(stderr, LOG_I "фоновое обновление плагинов отложено — менеджер занят\n");
+                busy_reported = 1;
+                return 60000L;
+            }
+        }
+        busy_reported = 0;
+    }
+    snprintf(p, sizeof(p), "%s/state.json", etc && *etc ? etc : "/etc/steer/plugins");
+    struct cbuf b = {0};
+    long ms = fired ? 0 : PLUGAUTO_FIRST_MS;
+    if (ctl_read_file(p, &b, 64L * 1024 * 1024) == 1) {
+        struct err e = {0};
+        struct ydoc *d = ydoc_parse_buf(b.p, b.n, "state.json", &e);
+        const struct ynode *nx = d ? ynode_get(ynode_get(ydoc_root(d), "auto"), "next") : NULL;
+        if (nx && nx->kind == YN_SCALAR) {
+            struct tm tm = {0};
+            if (strptime(nx->str, "%Y-%m-%dT%H:%M:%SZ", &tm)) {
+                time_t t = timegm(&tm), now = time(NULL);
+                /* Менеджер планирует максимум на 25 часов. После сброса часов
+                 * более далёкий срок считаем отсутствующим и при повторном чтении. */
+                double left = difftime(t, now);
+                if (t != (time_t)-1 && left <= 0) ms = fired ? 0 : 1000L;
+                else if (left > 0 && left <= 25 * 3600) ms = (long)left * 1000L;
+            }
+        }
+        if (d) ydoc_free(d);
+    }
+    free(b.p);
+    return ms;
+}
+
+static struct loop_timer *g_plugauto_tm;
+static pid_t g_plugauto_pid;
+
+static void plugauto_exit(struct loop *l, pid_t pid, int status, void *arg) {
+    (void)l; (void)pid; (void)arg;
+    g_plugauto_pid = 0;
+    long ms = plugauto_delay_ms(0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        /* При занятом менеджере или ошибке записи auto.next остаётся в прошлом. */
+        if (ms < PLUGAUTO_RETRY_MS) ms = PLUGAUTO_RETRY_MS;
+        fprintf(stderr, LOG_W "фоновое обновление плагинов не прошло (код %d) — подробности в steer plugin status\n",
+                WIFEXITED(status) ? WEXITSTATUS(status) : 128);
+    }
+    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, ms);
+}
+
+static void plugauto_fire(struct loop *l, struct loop_timer *t, void *arg) {
+    struct ctl_srv *s = arg;
+    if (g_plugauto_pid) return;
+    long ms = plugauto_delay_ms(1);
+    if (ms > 0) { loop_timer_set(t, ms); return; }
+    pid_t pid = fork();
+    if (pid < 0 || (pid > 0 && ctl_track_child(l, pid, plugauto_exit, s) != 0)) {
+        loop_timer_set(t, PLUGAUTO_RETRY_MS);
+        return;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        int nul = open("/dev/null", O_RDWR);
+        if (nul >= 0) {
+            dup2(nul, 0);
+            dup2(nul, 1);
+            if (nul > STDERR_FILENO) close(nul);
+        }
+        loop_child_reset();
+        /* При остановке службы procd может закрыть читающий конец журнала.
+         * Запись хода установки в stderr не должна оборвать транзакцию. */
+        signal(SIGPIPE, SIG_IGN);
+        char *av[] = { s->cf.exe, "plugin", "update", "--auto", NULL };
+        execv(s->cf.exe, av);
+        _exit(127);
+    }
+    g_plugauto_pid = pid;
+}
+
+static void plugauto_start(struct ctl_srv *s) {
+    const char *off = getenv("STEER_PLUGIN_AUTO");
+    if (off && !strcmp(off, "0")) return;
+    struct stat st;
+    if (stat(plugauto_root(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    g_plugauto_tm = loop_timer_new(s->l, plugauto_fire, s);
+    if (g_plugauto_tm) loop_timer_set(g_plugauto_tm, plugauto_delay_ms(0));
 }
 
 /* ---- запрос ------------------------------------------------------------------------------------ */
@@ -2180,8 +3052,30 @@ static int conn_parse(struct conn *c) {
     for (int i = 0; i < nt; i++)
         if (!tok[i][0]) { conn_refuse(c, NULL, "bad-request", "пустое слово: слова разделяются одним пробелом"); return -1; }
     const struct ctl_cmd *cmd = ctl_lookup(tok[0]);
+    if (!cmd && plugin_ctl_cmd(tok[0], &c->pcmd) == 0) {
+        const struct plugin_cmd *p = plugin_cmd_find(tok[0]);
+        c->pcbuild = p->owner->build;
+        snprintf(c->pcowner, sizeof c->pcowner, "%s", p->owner->id);
+        c->pcmd.name = c->pcmd.sub = tok[0];
+        for (int i = 0; i < c->pcmd.argmax; i++)
+            if (c->pcmd.args[i].flag) {
+                c->pcmd.args[i].flag = c->pcflags[i] = strdup(c->pcmd.args[i].flag);
+                if (!c->pcflags[i]) {
+                    conn_refuse(c, NULL, "internal", "нет памяти");
+                    return -1;
+                }
+            }
+        cmd = &c->pcmd;
+    }
     if (!cmd) { conn_refuse(c, NULL, "unknown-command", "такой команды нет"); return -1; }
 
+    if (!c->counted) {
+        if (!strcmp(cmd->name, "subscribe")) { /* не занимает место */ }
+        else if (c->srv->active >= CTL_CLIENTS_MAX) {
+            conn_refuse(c, cmd->name, "busy", "сервер занят другими запросами — повторите позже");
+            return -1;
+        } else { c->counted = 1; c->srv->active++; }
+    }
     memset(&c->q, 0, sizeof(c->q));
     c->q.cmd = cmd;
     c->q.cf = &c->srv->cf;
@@ -2198,8 +3092,10 @@ static int conn_parse(struct conn *c) {
         unsigned long long v = strtoull(w, NULL, 10);
         if (v > (unsigned long long)cmd->body) {
             char m[64];
+            char a[48];
             snprintf(m, sizeof(m), "тело больше %ld МиБ", cmd->body / (1024 * 1024));
-            conn_refuse(c, cmd->name, "too-large", m);
+            snprintf(a, sizeof(a), "{\"1\":\"%ld\"}", cmd->body / (1024 * 1024));
+            conn_refusec(c, cmd->name, "too-large", m, "ctl.body_too_large", a);
             return -1;
         }
         blen = (size_t)v;
@@ -2250,6 +3146,14 @@ static void conn_dispatch(struct conn *c) {
 static void conn_exec(struct conn *c) {
     const struct ctl_cmd *k = c->q.cmd;
     if (k->lock) c->srv->lock_owner = c;
+    if (k == &c->pcmd) {
+        const struct plugin_cmd *p = plugin_cmd_find(k->name);
+        if (!p || !p->ctl || strcmp(p->owner->id, c->pcowner) || p->owner->build != c->pcbuild) {
+            resp_error(&c->resp, "unknown-command", "команда плагина изменилась");
+            conn_reply(c);
+            return;
+        }
+    }
     c->st = C_RUN;
     if (k->fn) { k->fn(c, &c->resp); conn_reply(c); }
     else if (k->start) k->start(c);
@@ -2387,6 +3291,7 @@ static void conn_free(struct conn *c) {
     recon_plan_free(&c->plan);      /* массивы плана и решения растут по числу выходов (recon.h) */
     recon_diff_free(&c->diff);
     free(c->body);
+    for(size_t i=0;i<3;i++)free(c->pcflags[i]);
     free(c);
 }
 
@@ -2436,13 +3341,46 @@ static void srv_accept_resume(struct loop *l, struct loop_timer *t, void *arg) {
     loop_fd_mod(l, s->lfd, EPOLLIN);
 }
 
+/* Строка журнала об отказе — не на каждого: CTL_DENY_LOG строк за CTL_DENY_WIN_MS, остальные
+ * считаются и называются одной строкой в начале следующего окна. Журнал роутера — кольцо в памяти:
+ * процесс, который стучится в сокет в цикле, вытеснял бы из него всё остальное. */
+#define CTL_DENY_LOG 5
+#define CTL_DENY_WIN_MS 60000L
+
+static void srv_deny_log(struct ctl_srv *s, const char *who) {
+    int64_t now = loop_now_ms();
+    if (!s->deny_win || now - s->deny_win >= CTL_DENY_WIN_MS) {
+        if (s->deny_more > 1)
+            fprintf(stderr, LOG_W "отказ: и ещё %lu таких за %ld с — строки о них опущены\n",
+                    s->deny_more - 1, CTL_DENY_WIN_MS / 1000);
+        s->deny_win = now ? now : 1;
+        s->deny_n = 0;
+        s->deny_more = 0;
+    }
+    if (s->deny_n < CTL_DENY_LOG) {
+        s->deny_n++;
+        fprintf(stderr, LOG_W "отказ: %s\n", who);
+        return;
+    }
+    /* Первый сверх предела называется (кто стучится — видно по нему), остальные только считаются. */
+    if (!s->deny_more++)
+        fprintf(stderr, LOG_W "отказ: %s — отказов больше %d за минуту, дальше считаю молча\n", who,
+                CTL_DENY_LOG);
+}
+
+/* За одно пробуждение принимается не больше CTL_ACCEPT_BURST соединений: приём без предела держал
+ * цикл в этой функции, пока очередь сокета не опустеет, — тот, кто открывает соединения быстрее,
+ * чем они закрываются, останавливал сторожа, таймеры и события помощников. Оставшиеся в очереди
+ * epoll (по уровню) отдаст следующим оборотом, после остальных событий. */
+#define CTL_ACCEPT_BURST 16
+
 static void srv_accept(struct loop *l, int fd, uint32_t ev, void *arg) {
     (void)ev;
     struct ctl_srv *s = arg;
-    for (;;) {
+    for (int burst = 0; burst < CTL_ACCEPT_BURST; burst++) {
         int c = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (c < 0) {
-            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EINTR || errno == ECONNABORTED) continue;       /* в счёт пачки: цикл конечен */
             /* Нехватка дескрипторов или памяти не проходит сама за микросекунду, а соединение
              * так и ждёт в очереди — epoll будил бы демон сразу же, и он крутился бы вхолостую.
              * Приём снимается на 200 мс; в обычной работе сюда не попасть. */
@@ -2454,12 +3392,8 @@ static void srv_accept(struct loop *l, int fd, uint32_t ev, void *arg) {
         }
         char who[320];
         if (!ctl_peer_ok(c, &s->cf, who, sizeof(who))) {
-            fprintf(stderr, LOG_W "отказ: %s\n", who);
-            ctl_refuse_now(c, "denied", "этому процессу управлять ядром steer нельзя");
-            continue;
-        }
-        if (s->active >= CTL_CLIENTS_MAX) {
-            ctl_refuse_now(c, "busy", "сервер занят другими запросами — повторите позже");
+            srv_deny_log(s, who);
+            ctl_refuse_cap(c, "denied", "этому процессу управлять ядром steer нельзя", CTL_DENIED_DRAIN);
             continue;
         }
         struct conn *n = calloc(1, sizeof(*n));
@@ -2476,8 +3410,11 @@ static void srv_accept(struct loop *l, int fd, uint32_t ev, void *arg) {
             continue;
         }
         n->st = C_REQ;
-        n->counted = 1;
-        s->active++;
+        /* Четыре запроса — это ИДУЩИЕ команды. Соединение, которое ещё не прислало строку,
+         * место занимает, пока оно есть; сверх четырёх оно принимается без места и получает его
+         * по строке (conn_parse) — или busy, если это не subscribe: подписчики, которых плагины
+         * поднимают разом, в четыре запроса не входят и не упираются в них. */
+        if (s->active < CTL_CLIENTS_MAX) { n->counted = 1; s->active++; }
         n->next = s->conns;
         s->conns = n;
         loop_timer_set(n->tm, CTL_REQ_MS);
@@ -2566,7 +3503,7 @@ static void srv_jobs_stop(struct ctl_srv *s) {
     int any = 0;
     for (struct conn *c = s->conns; c; c = c->next)
         if (c->job.running) { kill(-c->job.pid, SIGTERM); any = 1; }
-    long dl = loop_now_ms() + 2000;
+    int64_t dl = loop_now_ms() + 2000;
     while (any) {
         any = 0;
         for (struct conn *c = s->conns; c; c = c->next) {
@@ -2590,16 +3527,41 @@ static void srv_jobs_stop(struct ctl_srv *s) {
         if (c->job.running) kill(-c->job.pid, SIGKILL);
 }
 
+/* Файл-просьба «выходишь ради перезапуска» (restart в files/etc/init.d/steer): <каталог
+ * состояния>/restart. Файл, а не сигнал: демон прежнего выпуска, которого перезапускает скрипт
+ * нового пакета, незнакомый сигнал убил бы без уборки, а файл он просто не читает. Просьба
+ * разовая — снимается прочитавшим её и каждым стартом демона. */
+static int srv_restart_mark(int consume) {
+    char p[PATH_MAX];
+    if ((size_t)snprintf(p, sizeof(p), "%s/restart", steer_state_dir()) >= sizeof(p)) return 0;
+    int have = access(p, F_OK) == 0;
+    if (consume) unlink(p);
+    return have;
+}
+
 static void srv_term(struct loop *l, int signo, void *arg) {
     (void)signo;
     struct ctl_srv *s = arg;
     struct stat sb;
     if (s->ino && stat(s->cf.sock, &sb) == 0 && sb.st_ino == s->ino) unlink(s->cf.sock);
     watchd_stop(s->watch);
+    /* Снимаем только таймер. Менеджер в своей группе сам закончит обновление
+     * и запишет срок в state.json. Ждать его нельзя — он сам может вызывать
+     * перезапуск службы. */
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
     /* Детям команд — SIGTERM сразу: гаснут, пока демон по одному гасит помощников. */
     for (struct conn *c = s->conns; c; c = c->next)
         if (c->job.running) kill(-c->job.pid, SIGTERM);
-    supd_stop(s->d.sup);
+    /* Перезапуск службы: набор правил остаётся в ядре, и заворот DNS по-прежнему ведёт к резолверу
+     * — погасить его значило бы оставить клиентов без DNS до нового демона. Остановка (файла
+     * просьбы нет) гасит и его: правила следом снимает `steerd down`. */
+    if (srv_restart_mark(1)) {
+        fprintf(stderr, "steer[info] daemon: перезапуск службы — резолвер оставлен новому демону\n");
+        supd_stop_keep_dnsd(s->d.sup);
+    } else {
+        supd_stop(s->d.sup);
+    }
     srv_jobs_stop(s);
     loop_stop(l, 0);
 }
@@ -2628,13 +3590,57 @@ static int boot_apply(struct ctl_srv *s) {
     c->hup = 1;          /* ответ отдавать некому: conn_reply освобождает соединение */
     c->boot = 1;
     c->st = C_RUN;
+    c->job.po = c->job.pe = -1;
     c->q.cmd = ctl_lookup("reload");
     c->q.cf = &s->cf;
     c->next = s->conns;
     s->conns = c;
     resp_begin(&c->resp, "reload");
+    /* Повтор приходит по таймеру и может застать чужую изменяющую команду — тогда в её очередь. */
+    if (s->lock_owner) {
+        c->st = C_WAIT;
+        struct conn **pp = &s->lockq;
+        while (*pp) pp = &(*pp)->qnext;
+        *pp = c;
+        return 0;
+    }
     conn_exec(c);
     return 0;
+}
+
+/* ---- повтор стартового применения ---------------------------------------------------------------
+ *
+ * Стартовое применение могло не пройти не по вине спеки: nft ещё нечем принять набор (fw4 на
+ * холодной загрузке не поднялся), список докачивается, ядро не дало памяти. Прежде об отказе была
+ * одна строка в журнале, и всё: демон не выходит, respawn procd его не повторяет, а сверка на
+ * проходе сторожа без запомненного применения не работает. После перезагрузки прежнего набора
+ * правил в ядре нет — правила fwmark стоят, а меток, заворота DNS и запрета никто не ставит, и
+ * трафик шёл напрямую до ручного reload.
+ *
+ * Повтор — тем же стартовым применением, с растущей паузой (5 с, вдвое, до 5 минут): пока не
+ * пройдёт, пока движок включён и спека есть. Кто-то применил раньше (apply или reload по сокету
+ * прошли — у демона есть запомненное применение) — повторять нечего. Пауза не сбрасывается от
+ * чужих неудач: спека, которую не принимает ядро, не должна превращаться в компиляцию по кругу. */
+#define BOOT_RETRY_MIN_MS 5000L
+#define BOOT_RETRY_MAX_MS (5 * 60 * 1000L)
+
+static void boot_retry_arm(struct ctl_srv *s) {
+    if (!s->boot_tm) return;
+    s->boot_pause_ms = !s->boot_pause_ms ? BOOT_RETRY_MIN_MS :
+                       s->boot_pause_ms * 2 > BOOT_RETRY_MAX_MS ? BOOT_RETRY_MAX_MS : s->boot_pause_ms * 2;
+    const char *e = getenv("STEER_BOOT_RETRY_MS");          /* шов стенда: пауза первой попытки */
+    if (e && *e && s->boot_try == 0) s->boot_pause_ms = atol(e) > 0 ? atol(e) : s->boot_pause_ms;
+    s->boot_try++;
+    fprintf(stderr, LOG_I "стартовое применение: попытка %d через %ld с\n", s->boot_try + 1,
+            (s->boot_pause_ms + 999) / 1000);
+    loop_timer_set(s->boot_tm, s->boot_pause_ms);
+}
+
+static void boot_retry(struct loop *l, struct loop_timer *t, void *arg) {
+    (void)l; (void)t;
+    struct ctl_srv *s = arg;
+    if (!s->on || !s->d.have || s->rec.valid) { s->boot_try = 0; s->boot_pause_ms = 0; return; }
+    if (boot_apply(s) != 0) boot_retry_arm(s);
 }
 
 /* ---- починка правил выходов (страж правил, rulewd.c) --------------------------------------------
@@ -2701,10 +3707,14 @@ static void srv_restored(void *arg, const char *all, const char *rules, const ch
 
 static void st_repair(struct conn *c) {
     struct ctl_srv *s = c->srv;
-    if (!s->on || !s->d.have || rulewd_missing(s->d.sp, c->tmp, sizeof(c->tmp)) <= 0) {
+    char *miss = NULL;
+    if (!s->on || !s->d.have || rulewd_missing(s->d.sp, &miss) <= 0) {
+        free(miss);
         conn_reply(c);
         return;
     }
+    /* Список выходов — своя строка в куче, а не c->tmp на PATH_MAX: на сотнях выходов он
+     * длиннее пути. av[] её только называет, и job_start копирует аргументы до возврата. */
     char *av[12];
     size_t n = 0;
     av[n++] = s->cf.exe;
@@ -2713,13 +3723,14 @@ static void st_repair(struct conn *c) {
     av[n++] = (char *)s->cf.spec;
     if (s->cf.state_dir) { av[n++] = "--state-dir"; av[n++] = (char *)s->cf.state_dir; }
     av[n++] = "--rule";
-    av[n++] = c->tmp;
+    av[n++] = miss;
     av[n++] = "--masq-ensure";
     av[n] = NULL;
     if (job_start(c, av, 60, CTL_ERR_MAX, CTL_ERR_MAX, repair_done) != 0) {
-        fprintf(stderr, LOG_W "правила выходов (%s): не удалось запустить ядро\n", c->tmp);
+        fprintf(stderr, LOG_W "правила выходов (%s): не удалось запустить ядро\n", miss);
         conn_reply(c);
     }
+    free(miss);
 }
 
 /* Обратный вызов стража: поставить починку в очередь изменяющих команд. Уже ждёт или идёт —
@@ -2836,15 +3847,10 @@ static int srv_lan_budget(struct ctl_srv *s);
  * его не делает. */
 static int srv_table_flushed(struct ctl_srv *s) {
     if (!s->d.have || !ctl_enabled()) return 0;
-    size_t routed = 0;
-    for (size_t i = 0; i < s->d.sp->out_n; i++) {
-        const struct output *o = &s->d.sp->out[i];
-        if (out_has_device(o) && o->mark && o->table) routed++;
-    }
-    if (!routed) return 0;
-    char list[512];
-    int miss = rulewd_missing(s->d.sp, list, sizeof(list));
-    return miss >= 0 && (size_t)miss < routed;
+    /* Прямо: стоит ли правило хоть у одного выхода. Прежде — «не у всех выходов не хватает правила»,
+     * а нехватку у выхода с ПУСТОЙ таблицей rulewd нарочно не считает: после штатного `steer down`
+     * (таблицы опустошены, правила сняты) выходило «правила стоят», и сторож возвращал снятое. */
+    return rulewd_present(s->d.sp) > 0;
 }
 
 static void srv_kcheck(void *arg) {
@@ -2852,17 +3858,29 @@ static void srv_kcheck(void *arg) {
     /* Своя изменяющая команда идёт или ждёт очереди — её замена набора правил ещё не запомнена
      * (или уже в полёте), и расхождение с ней не расхождение. Проход при этом и не начинается
      * (srv_busy), но починка, поставленная прошлым проходом, может ждать в очереди. */
-    if (!s->on || !s->rec.valid || s->lock_owner || s->lockq) return;
+    if (!s->on || s->lock_owner || s->lockq) return;
     for (struct conn *c = s->conns; c; c = c->next)
-        if (c->resync) return;
+        if (c->resync || c->boot) return;
     const char *why = "";
-    int drift = recon_kernel_drift(&s->rec, &why);
+    int drift;
+    if (!s->rec.valid) {
+        /* Запомненного применения нет: стартовое не прошло (или последнее отвергнуто). Раньше
+         * проход на этом молчал. Таблицы в ядре нет, а движок включён, спека есть и правила
+         * выходов стоят — это то же «не то, что должно стоять», что снятая мимо нас таблица ниже:
+         * чинить, в общем счёте починок. Таблица есть (отвергнут новый набор, стоит прежний) —
+         * трогать нечего. */
+        if (!s->d.have || nfd_table_exists(NFD_INET, nft_table()) || !srv_table_flushed(s)) return;
+        why = "ядро steer включено и спека есть, а набора правил в ядре Linux нет";
+        drift = 1;
+    } else {
+        drift = recon_kernel_drift(&s->rec, &why);
+    }
     if (drift == 2 && srv_table_flushed(s)) {
         why = "таблицы ядра steer нет в ядре Linux, а правила выходов стоят — её снял кто-то другой";
         drift = 1;
     }
     if (drift != 1) return;
-    long now = loop_now_ms();
+    int64_t now = loop_now_ms();
     int lan = s->lan_at && s->lan_at >= s->plan_at;
     if (lan && srv_lan_budget(s)) {
         fprintf(stderr, LOG_W "проход сторожа: набор правил в ядре разошёлся с поставленным (%s) "
@@ -2871,14 +3889,14 @@ static void srv_kcheck(void *arg) {
         return;
     }
     /* resync_at[resync_i] — самая старая из последних RESYNC_BURST починок (0 — их было меньше). */
-    long oldest = s->resync_at[s->resync_i];
+    int64_t oldest = s->resync_at[s->resync_i];
     if (oldest && now - oldest < RESYNC_WINDOW_MS) {
         if (s->resync_said != oldest) {
             s->resync_said = oldest;
             fprintf(stderr, LOG_W "проход сторожа: набор правил в ядре разошёлся с поставленным (%s), "
                     "но починок по сверке уже %d за %ld мин — следующая через %ld с\n", why,
                     RESYNC_BURST, RESYNC_WINDOW_MS / 60000L,
-                    (oldest + RESYNC_WINDOW_MS - now + 999) / 1000);
+                    (long)((oldest + RESYNC_WINDOW_MS - now + 999) / 1000));
         }
         return;
     }
@@ -2899,8 +3917,7 @@ static void srv_kcheck(void *arg) {
  * гостевой), и на пачку хватает одной сверки. Сверка уже идёт — ещё одна после неё (lan_again):
  * её план мог собраться до нового устройства.
  *
- * Только если раскладка вообще ставит ingress (NFTC_INGRESS без NFTC_LEGACY; раскладка ещё не
- * известна — сверяем): иначе цепочки нет и возвращать нечего. Пропавшее устройство (up = 0) сверки
+ * Только если раскладка вообще ставит ingress (NFTC_INGRESS; раскладка ещё не известна — сверяем): иначе цепочки нет и возвращать нечего. Пропавшее устройство (up = 0) сверки
  * не зовёт: вешать цепочку не на что, а пересчитать набор без него успеет сверка по появлению — или
  * проход, если устройство ушло насовсем.
  *
@@ -2921,7 +3938,7 @@ static int srv_resync_pending(const struct ctl_srv *s) {
 /* Ещё одна сверка по устройствам раздачи в окне: 1 — можно (и посчитана), 0 — предел, строка в
  * журнал одна на окно. */
 static int srv_lan_budget(struct ctl_srv *s) {
-    long now = loop_now_ms();
+    int64_t now = loop_now_ms();
     if (!s->lan_win || now - s->lan_win >= RESYNC_WINDOW_MS) { s->lan_win = now; s->lan_n = 0; }
     if (s->lan_n >= LAN_RESYNC_BURST) {
         if (s->lan_said != s->lan_win) {
@@ -2951,7 +3968,7 @@ static void srv_lan(void *arg, const char *dev, int up) {
     (void)dev;
     if (!s->on || !s->d.have || !s->lan_tm) return;
     int nftc = s->rec.nftc;
-    if (nftc >= 0 && (!(nftc & NFTC_INGRESS) || (nftc & NFTC_LEGACY))) return;
+    if (nftc >= 0 && !(nftc & NFTC_INGRESS)) return;
     /* И пропажа, и появление объясняют расхождение, которое найдёт проход (srv_kcheck). */
     s->lan_at = loop_now_ms();
     if (!up) return;
@@ -2970,19 +3987,18 @@ void ctl_usage_flags(FILE *out) {
           "  --spec ФАЙЛ         daemon: спека, которую читают и заменяют команды\n"
           "                      (по умолчанию %s)\n"
           "  --state-dir КАТАЛОГ daemon: каталог состояния (по умолчанию %s)\n"
-          "  --allow-uid N       daemon: пускать и этот uid (до восьми раз); root и system\n"
+          "  --allow-uid N       daemon: пускать и этот uid (сколько угодно раз); root и system\n"
           "                      пускаются всегда\n"
           "  --allow-domain ИМЯ  daemon: пускать процессы этого домена SELinux у владельца\n"
           "                      устройства (по умолчанию splify2_app на платформе Android;\n"
           "                      пустое значение — не пускать по домену)\n"
           "  --lists-dir КАТАЛОГ daemon: куда put-file кладёт файлы списков\n"
           "                      (по умолчанию %s)\n"
-          "  --watch             daemon: сторожить выходы самому (вместо failover --loop;\n"
-          "                      оба сразу не запускать)\n"
+          "  --watch             daemon: сторожить выходы самому\n"
           "  --watch-period СЕК  daemon: период прохода сторожа в тишине (по умолчанию 60)\n"
           "  --supervise         daemon: держать помощников выходов и резолвер самому (вместо\n"
           "                      procd или steer supervise; оба сразу не запускать)\n"
-          "  --dnsd-flag ФЛАГ    daemon: передать резолверу ещё и этот флаг (до восьми раз)\n"
+          "  --dnsd-flag ФЛАГ    daemon: передать резолверу ещё и этот флаг (сколько угодно раз)\n"
           "  --apply             daemon: применить спеку при старте (сверкой, как reload)\n",
           p->ctl_sock, p->spec_path, p->state_dir, p->lists_dir);
 }
@@ -3029,6 +4045,20 @@ static int ctl_listen(const struct ctl_conf *cf, ino_t *ino) {
     return s;
 }
 
+/* Only signal our unreaped, hello-authenticated child. The helper reconciles
+ * its own path; address lifetimes and unrelated interfaces are not epochs. */
+static void queue_path_changed(void *arg) {
+    struct steerd *d = arg;
+    if (!d->have || !d->sup) return;
+    for (size_t i = 0; i < d->sp->out_n; i++) {
+        const struct output *o = &d->sp->out[i];
+        const struct plugin_kind *k = out_plugin_kind(o);
+        if (!k || !k->queue.original) continue;
+        const struct helper *h = supd_owner(d, k->owner->id, o->name);
+        if (h) kill(h->pid, SIGUSR1);
+    }
+}
+
 int ctl_serve_main(int argc, char **argv) {
     static struct ctl_srv S;
     struct ctl_conf *cf = &S.cf;
@@ -3038,6 +4068,13 @@ int ctl_serve_main(int argc, char **argv) {
     cf->spec = plat_spec_default();
     cf->lists_dir = plat()->lists_dir;
     cf->allow_domain = plat()->ctl_allow_domain;
+    /* Дескрипторы: каждый подписчик и каждый запрос — по одному, а плагинов и подписчиков
+     * не ограничено. Мягкий предел поднимается до жёсткого — права для этого не нужны. */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+        rl.rlim_cur = rl.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
     for (int i = 0; i < argc; i++) {
         const char *f = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -3055,7 +4092,9 @@ int ctl_serve_main(int argc, char **argv) {
                 char *e = NULL;
                 unsigned long u = strtoul(v, &e, 10);
                 if (!*v || *e || u > 0xfffffffful) ctl_bad_flag("daemon", "--allow-uid: нужно число", v);
-                if (cf->allow_uid_n >= CTL_ALLOW_UIDS) ctl_bad_flag("daemon", "--allow-uid больше восьми раз", NULL);
+                uid_t *nu = realloc(cf->allow_uid, ((size_t)cf->allow_uid_n + 1) * sizeof(*nu));
+                if (!nu) ctl_bad_flag("daemon", "нет памяти", NULL);
+                cf->allow_uid = nu;
                 cf->allow_uid[cf->allow_uid_n++] = (uid_t)u;
             }
             continue;
@@ -3066,8 +4105,12 @@ int ctl_serve_main(int argc, char **argv) {
         if (!strcmp(f, "--dnsd-flag")) {
             if (!v) ctl_bad_flag("daemon", "у флага нет значения", f);
             i++;
-            if (cf->dnsd_flag_n >= 8) ctl_bad_flag("daemon", "--dnsd-flag больше восьми раз", NULL);
+            /* Место и под закрывающий NULL. */
+            const char **nf = realloc(cf->dnsd_flags, ((size_t)cf->dnsd_flag_n + 2) * sizeof(*nf));
+            if (!nf) ctl_bad_flag("daemon", "нет памяти", NULL);
+            cf->dnsd_flags = nf;
             cf->dnsd_flags[cf->dnsd_flag_n++] = v;
+            cf->dnsd_flags[cf->dnsd_flag_n] = NULL;
             continue;
         }
         if (!strcmp(f, "--watch-period")) {
@@ -3094,6 +4137,7 @@ int ctl_serve_main(int argc, char **argv) {
      * игнорируется ещё и ради записи, которую делает код в процессе. Детям он возвращается
      * (loop_child_reset). */
     signal(SIGPIPE, SIG_IGN);
+    srv_restart_mark(1);         /* просьба адресована прежнему демону; этому её пришлют заново */
     S.l = loop_new();
     if (!S.l) { fprintf(stderr, LOG_W "цикл событий: %s\n", strerror(errno)); return 1; }
     S.lfd = ctl_listen(cf, &S.ino);
@@ -3108,7 +4152,12 @@ int ctl_serve_main(int argc, char **argv) {
     /* Спека не прочиталась — демон всё равно работает: apply через сокет её и исправляет, а
      * status до тех пор отвечает тем же отказом, что подкоманда. */
     if (steerd_load(&S.d) != 0) fprintf(stderr, LOG_W "спека не прочитана: %s\n", S.d.err);
+    S.d.owner_gate=phase_gate;S.d.owner_gate_arg=&S;
+    S.lease_fd = -1;
+    S.lease_tm = loop_timer_new(S.l, lease_tick, &S);
+    if (!S.lease_tm) return 1;
     S.accept_tm = loop_timer_new(S.l, srv_accept_resume, &S);
+    S.boot_tm = loop_timer_new(S.l, boot_retry, &S);
     if (!S.accept_tm || loop_fd_add(S.l, S.lfd, EPOLLIN, srv_accept, &S) != 0) {
         fprintf(stderr, LOG_W "цикл событий: %s\n", strerror(errno));
         return 1;
@@ -3116,6 +4165,11 @@ int ctl_serve_main(int argc, char **argv) {
     loop_signal(S.l, SIGTERM, srv_term, &S);
     loop_signal(S.l, SIGINT, srv_term, &S);
     loop_signal(S.l, SIGHUP, srv_hup, &S);
+    int rnd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (rnd >= 0) {
+        if (read(rnd, &S.owner_epoch, sizeof S.owner_epoch) != sizeof S.owner_epoch) S.owner_epoch = 0;
+        close(rnd);
+    }
     S.on = ctl_enabled();
     if (cf->watch) {
         struct watchd_conf wc = { cf->watch_period ? cf->watch_period : 60, ctl_enabled,
@@ -3135,13 +4189,20 @@ int ctl_serve_main(int argc, char **argv) {
         struct supd_conf sc = { ctl_enabled, cf->dnsd_flags };
         if (!supd_start(&S.d, &sc)) { fprintf(stderr, LOG_W "супервизор: нет памяти\n"); return 1; }
     }
+    /* .so-плагины (steer-abi): после супервизора, чтобы host_v1 видел и спеку, и сторожа, и помощников. */
+    plugso_boot(&S.d);
+    plugauto_start(&S);
+    if (wandev_start(S.l, queue_path_changed, &S.d) != 0)
+        fprintf(stderr, LOG_W "события маршрутов недоступны — @wan_dev обновляется только при apply\n");
     fprintf(stderr, LOG_I "слушаю %s%s%s\n", cf->sock, cf->watch ? ", сторожу выходы" : "",
             cf->supervise ? ", держу помощников" : "");
     if (cf->apply) {
         if (!S.d.have) fprintf(stderr, LOG_W "спеки нет — применять при старте нечего\n");
         else if (boot_apply(&S) != 0) watchd_release(S.watch);
     }
-    return loop_run(S.l);
+    int rc = loop_run(S.l);
+    plugso_fini_all();
+    return rc;
 }
 
 /* ---- клиент ------------------------------------------------------------------------------------ */
@@ -3166,6 +4227,8 @@ int ctl_client_main(int argc, char **argv) {
     if (i >= argc) ctl_bad_flag("ctl", "нужна команда", NULL);
     struct cbuf req = {0}, body = {0};
     const struct ctl_cmd *cmd = ctl_lookup(argv[i]);
+    static struct ctl_cmd pk;
+    if (!cmd && plugin_ctl_cmd(argv[i], &pk) == 0) cmd = &pk;      /* команда плагина: тело — по её манифесту */
     int words = argc, from_fd = 0;
     if (cmd && cmd->body && !strcmp(cmd->name, "put-file")) {
         if (argc - i != 3) ctl_bad_flag("ctl", "put-file: нужны имя и файл (или «-»)", NULL);
@@ -3186,7 +4249,14 @@ int ctl_client_main(int argc, char **argv) {
         /* Предел клиента — с запасом выше предела сервера: слишком большое тело должен
          * отвергнуть сервер (too-large), а клиент — только не съесть всю память. */
         body.max = 4 * (size_t)CTL_FILE_MAX;
-        while ((m = read(from_fd, buf, sizeof(buf))) > 0) cb_put(&body, buf, (size_t)m);
+        for (;;) {
+            m = read(from_fd, buf, sizeof(buf));
+            if (m < 0 && errno == EINTR) continue;
+            if (m < 0) ctl_bad_flag("ctl", "не прочитать тело запроса", strerror(errno));
+            if (!m) break;
+            cb_put(&body, buf, (size_t)m);
+            if (body.trunc) break;
+        }
         if (from_fd > 0) close(from_fd);
         if (body.trunc) ctl_bad_flag("ctl", "тело больше 64 МиБ — такое сервер не примет", NULL);
         cb_fmt(&req, " %zu", body.n);
@@ -3232,3 +4302,52 @@ int ctl_client_main(int argc, char **argv) {
     return ok ? 0 : 1;
 }
 
+#ifdef STEER_WATCH_FIXTURE
+pid_t ctl_fixture_auto(struct loop *l, const char *exe) {
+    struct ctl_srv s = {.l = l};
+    snprintf(s.cf.exe, sizeof(s.cf.exe), "%s", exe);
+    g_plugauto_tm = loop_timer_new(l, plugauto_fire, &s);
+    plugauto_fire(l, g_plugauto_tm, &s);
+    pid_t pid = g_plugauto_pid;
+    if (pid) srv_term(l, SIGTERM, &s);
+    g_plugauto_pid = 0;
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
+    return pid;
+}
+
+void ctl_fixture_auto_restart(struct loop *l) {
+    struct ctl_srv s = {.l = l};
+    plugauto_start(&s);
+    loop_timer_free(g_plugauto_tm);
+    g_plugauto_tm = NULL;
+}
+
+void ctl_fixture_status(struct spec *sp) {
+    struct spec view = {0};
+    struct ctl_srv s = { .d = { .have = 1, .sp = sp, .view = &view } };
+    struct conn c = { .srv = &s };
+    mem_status(&c, &c.resp);
+    free(c.resp.p);
+}
+
+/* Сверка и постановка ребёнка под надзор без обращения к таблицам хоста. */
+static void fixture_done(struct conn *c, int code) { c->rcode = code; }
+int ctl_fixture_commit(struct loop *l, struct watchd *w, struct recon_plan *p) {
+    struct ctl_srv s = { .l = l, .watch = w };
+    struct conn c = { .srv = &s, .plan = *p, .watch = 1 };
+    strcpy(s.cf.exe, "/bin/true");
+    s.cf.spec = "fixture";
+    recon_init(&s.rec);
+    commit_start(&c, fixture_done, 0);
+    if (c.job.running) {
+        while (waitpid(c.job.pid, NULL, 0) < 0 && errno == EINTR) {}
+        job_close_pipe(&c, &c.job.po);
+        job_close_pipe(&c, &c.job.pe);
+    }
+    loop_timer_free(c.job.tm);
+    free(c.perr.p);
+    recon_diff_free(&c.diff);
+    return c.rcode;
+}
+#endif

@@ -1,18 +1,22 @@
 #pragma once
 #include "dialer.h"
+#include <stdatomic.h>
 #include <arpa/inet.h>
 #include <string.h>
 /* Mechanical v4/v6 DNS-port rewrite namespace only. Host's ORIGINAL tuple +
  * actual kernel UID decision is still mandatory; an alias is not authority. */
 static inline int host_dns_control_rewrite(const struct flow_key *key){
     if(key->dport!=5353||(key->proto!=6&&key->proto!=17))return 0;
-    if(!flow_is6(key))return (ntohl(key->dst)&0xfffffc00u)==0x0a590400u;
+    if(!key->v6)return (ntohl(key->dst)&0xfffffc00u)==0x0a590400u;
     static const uint8_t prefix[14]={0xfd,0xfe,0xdc,0xba,0x98,0x76,0xdd,0x53,0,0,0,0,0,0};
     return memcmp(key->dst6,prefix,sizeof(prefix))==0;
 }
 /* Android-only routing adapter; no changes to upstream protocol dialers. */
 struct host_router {
     struct dialer inner;
+    atomic_bool stop;
+    atomic_uint_fast64_t tx, rx, blocked;
+    int (*protect)(void *host,int fd);
     void *host;
     /* Host-order IPv4. High word: 1 proxy, 2 direct, 3 deny; low word: real IP. */
     uint64_t (*route)(void *host, uint32_t ip);
@@ -29,5 +33,6 @@ struct host_router {
     uint32_t upstream_dns;
     unsigned dns_port;
 };
-extern const struct dialer_ops host_dialer;
+/* Install once, before stack_run_fd starts its workers. */
+struct dialer host_routed_dialer(struct host_router *router);
 int host_route_filter(void *ctx,const struct flow_key *key,int udp);

@@ -10,10 +10,9 @@
  * vless_probe() ниже и есть единственная честная проверка узла, и именно её использует
  * сторож вместо пинга.
  *
- * Установление соединения (TCP по всем адресам, security, транспорты grpc и xhttp) жило здесь
- * же до шага 2 выпуска 1.10 и переехало в proto/transport: от VLESS в нём не зависело ничего,
- * а следующему протоколу поверх тех же транспортов оно нужно то же самое. Здесь осталось то,
- * что знает про VLESS: узел подписки как параметры транспорта и проверка узла запросом VLESS.
+ * Установление соединения (TCP по всем адресам, security, транспорты) — в proto/transport: от
+ * VLESS в нём не зависит ничего. Здесь то, что знает про VLESS: узел подписки как параметры
+ * транспорта и проверка узла запросом VLESS.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -49,8 +48,8 @@ static int64_t now_ms(void) {
  * признали и мы разговариваем с настоящим сайтом: соединение при этом рабочее, страница
  * откроется, и без этой проверки узел выглядел бы полностью здоровым.
  *
- * Обращаемся к чужому адресу и ждём хоть какой-то ответ: цель не проверить интернет, а
- * получить от СЕРВЕРА подтверждение, что он понял запрос VLESS. Побочно это и есть
+ * Обращаемся к чужому адресу и ждём хоть какой-то ответ: признания запроса сервером мало:
+ * за заголовком должны прийти данные от цели. Побочно это и есть
  * измерение задержки — тот же путь, по которому пойдёт настоящий трафик. */
 
 /* КУДА ПРОСИТЬСЯ — ДВА АДРЕСА, А НЕ ОДИН, И ЭТО НЕ ПЕРЕСТРАХОВКА.
@@ -79,39 +78,81 @@ static const struct probe_target PROBE_TARGETS[] = {
     { { 8, 8, 8, 8 }, "8.8.8.8" },
 };
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
-                      const struct probe_target *tg, int *connected);
+                      const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg);
 
 int vless_probe(const struct vless_node *node, int timeout_s, char *why, size_t why_n) {
     return vless_probe_timed(node, timeout_s, why, why_n, NULL, NULL);
 }
 
-int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
-                      int *handshake_ms, int *ttfb_ms) {
+static int probe_targets(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
+                         int *handshake_ms, int *ttfb_ms, int *target_miss,
+                         int (*cancel)(void *), void *cancel_arg) {
     int rc = TR_EIO;
+    *target_miss = 0;
     for (size_t i = 0; i < sizeof(PROBE_TARGETS) / sizeof(PROBE_TARGETS[0]); i++) {
+        if (cancel && cancel(cancel_arg)) {
+            snprintf(why, why_n, "путь к узлу изменился");
+            return TR_EIO;
+        }
         int connected = 0;
-        rc = probe_once(node, timeout_s, why, why_n, handshake_ms, ttfb_ms,
-                        &PROBE_TARGETS[i], &connected);
-        if (rc == 0) return 0;
-        /* До сервера не дошли, либо он нас не признал — цель ни при чём. */
-        if (!connected || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID)
+        rc = probe_once(node, timeout_s, connect_s, why, why_n, handshake_ms, ttfb_ms,
+                        &PROBE_TARGETS[i], &connected, cancel, cancel_arg);
+        if (rc == 0 || rc == VLESS_CONN_EREJECTED || rc == VLESS_CONN_EBADUUID || rc == TR_EVENCAUTH) {
+            *target_miss = 0;
             return rc;
+        }
+        /* Вторая попытка не отменяет состоявшийся транспорт первой. Для
+         * plaintext один TCP connect не доказывает UUID, но и молчание цели
+         * не доказывает отказ узла. Явный отказ выше остаётся ошибкой. */
+        if (!connected) return rc;
+        *target_miss = 1;
     }
     return rc;
 }
 
-static int probe_once(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+int vless_probe_timed(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                      int *handshake_ms, int *ttfb_ms) {
+    int miss;
+    return probe_targets(node, timeout_s, timeout_s, why, why_n, handshake_ms, ttfb_ms, &miss, NULL, NULL);
+}
+
+int vless_probe_health(const struct vless_node *node, int timeout_s, char *why, size_t why_n,
+                       int (*cancel)(void *), void *cancel_arg) {
+    int miss;
+    int rc = probe_targets(node, timeout_s, timeout_s, why, why_n, NULL, NULL, &miss, cancel, cancel_arg);
+    if (miss) {
+        snprintf(why, why_n, "транспорт отвечает, проверочные цели не подтверждены");
+        return 1;
+    }
+    /* Закрытие ДО готового транспорта — отказ узла. EOF/RST после запроса к
+     * цели попадает в miss и ничего не доказывает о доступности узла. */
+    switch (rc) {
+    case TR_EREFUSED: case TLS13_ECLOSED: case TR_ECLOSED:
+    case TR_ENOH1: case TR_ENOH2: case TR_EUPSTATUS: case TR_ENOUPGRADE: case TR_EWSACCEPT:
+    case VLESS_CONN_EREJECTED: case TR_EVENCAUTH:
+        return VLESS_PROBE_REFUSED;
+    default:
+        return rc;
+    }
+}
+
+int vless_probe_recover(const struct vless_node *node, char *why, size_t why_n) {
+    int miss;
+    return probe_targets(node, 8, 1, why, why_n, NULL, NULL, &miss, NULL, NULL);
+}
+
+static int probe_once(const struct vless_node *node, int timeout_s, int connect_s, char *why, size_t why_n,
                       int *handshake_ms, int *ttfb_ms,
-                      const struct probe_target *tg, int *connected) {
+                      const struct probe_target *tg, int *connected, int (*cancel)(void *), void *cancel_arg) {
     if (handshake_ms) *handshake_ms = -1;
     if (ttfb_ms) *ttfb_ms = -1;
     *connected = 0;
 
     struct transport c;
     int64_t t0 = now_ms();
-    int rc = vless_connect(node, &c, timeout_s);
+    int rc = vless_connect(node, &c, connect_s);
     if (rc) {
         snprintf(why, why_n, "%s", vless_strerror(rc));
         return rc;
@@ -126,9 +167,11 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
         return VLESS_CONN_EBADUUID;
     }
 
-    unsigned char req[512];
+    /* Сначала собираем запрос, после отправки используем тот же буфер
+     * для ответа. Размер задаёт транспорт: HTTP/2 отдаёт целую запись TLS. */
+    static __thread unsigned char buf[VLESS_MIN_RECV_CAP];
     size_t req_n = vless_build_request(uuid, VLESS_CMD_TCP, NULL, tg->ip, 80,
-                                       node->flow, req, sizeof(req));
+                                       node->flow, buf, sizeof buf);
     if (!req_n) { transport_close(&c); snprintf(why, why_n, "заголовок не собрался"); return TR_EIO; }
 
     /* Минимальный HTTP-запрос вместе с заголовком: сервер не отвечает, пока не получит
@@ -136,14 +179,10 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
     char http[128];
     int http_n = snprintf(http, sizeof(http),
                           "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", tg->host);
-    /* Сколько данных реально уехало за заголовком. Отдельной переменной, а не sizeof:
-     * ниже Vision вычитает ровно это число, чтобы отделить заголовок VLESS от данных, и
-     * при не влезшем запросе прежняя формула вычла бы длину того, чего в буфере нет. */
-    size_t http_used = 0;
-    if (http_n > 0 && req_n + (size_t)http_n <= sizeof(req)) {
-        memcpy(req + req_n, http, (size_t)http_n);
-        req_n += (size_t)http_n;
-        http_used = (size_t)http_n;
+    if (http_n <= 0 || (size_t)http_n >= sizeof http || (size_t)http_n > sizeof buf - req_n) {
+        transport_close(&c);
+        snprintf(why, why_n, "запрос HTTP не собрался");
+        return TR_EIO;
     }
 
     /* Заголовок VLESS и данные с Vision — РАЗНЫЕ вещи, и порядок здесь не произволен.
@@ -157,33 +196,23 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
      * совпадал), брал следующие 5 байт как команду и длины — а там была версия VLESS и
      * начало UUID из заголовка. Длины выходили бессмысленные, и сервер закрывал
      * соединение: read возвращал -11, то есть выглядело как отказ по ключу. */
+    struct vision vis;
     if (node->flow[0]) {
-        struct vision vis;
-        vless_uuid_parse(node->uuid, uuid);
         vision_init(&vis, uuid);
-        static __thread unsigned char framed[8192];
-        /* Заголовок VLESS занимает первые header_n байт req — остальное это HTTP-данные. */
-        size_t header_n = req_n - http_used;
-        size_t fn = vision_wrap(&vis, req + header_n, req_n - header_n,
-                                framed, sizeof(framed));
+        size_t fn = vision_wrap(&vis, (const unsigned char *)http, (size_t)http_n,
+                                buf + req_n, sizeof buf - req_n);
         if (!fn) { transport_close(&c); snprintf(why, why_n, "кадр Vision не собрался"); return TR_EIO; }
-        /* Одной записью: заголовок и кадр должны уехать вместе, иначе их разделение по
-         * записям само становится признаком. */
-        static __thread unsigned char together[8704];
-        if (header_n + fn > sizeof(together)) { transport_close(&c); snprintf(why, why_n, "не влезло"); return TR_EIO; }
-        memcpy(together, req, header_n);
-        memcpy(together + header_n, framed, fn);
-        rc = transport_write(&c, together, header_n + fn);
+        req_n += fn;
     } else {
-        rc = transport_write(&c, req, req_n);
+        memcpy(buf + req_n, http, (size_t)http_n);
+        req_n += (size_t)http_n;
     }
+    rc = transport_write(&c, buf, req_n);
     if (rc) { transport_close(&c); snprintf(why, why_n, "запрос не ушёл: %s", vless_strerror(rc)); return rc; }
     int64_t t_sent = now_ms();
 
-    /* Буфер по мерке транспорта, а не «с запасом»: поверх HTTP/2 за один раз приезжает до
-     * целой записи TLS, и меньший буфер дал бы ошибку на совершенно законном кадре. */
-    static __thread unsigned char buf[VLESS_MIN_RECV_CAP];
-    size_t got = 0;
+    struct vless_response_stream response = {0};
+    size_t received = 0;
     /* Ждём данных ПО ЧАСАМ, а не заданным числом попыток.
      *
      * Ноль байт от чтения означает «пока нечего», и причин тому две: служебный кадр
@@ -200,40 +229,47 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
      * нашего кадра Vision, и отправленный нам ответ.
      *
      * Ждём на сокете, а не в холостом цикле: иначе это те же микросекунды, только дороже. */
-    int64_t rx_deadline = now_ms() + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
-    for (;;) {
+    int64_t rx_deadline = t_sent + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000;
+    int pr = VLESS_EAGAIN;
+    while (now_ms() < rx_deadline && !(cancel && cancel(cancel_arg))) {
+        size_t got;
         rc = transport_read(&c, buf, sizeof(buf), &got);
-        if (rc) { transport_close(&c); snprintf(why, why_n, "ответа нет: %s", vless_strerror(rc)); return rc; }
-        if (got) break;
-        if (now_ms() >= rx_deadline) break;
-        struct pollfd pw = { .fd = transport_fd(&c), .events = POLLIN, .revents = 0 };
-        poll(&pw, 1, 200);
-    }
-    if (!got) { transport_close(&c); snprintf(why, why_n, "сервер не прислал данных"); return TR_EIO; }
-    /* Первый байт пришёл. Замер сделан ДО разбора ответа: разбор ничего не ждёт, а
-     * включать его в задержку значило бы мерить свою же работу. */
-    if (ttfb_ms) *ttfb_ms = (int)(now_ms() - t_sent);
-
-    /* Ответ Vision тоже в кадрах, и первым в них идёт заголовок VLESS. Разворачиваем
-     * до разбора: иначе version-байт читался бы из поля команды кадра. */
-    const unsigned char *body = buf;
-    size_t body_n = got;
-    if (node->flow[0]) {
-        struct vision rv;
-        memset(&rv, 0, sizeof(rv));
-        size_t used = 0;
-        const unsigned char *pl = NULL;
-        size_t pl_n = 0;
-        if (vision_unwrap(&rv, buf, got, &used, &pl, &pl_n) == 0 && pl) {
-            body = pl;
-            body_n = pl_n;
+        if (rc) break;
+        if (got) {
+            /* TTFB — первый байт, даже если остальной заголовок придёт позже.
+             * Заголовок идёт до данных Vision и может пересекать границы чтений. */
+            if (!received && ttfb_ms) *ttfb_ms = (int)(now_ms() - t_sent);
+            received += got;
+            size_t skip;
+            pr = vless_response_feed(&response, buf, got, &skip);
+            if (pr == VLESS_EPROTO) break;
+            /* Заголовок подтверждает только VLESS-сервер, но не соединение с целью.
+             * У Vision и служебный кадр без полезных байтов ещё не ответ цели. */
+            if (pr == 0 && skip < got) {
+                if (!node->flow[0]) break;
+                size_t payload_n = 0;
+                while (skip < got) {
+                    const unsigned char *payload;
+                    size_t used;
+                    int vr = vision_unwrap(&vis, buf + skip, got - skip, &used, &payload, &payload_n);
+                    if (vr < 0) { rc = TR_EIO; break; }
+                    if (payload_n || !used) break;
+                    skip += used;
+                }
+                if (rc || payload_n) break;
+            }
+            pr = VLESS_EAGAIN;
+            continue;
         }
+        if (transport_has_data(&c)) continue;
+        int64_t left = rx_deadline - now_ms();
+        if (left <= 0) break;
+        struct pollfd pw = { .fd = transport_fd(&c), .events = POLLIN, .revents = 0 };
+        poll(&pw, 1, left < 200 ? (int)left : 200);
     }
-
-    size_t skip = 0;
-    int pr = vless_parse_response(body, body_n, &skip);
     transport_close(&c);
-
+    if (rc) { snprintf(why, why_n, "ответа нет: %s", vless_strerror(rc)); return rc; }
+    if (!received) { snprintf(why, why_n, "сервер не прислал данных"); return TR_EIO; }
     if (pr == VLESS_EPROTO) {
         /* Вот он, тихий отказ Reality. Говорим прямо, потому что иначе это неотличимо
          * от рабочего узла: TLS установлен, ответ пришёл, но он от чужого сайта. */
@@ -243,10 +279,11 @@ static int probe_once(const struct vless_node *node, int timeout_s, char *why, s
         return VLESS_CONN_EREJECTED;
     }
     if (pr == VLESS_EAGAIN) {
-        snprintf(why, why_n, "ответ слишком короткий (%zu байт)", got);
+        if (response.done) snprintf(why, why_n, "заголовок VLESS получен, данных от цели нет");
+        else snprintf(why, why_n, "ответ слишком короткий (%zu байт)", received);
         return TR_EIO;
     }
-    snprintf(why, why_n, "ok, ответ VLESS (%zu байт)", got);
+    snprintf(why, why_n, "ok, ответ VLESS (%zu байт)", received);
     return 0;
 }
 

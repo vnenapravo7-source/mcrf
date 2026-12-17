@@ -24,23 +24,7 @@ const char *px_proto_name(enum px_proto p) {
     return "";
 }
 
-enum px_proto px_proto_by_name(const char *s) {
-    if (!strcmp(s, "trojan")) return PX_TROJAN;
-    if (!strcmp(s, "shadowsocks") || !strcmp(s, "ss")) return PX_SS;
-    if (!strcmp(s, "socks")) return PX_SOCKS;
-    if (!strcmp(s, "http")) return PX_HTTP;
-    if (!strcmp(s, "vmess")) return PX_VMESS;
-    return 0;
-}
-
 /* ---- мелочи ---------------------------------------------------------------------------------- */
-
-static int hexv(int c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    c |= 32;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
 
 /* Разобрать host[:port] (host — имя, IPv4 или [IPv6]) в узел; порт обязателен и в 1..65535. 0 —
  * ок, -1 — нет. */
@@ -54,16 +38,17 @@ static int set_hostport(struct vless_node *n, const char *s, size_t len) {
         char *rb = strchr(buf, ']');
         if (!rb || rb[1] != ':') return -1;
         *rb = '\0';
-        sl_set_field(n->host, sizeof(n->host), buf + 1, strlen(buf + 1));
+        SL_SET(n, host, buf + 1, strlen(buf + 1));
+        sl_host_zone_decode(n->host);
         colon = rb + 1;
     } else {
         colon = strrchr(buf, ':');
         if (!colon) return -1;
         *colon = '\0';
-        sl_set_field(n->host, sizeof(n->host), buf, strlen(buf));
+        SL_SET(n, host, buf, strlen(buf));
     }
     n->port = sl_port_of(colon + 1);
-    return (n->host[0] && n->port) ? 0 : -1;
+    return (n->host[0] && n->port && !n->trunc_what) ? 0 : -1;
 }
 
 /* Разобрать параметры запроса (?a=b&c=d) ссылки: поля транспорта/безопасности (sl_link_param) плюс
@@ -90,13 +75,29 @@ static const char *parse_query(struct px_node *n, const char *q, const char *end
 }
 
 /* userinfo (до '@') процентно-раскодированным в dst. secret — начало userinfo, secret_n — длина. */
-static void set_secret(char *dst, size_t cap, const char *s, size_t n) {
+static int set_secret(char *dst, size_t cap, const char *s, size_t n) {
     char tmp[PX_PASS_MAX * 3];
-    if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+    if (n >= sizeof(tmp)) return -1;
     memcpy(tmp, s, n);
     tmp[n] = '\0';
     sl_pct_decode(tmp);
+    if (strlen(tmp) >= cap) return -1;     /* не влезло: обрезанный пароль не пустит, а причины не даст */
     sl_set_field(dst, cap, tmp, strlen(tmp));
+    return 0;
+}
+
+/* user[:pass] (уже раскодированное) в user/pass узла. -1 — не влезло в поле: обрезать нельзя,
+ * узел с чужим паролем только выглядит исправным. */
+static int set_userpass(struct px_node *n, char *ui) {
+    char *colon = strchr(ui, ':');
+    if (colon) {
+        *colon = '\0';
+        if (strlen(colon + 1) >= sizeof(n->pass)) return -1;
+        snprintf(n->pass, sizeof(n->pass), "%s", colon + 1);
+    }
+    if (strlen(ui) >= sizeof(n->user)) return -1;
+    snprintf(n->user, sizeof(n->user), "%s", ui);
+    return 0;
 }
 
 /* ---- trojan ---------------------------------------------------------------------------------- */
@@ -109,9 +110,13 @@ static int trojan_parse(const char *url, struct px_node *n) {
     int rc = sl_link_parse(url, "trojan://", &n->vn, NULL, &secret, &secret_n);
     if (rc) return rc;
     n->proto = PX_TROJAN;
-    set_secret(n->pass, sizeof(n->pass), secret, secret_n);
+    int too_long = set_secret(n->pass, sizeof(n->pass), secret, secret_n);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
     if (sl_link_usable_pre(&n->vn)) { goto skip; }
+    if (too_long) {
+        snprintf(n->vn.skip_reason, sizeof(n->vn.skip_reason), "пароль trojan длиннее %d байт", PX_PASS_MAX - 1);
+        goto skip;
+    }
     if (!n->pass[0]) { snprintf(n->vn.skip_reason, sizeof(n->vn.skip_reason), "trojan без пароля"); goto skip; }
     /* trojan не бывает голым (security=none): это TLS или Reality с паролем вместо UUID. */
     if (!strcmp(n->vn.security, "none")) {
@@ -181,6 +186,7 @@ static int ss_parse(const char *url, struct px_node *n) {
     const char *at = memchr(p, '@', (size_t)(body_end - p));
 
     char method[64] = "", pass[PX_PASS_MAX] = "";
+    int pass_long = 0;
     const char *hp;                      /* host:port */
     if (at) {
         /* SIP002: userinfo@host:port. userinfo — base64url(method:pass) или method:pass
@@ -194,7 +200,8 @@ static int ss_parse(const char *url, struct px_node *n) {
             /* чистый base64 от "method:pass" */
             char dec[PX_PASS_MAX * 2];
             size_t dn = b64_decode(ui, ulen, dec, sizeof(dec));
-            dec[dn < sizeof(dec) ? dn : sizeof(dec) - 1] = '\0';
+            if (dn >= sizeof(dec) || memchr(dec, 0, dn)) return -1;
+            dec[dn] = '\0';
             memcpy(ui, dec, strlen(dec) + 1);
         } else {
             sl_pct_decode(ui);
@@ -202,24 +209,28 @@ static int ss_parse(const char *url, struct px_node *n) {
         char *colon = strchr(ui, ':');
         if (!colon) return -1;
         *colon = '\0';
-        snprintf(method, sizeof(method), "%s", ui);
-        snprintf(pass, sizeof(pass), "%s", colon + 1);
+        snprintf(method, sizeof(method), "%.63s", ui);
+        if (strlen(colon + 1) >= sizeof(pass)) pass_long = 1;
+        else strcpy(pass, colon + 1);
         hp = at + 1;
     } else {
         /* Старая форма: ss://base64(method:pass@host:port). */
         char dec[PX_PASS_MAX * 3];
         size_t dn = b64_decode(p, (size_t)(body_end - p), dec, sizeof(dec));
-        dec[dn < sizeof(dec) ? dn : sizeof(dec) - 1] = '\0';
+        if (dn >= sizeof(dec) || memchr(dec, 0, dn)) return -1;
+        dec[dn] = '\0';
         char *a2 = strrchr(dec, '@');    /* «@» бывает в пароле, в хосте — нет */
         char *colon = strchr(dec, ':');
         if (!a2 || !colon || colon > a2) return -1;
         *colon = '\0';
         *a2 = '\0';
-        snprintf(method, sizeof(method), "%s", dec);
-        snprintf(pass, sizeof(pass), "%s", colon + 1);
+        snprintf(method, sizeof(method), "%.63s", dec);
+        if (strlen(colon + 1) >= sizeof(pass)) pass_long = 1;
+        else strcpy(pass, colon + 1);
         if (set_hostport(&n->vn, a2 + 1, strlen(a2 + 1)) != 0) return -1;
         hp = NULL;
     }
+    if (hp && body_end > hp && body_end[-1] == '/') body_end--;
     if (hp && set_hostport(&n->vn, hp, (size_t)(body_end - hp)) != 0) return -1;
     if (hash) sl_set_name(n->vn.name, sizeof(n->vn.name), hash + 1);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
@@ -227,6 +238,10 @@ static int ss_parse(const char *url, struct px_node *n) {
     snprintf(n->vn.type, sizeof(n->vn.type), "tcp");
     snprintf(n->vn.security, sizeof(n->vn.security), "none");
 
+    if (pass_long) {
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "пароль ss длиннее %d байт", PX_PASS_MAX - 1);
+        return 1;
+    }
     n->ss_method = ss_method_by_name(method);
     if ((int)n->ss_method < 0) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "метод %.40s не поддержан", method);
@@ -235,8 +250,8 @@ static int ss_parse(const char *url, struct px_node *n) {
     /* plugin — не поддержан: обфускаторы ss (v2ray-plugin, obfs) — отдельная связка, которой у нас
      * нет, и молчаливое игнорирование увело бы на сервер, ждущий плагин. */
     if (q) {
-        for (const char *s = q; s + 7 <= end; s++)
-            if (!strncmp(s, "plugin=", 7) && s[7] != '&' && s[7] != '\0') {
+        for (const char *s = q + 1; end - s > 7; s++)
+            if ((s == q + 1 || s[-1] == '&') && !memcmp(s, "plugin=", 7) && s[7] != '&') {
                 snprintf(n->skip_reason, sizeof(n->skip_reason), "plugin= не поддержан");
                 return 1;
             }
@@ -286,20 +301,33 @@ static int socks_parse(const char *url, struct px_node *n, int ver) {
     const char *q = memchr(p, '?', (size_t)(end - p));
     const char *body_end = q ? q : end;
     const char *at = memchr(p, '@', (size_t)(body_end - p));
+    int ui_long = 0;
     if (at) {
         char ui[PX_PASS_MAX * 2];
         size_t ul = (size_t)(at - p);
         if (ul >= sizeof(ui)) return -1;
         memcpy(ui, p, ul); ui[ul] = '\0';
         sl_pct_decode(ui);
-        char *colon = strchr(ui, ':');
-        if (colon) { *colon = '\0'; snprintf(n->pass, sizeof(n->pass), "%s", colon + 1); }
-        snprintf(n->user, sizeof(n->user), "%s", ui);
+        if (!strchr(ui, ':')) {
+            /* v2rayN пишет socks://base64(user:pass)@host:port. Принимаем расшифровку, только если
+             * это похоже на user:pass: двоеточие и печатные знаки, иначе имя без пароля остаётся как есть. */
+            char dec[PX_PASS_MAX * 2];
+            size_t dn = b64_decode(ui, strlen(ui), dec, sizeof(dec));
+            int ok = dn > 0 && dn + 1 < sizeof(dec) && memchr(dec, ':', dn) != NULL;
+            for (size_t i = 0; ok && i < dn; i++)
+                if ((unsigned char)dec[i] < 0x20 || (unsigned char)dec[i] == 0x7f) ok = 0;
+            if (ok) { dec[dn] = '\0'; memcpy(ui, dec, dn + 1); }
+        }
+        if (set_userpass(n, ui) != 0) ui_long = 1;
         p = at + 1;
     }
     if (set_hostport(&n->vn, p, (size_t)(body_end - p)) != 0) return -1;
     if (hash) sl_set_name(n->vn.name, sizeof(n->vn.name), hash + 1);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
+    if (ui_long) {
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "имя или пароль socks длиннее поля (%d/%d байт)", PX_USER_MAX - 1, PX_PASS_MAX - 1);
+        return 1;
+    }
     snprintf(n->vn.type, sizeof(n->vn.type), "tcp");
     snprintf(n->vn.security, sizeof(n->vn.security), "none");
     if (ver == 5 && n->user[0] && !n->pass[0]) {
@@ -326,19 +354,18 @@ static int http_parse(const char *url, struct px_node *n, int tls) {
     p += 3;
     const char *hash = strchr(p, '#');
     const char *end = hash ? hash : p + strlen(p);
-    const char *slash = memchr(p, '/', (size_t)(end - p));
-    const char *q = memchr(p, '?', (size_t)((slash ? slash : end) - p));
-    const char *body_end = q ? q : slash ? slash : end;
+    const char *q = memchr(p, '?', (size_t)(end - p));
+    const char *slash = memchr(p, '/', (size_t)((q ? q : end) - p));
+    const char *body_end = slash ? slash : q ? q : end;
     const char *at = memchr(p, '@', (size_t)(body_end - p));
+    int ui_long = 0;
     if (at) {
         char ui[PX_PASS_MAX * 2];
         size_t ul = (size_t)(at - p);
         if (ul >= sizeof(ui)) return -1;
         memcpy(ui, p, ul); ui[ul] = '\0';
         sl_pct_decode(ui);
-        char *colon = strchr(ui, ':');
-        if (colon) { *colon = '\0'; snprintf(n->pass, sizeof(n->pass), "%s", colon + 1); }
-        snprintf(n->user, sizeof(n->user), "%s", ui);
+        if (set_userpass(n, ui) != 0) ui_long = 1;
         p = at + 1;
     }
     if (set_hostport(&n->vn, p, (size_t)(body_end - p)) != 0) return -1;
@@ -346,7 +373,11 @@ static int http_parse(const char *url, struct px_node *n, int tls) {
     if (q) parse_query(n, q + 1, hash ? hash : end, NULL);
     if (hash) sl_set_name(n->vn.name, sizeof(n->vn.name), hash + 1);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
-    snprintf(n->vn.type, sizeof(n->vn.type), "%s", n->vn.type[0] ? n->vn.type : "tcp");
+    if (ui_long) {
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "имя или пароль http длиннее поля (%d/%d байт)", PX_USER_MAX - 1, PX_PASS_MAX - 1);
+        return 1;
+    }
+    if (!n->vn.type[0]) strcpy(n->vn.type, "tcp");
     snprintf(n->vn.security, sizeof(n->vn.security), tls ? "tls" : "none");
     if (tls && !n->vn.sni[0] && sl_host_is_name(n->vn.host))
         sl_set_field(n->vn.sni, sizeof(n->vn.sni), n->vn.host, strlen(n->vn.host));
@@ -371,19 +402,20 @@ static int http_parse(const char *url, struct px_node *n, int tls) {
 
 /* ---- vmess (v2rayN base64 JSON) -------------------------------------------------------------- */
 
-/* Плоский JSON-объект: значение ключа key в строку out (строки и числа). 1 — нашли. */
-static int vj_get_loss49(const char *json, const char *key, char *out, size_t cap,int *loss) {
-    if(loss)*loss=0;
+/* Плоский JSON-объект: значение ключа key в строку out (строки и числа). 1 — нашли; 2 — нашли, но оно
+ * не влезло в cap и обрезано (вызывающий решает, годится ли обрезанное); 0 — нет. */
+static int vj_get(const char *json, const char *key, char *out, size_t cap) {
     char pat[48];
     int kl = snprintf(pat, sizeof(pat), "\"%s\"", key);
     const char *p = json;
     while ((p = strstr(p, pat))) {
         const char *c = p + kl;
-        while (*c == ' ' || *c == '\t') c++;
+        c += strspn(c, " \t\r\n");
         if (*c != ':') { p += kl; continue; }
         c++;
-        while (*c == ' ' || *c == '\t') c++;
+        c += strspn(c, " \t\r\n");
         size_t o = 0;
+        int cut = 0;
         if (*c == '"') {
             c++;
             /* Экранирование раскрывается (sl_unescape): v2rayN на Windows пишет ps как \uXXXX с
@@ -393,23 +425,21 @@ static int vj_get_loss49(const char *json, const char *key, char *out, size_t ca
                 size_t el = 1;
                 if (*c == '\\' && c[1]) c += sl_unescape(c + 1, 0, e, &el);
                 c++;
-                if(o+el>=cap||memchr(e,0,el)){if(loss)*loss=1;}
-                else{memcpy(out+o,e,el);o+=el;}
+                if (o + el >= cap) { cut = 1; break; }
+                memcpy(out + o, e, el);
+                o += el;
             }
         } else {
-            while (*c && *c != ',' && *c != '}' && *c != ' '){
-                if(o+1<cap)out[o++]=*c;else if(loss)*loss=1;c++;
+            while (*c && *c != ',' && *c != '}' && !strchr(" \t\r\n", *c)) {
+                if (o + 1 >= cap) { cut = 1; break; }
+                out[o++] = *c++;
             }
         }
         out[o] = '\0';
-        return 1;
+        return cut ? 2 : 1;
     }
     out[0] = '\0';
     return 0;
-}
-static int vj_get(const char *json,const char *key,char *out,size_t cap){return vj_get_loss49(json,key,out,cap,NULL);}
-static int vj_tls49(const char *json,const char *key,char *out,size_t cap,struct vless_node *n){
-    int loss=0,found=vj_get_loss49(json,key,out,cap,&loss);if(loss)n->tls_fields_bad=1;return found;
 }
 
 /* Шифр тела vmess для вывода (proxy-nodes, поле cipher): как в scy ссылки. none и zero узлом не
@@ -425,51 +455,75 @@ const char *px_vmess_sec_name(enum vmess_sec v) {
     return "";
 }
 
+/* Поле узла из JSON vmess без молчаливой обрезки: не влезло — узел помечен (sl_link_usable_pre). */
+static void vj_set(struct vless_node *vn, const char *json, const char *key, char *dst, size_t cap) {
+    if (vj_get(json, key, dst, cap) == 2) sl_mark_cut(vn, key, cap);
+}
+
+static int vmess_body(const char *json, struct px_node *n);
+
 static int vmess_parse(const char *url, struct px_node *n) {
     n->proto = PX_VMESS;
     const char *b = url + 8;             /* после vmess:// */
-    char json[4096];
-    size_t jn = b64_decode(b, strlen(b), json, sizeof(json));
-    json[jn < sizeof(json) ? jn : sizeof(json) - 1] = '\0';
-    if (json[0] != '{') return -1;
+    /* Буфер — по длине ссылки: base64 даёт не больше 3/4 длины. Прежние 4096 байт отвергали ссылку
+     * с длинным путём или заголовками «JSON длиннее 4094», хотя узел был исправен. */
+    size_t bl = strlen(b);
+    char *json = malloc(bl + 4);
+    if (!json) { snprintf(n->skip_reason, sizeof(n->skip_reason), "нет памяти под vmess JSON"); return 1; }
+    size_t jn = b64_decode(b, bl, json, bl + 4);
+    json[jn < bl + 4 ? jn : bl + 3] = '\0';
+    int rc = json[0] == '{' ? vmess_body(json, n) : -1;
+    free(json);
+    return rc;
+}
+
+static int vmess_body(const char *json, struct px_node *n) {
     char v[256];
-    vj_tls49(json,"add",n->vn.host,sizeof n->vn.host,&n->vn);
-    if (vj_tls49(json,"port",v,sizeof v,&n->vn)) n->vn.port = sl_port_of(v);
-    vj_tls49(json,"id",v,sizeof v,&n->vn);
+    vj_set(&n->vn, json, "add", n->vn.host, sizeof(n->vn.host));
+    if (vj_get(json, "port", v, sizeof(v))) n->vn.port = sl_port_of(v);
+    vj_get(json, "id", v, sizeof(v));
     if (sl_uuid_parse(v, n->vmess_id) != 0) {
         snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess id не UUID");
         return 1;
     }
     n->vmess_aid = vj_get(json, "aid", v, sizeof(v)) ? atoi(v) : 0;
     char scy[32] = "auto";
-    vj_tls49(json,"scy",scy,sizeof scy,&n->vn);
+    vj_get(json, "scy", scy, sizeof(scy));
     if (!strcasecmp(scy, "auto") || !scy[0]) n->vmess_sec = VMESS_AUTO;
     else if (!strcasecmp(scy, "aes-128-gcm")) n->vmess_sec = VMESS_AES128_GCM;
     else if (!strcasecmp(scy, "chacha20-poly1305")) n->vmess_sec = VMESS_CHACHA20_POLY1305;
     else if (!strcasecmp(scy, "none") || !strcasecmp(scy, "zero")) {
         /* none и zero (тело без AEAD) не поддержаны: podkop/коннектор их не выдаёт, а без шифра тела
          * у vmess нет и проверки — отдельный путь без выигрыша (docs/proxy.md). */
-        snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess scy=%.20s не поддержан (нужен aes-128-gcm или chacha20-poly1305)", scy);
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess scy=%.4s не поддержан (нужен aes-128-gcm или chacha20-poly1305)", scy);
         return 1;
     }
     else { snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess scy=%.20s не поддержан", scy); return 1; }
     /* Транспорт: net → type; у ws/httpupgrade host→Host, path; grpc serviceName=path. */
     char net[16] = "tcp";
-    vj_tls49(json,"net",net,sizeof net,&n->vn);
-    sl_link_param(&n->vn,"type",4,net,strlen(net));
+    if (!vj_get(json, "net", net, sizeof(net))) strcpy(net, "tcp");
+    if (!strcmp(net, "h2")) snprintf(n->vn.type, sizeof(n->vn.type), "xhttp");   /* h2 ≈ xhttp stream */
+    else snprintf(n->vn.type, sizeof(n->vn.type), "%s", net);
     /* type у v2rayN — вид маскировки tcp: «http» — HTTP-заголовок, которого клиент не шлёт
      * (как headerType=http у vless; sl_link_usable_pre называет причину). */
     char htype[16] = "";
-    vj_tls49(json,"type",htype,sizeof htype,&n->vn);
+    vj_get(json, "type", htype, sizeof(htype));
     if (!strcmp(htype, "http")) n->vn.tcp_http = 1;
-    vj_tls49(json,"path",n->vn.path,sizeof n->vn.path,&n->vn);
-    vj_tls49(json,"host",n->vn.http_host,sizeof n->vn.http_host,&n->vn);
-    if (!strcmp(n->vn.type, "grpc")) sl_set_field(n->vn.service, sizeof(n->vn.service), n->vn.path, strlen(n->vn.path));
+    vj_set(&n->vn, json, "path", n->vn.path, sizeof(n->vn.path));
+    vj_set(&n->vn, json, "host", n->vn.http_host, sizeof(n->vn.http_host));
+    if (!strcmp(net, "grpc")) sl_set_field(n->vn.service, sizeof(n->vn.service), n->vn.path, strlen(n->vn.path));
     char tls[16] = "";
-    vj_tls49(json,"tls",tls,sizeof tls,&n->vn);
+    vj_get(json, "tls", tls, sizeof(tls));
+    if (!strcasecmp(tls, "reality")) {
+        /* В JSON v2rayN нет ни pbk, ни sid: молча принять за security=none значило бы слать открытый vmess туда, где ждут Reality. */
+        snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess tls=reality не поддержан (нет pbk в JSON v2rayN)");
+        return 1;
+    }
     snprintf(n->vn.security, sizeof(n->vn.security), !strcasecmp(tls, "tls") ? "tls" : "none");
-    sl_vmess_tls49(json,&n->vn);
+    vj_set(&n->vn, json, "sni", n->vn.sni, sizeof(n->vn.sni));
+    vj_get(json, "fp", n->vn.fp, sizeof(n->vn.fp));
     vj_get(json, "ps", n->vn.name, sizeof(n->vn.name));
+    sl_utf8_trim_tail(n->vn.name);
     sl_set_field(n->name, sizeof(n->name), n->vn.name, strlen(n->vn.name));
     if (!n->vn.port) { snprintf(n->skip_reason, sizeof(n->skip_reason), "vmess без порта"); return 1; }
     if (n->vmess_aid != 0) {
@@ -494,6 +548,9 @@ static int vmess_parse(const char *url, struct px_node *n) {
 
 int px_parse_url(const char *url, struct px_node *n, enum px_proto want) {
     memset(n, 0, sizeof(*n));
+    /* Строковые поля не могут содержать нулевой байт. */
+    const char *nul = strstr(url, "%00");
+    if (nul && nul < url + strcspn(url, "#")) return -1;
     int rc = -1;
     if (!strncmp(url, "trojan://", 9)) rc = trojan_parse(url, n);
     else if (!strncmp(url, "ss://", 5)) rc = ss_parse(url, n);
@@ -525,14 +582,16 @@ void px_skip_note(struct px_sub_stats *st, const struct px_node *n, const char *
     struct px_skip *s = &st->reasons[st->reasons_n++];
     snprintf(s->reason, sizeof(s->reason), "%s", reason);
     if (n && n->name[0]) snprintf(s->example, sizeof(s->example), "%s", n->name);
-    else if (n && n->vn.host[0]) snprintf(s->example, sizeof(s->example), "%s:%u", n->vn.host, n->vn.port);
+    else if (n && n->vn.host[0]) snprintf(s->example, sizeof(s->example), "%s:%u", vless_host_fmt(n->vn.host).s, n->vn.port);
     s->count = 1;
 }
 
 /* ---- подписка -------------------------------------------------------------------------------- */
 
-size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_proto want,
-                    struct px_sub_stats *st) {
+/* Если массив выделяет загрузчик файла, растим его только при добавлении
+ * пригодного узла. Тысячи чужих ссылок не должны занимать по px_node. */
+static size_t parse_sub(const char *text, struct px_node **out, size_t max, int grow,
+                        enum px_proto want, struct px_sub_stats *st) {
     size_t n = 0;
     if (st) memset(st, 0, sizeof(*st));
     const char *p = text;
@@ -547,10 +606,18 @@ size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_p
         /* Строка — в куче своей длины: буфер постоянного размера был пределом длины ссылки, а
          * строка длиннее него читалась из неинициализированного буфера. */
         char *line = strndup(p, (size_t)(e - p));
-        if (!line) break;
+        if (!line) return grow ? SIZE_MAX : n;
         struct px_node node;
         int rc = px_parse_url(line, &node, want);
-        if (rc == 0 && n < max) out[n++] = node;
+        if (rc == 0 && grow && n == max) {
+            size_t cap = max ? max * 2 : 4;
+            if (cap < max || cap > SIZE_MAX / sizeof(node)) { free(line); return SIZE_MAX; }
+            struct px_node *more = realloc(*out, cap * sizeof(node));
+            if (!more) { free(line); return SIZE_MAX; }
+            *out = more;
+            max = cap;
+        }
+        if (rc == 0 && n < max) (*out)[n++] = node;
         else if (rc == 0) px_skip_note(st, &node, "узлов больше, чем помещается");
         else if (rc > 0) px_skip_note(st, &node, node.skip_reason);
         else if (strstr(line, "://") && st) st->foreign++;
@@ -558,6 +625,11 @@ size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_p
         p = e;
     }
     return n;
+}
+
+size_t px_parse_sub(const char *text, struct px_node *out, size_t max, enum px_proto want,
+                    struct px_sub_stats *st) {
+    return parse_sub(text, &out, max, 0, want, st);
 }
 
 const char *px_sub_text(const char *raw, size_t raw_n, char *dec, size_t dec_n) {
@@ -576,24 +648,21 @@ struct px_node *px_load_sub(const char *path, enum px_proto want, size_t *cnt,
     if (st) memset(st, 0, sizeof(*st));
     FILE *f = fopen(path, "r");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return NULL; }
     long fl = ftell(f);
-    rewind(f);
-    if (fl < 0 || (size_t)fl > PX_SUB_FILE_MAX) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) || fl < 0 || (size_t)fl > PX_SUB_FILE_MAX) { fclose(f); return NULL; }
     size_t sz = (size_t)fl;
-    char *raw = malloc(sz + 1), *dec = malloc(sz + 16);
-    if (!raw || !dec) { fclose(f); free(raw); free(dec); return NULL; }
+    char *raw = malloc(sz + 1);
+    if (!raw) { fclose(f); return NULL; }
     size_t rn = fread(raw, 1, sz, f);
-    fclose(f);
+    if (fclose(f) || rn != sz) { free(raw); return NULL; }
     raw[rn] = '\0';
-    dec[0] = '\0';
-    const char *text = px_sub_text(raw, rn, dec, sz + 16);
-    size_t hint = 1;
-    for (const char *q = text; (q = strstr(q, "://")); q += 3) hint++;
-    for (const char *q = text; (q = strstr(q, "\"type\"")); q += 6) hint++;
-    struct px_node *nodes = calloc(hint, sizeof(*nodes));
-    if (nodes) *cnt = px_parse_sub(text, nodes, hint, want, st);
+    /* base64 разворачивается на месте: запись всегда отстаёт от чтения. */
+    const char *text = px_sub_text(raw, rn, raw, sz + 1);
+    struct px_node *nodes = NULL;
+    size_t count = parse_sub(text, &nodes, 0, 1, want, st);
     free(raw);
-    free(dec);
-    return nodes;
+    if (count == SIZE_MAX) { free(nodes); return NULL; }
+    *cnt = count;
+    return nodes ? nodes : calloc(1, sizeof(*nodes)); /* Пустой список прочитан успешно. */
 }

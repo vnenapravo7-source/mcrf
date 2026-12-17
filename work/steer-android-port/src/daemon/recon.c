@@ -32,8 +32,7 @@
  * забывается, когда движок выключен (правила снимает init, включённый движок их ставит init же) и
  * когда применение не прошло целиком. Чужое вмешательство в ядро — `steer down`, `steer apply` из
  * init — меняет номер таблицы или убирает её, и сверка видит это по netlink: тогда тоже всё
- * заново. На ядре до 4.16 номера таблиц нет, и там видно только «таблица есть или нет»; init
- * телефона ставит ту же сохранённую спеку, что держит демон, так что разойтись им не на чем.
+ * заново.
  *
  * СВЕРКА С ЯДРОМ, А НЕ ТОЛЬКО С ПАМЯТЬЮ. Прежде неизменная спека значила «в ядро не идём», если
  * таблица та же (номер). Проверка на QEMU-роутере (2026-09-27)
@@ -123,10 +122,8 @@
  *     журнал, одна на окно; расхождение, объяснимое пропажей или появлением устройства раздачи
  *     (цепочку ingress ядро снимает вместе с ним), — вне этого счёта, в своём пределе (доводы —
  *     у srv_kcheck в ctl.c, «ЛИМИТ МОЛЧАЛ»);
- *   - без демона (`steer failover --loop`, прямой вызов) сверки на проходе нет: помнить
- *     применённое там некому;
- *   - на телефоне — то же самое: раскладка старого ядра (таблицы ip и ip6 рядом с inet)
- *     входит в тот же отпечаток теми же четырьмя дампами.
+ *   - без демона (одиночный `steer failover`) сверки на проходе нет: помнить применённое там
+ *     некому.
  * Прочитать ядро не вышло — проход ничего не решает (решит следующий): незнание здесь не повод
  * компилировать и ставить набор заново, как на явном apply.
  *
@@ -155,7 +152,7 @@
  *     отданное по счёту: вставка перед курсором сдвигает его, и склеенный дамп дал бы ложное
  *     расхождение — замену набора правил на пустом месте. Поэтому у доменного набора смотрится
  *     номер поколения в ответах дампа (nfd_set_elems, *stable: он растёт с каждой транзакцией, и
- *     так отвечает и 4.9): у всех ответов один — снимок цельный; разный — дамп заново, три таких
+ *     так отвечают все ядра): у всех ответов один — снимок цельный; разный — дамп заново, три таких
  *     подряд — «не прочитать», и элементы в этот раз не сверяются. Сначала было «два дампа до
  *     совпадения», но дамп набора в 200 тысяч подсетей стоит секунды (замер ниже), и второй
  *     удваивал цену ровно в обычном случае. Статический набор, кроме нас, не пишет никто — там
@@ -186,8 +183,7 @@
  *     status демона читает те же счётчики в процессе — поток-рабочий делил бы их без замков;
  *   - сбой компилятора (die на битом списке, зависание nft) задевает только ребёнка, как и
  *     прежде, а срок команды убивает его группу целиком.
- * Прежний путь делал то же двумя детьми — dry-run и apply, то есть компилировал дважды на каждый
- * apply; сейчас на неизменной спеке компиляция одна (план), а nft и ip не запускаются вовсе. План
+ * На неизменной спеке компиляция одна (план), а nft и ip не запускаются вовсе. План
  * внешних процессов не зовёт: раскладку набора правил (проба ядра через nft) демон узнаёт у
  * первого плана и дальше передаёт готовой. nft -f и ip — в apply-commit, ребёнке демона, чей
  * выход приходит через loop_child.
@@ -219,9 +215,8 @@
 
 #define LOG_W "steer[warn] ctl: "
 
-/* Наши таблицы в ядре (nfd_table_fp): inet — всегда, ip и ip6 — те, что ставит раскладка старого
- * ядра (legacy.c); появившаяся или пропавшая таблица раскладки — тоже другой отпечаток. 0 —
- * снято; -1 — ядро не ответило. */
+/* Наши таблицы в ядре (nfd_table_fp): таблица движка во всех семействах; появившаяся или
+ * пропавшая таблица — тоже другой отпечаток. 0 — снято; -1 — ядро не ответило. */
 static int kernel_fp(struct nfd_tfp *t) {
     return nfd_table_fp(nft_table(), t) == 0 ? 0 : -1;
 }
@@ -231,9 +226,11 @@ enum { KR_OK, KR_REBIND, KR_WATCH };
 
 static int kernel_route(const struct spec *sp, const struct output *so, struct fo_store *outs,
                         const char *rules, const char *rules6, const char **why) {
-    static char routes[8192];
-    if (rtnl_routes_text(so->table, routes, sizeof(routes)) != 0) return KR_OK;
+    /* Дамп в куче любой длины: обрезанный читался бы как другая таблица выхода. */
+    char *routes = rtnl_routes_dup(so->table, 0);
+    if (!routes) return KR_OK;
     struct route_facts f = route_facts_of(rules, routes, so->mark, so->table);
+    free(routes);
     if (!f.known) return KR_OK;
     char rec[32];
     active_get_st(outs, so->name, rec, sizeof(rec));
@@ -266,9 +263,10 @@ static int kernel_route(const struct spec *sp, const struct output *so, struct f
         return KR_REBIND;
     }
     if (out_route6(so) && rules6[0]) {
-        static char routes6[8192];
-        if (rtnl_routes_text6(so->table, routes6, sizeof(routes6)) != 0) return KR_OK;
+        char *routes6 = rtnl_routes_dup(so->table, 1);
+        if (!routes6) return KR_OK;
         struct route_facts f6 = route_facts_of(rules6, routes6, so->mark, so->table);
+        free(routes6);
         if (!f6.known) return KR_OK;
         if (!f6.rule) { *why = "правила fwmark IPv6 нет"; return KR_REBIND; }
         /* При живом IPv4 половина IPv6 — маршрут в устройство или запрет (IPv6 на устройстве
@@ -310,13 +308,6 @@ void recon_diff_free(struct recon_diff *d) {
     memset(d, 0, sizeof(*d));
 }
 
-void recon_state_free(struct recon_state *st) {
-    free(st->out);
-    free(st->w);
-    memset(st, 0, sizeof(*st));
-    st->nftc = -1;
-}
-
 /* Место в растущем массиве под ещё одну запись: 0 — есть, -1 — нет памяти. */
 static int room(void **arr, size_t *cap, size_t n, size_t esz) {
     if (n < *cap) return 0;
@@ -331,23 +322,24 @@ static int room(void **arr, size_t *cap, size_t n, size_t esz) {
 int recon_plan_parse(const char *text, size_t n, struct recon_plan *p) {
     recon_plan_free(p);
     p->nftc = -1;
-    int have_fp = 0;
+    int have_fp = 0, counts = 0;
     const char *end = text + n;
     for (const char *ln = text; ln < end; ) {
         const char *e = memchr(ln, '\n', (size_t)(end - ln));
         size_t len = e ? (size_t)(e - ln) : (size_t)(end - ln);
         char line[256];
-        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        if (!e || len >= sizeof(line)) return -1;
         memcpy(line, ln, len);
         line[len] = '\0';
         ln = e ? e + 1 : end;
         if (!strncmp(line, "nftc ", 5)) {
-            p->nftc = atoi(line + 5);
+            if (sscanf(line + 5, "%d", &p->nftc) != 1) return -1;
         } else if (!strncmp(line, "ruleset ", 8)) {
-            p->fp = strtoull(line + 8, NULL, 16);
+            if (sscanf(line + 8, "%llx", &p->fp) != 1) return -1;
             have_fp = 1;
         } else if (!strncmp(line, "counts ", 7)) {
             if (sscanf(line + 7, "%zu %zu", &p->ch_n, &p->out_n) != 2) return -1;
+            counts = 1;
         } else if (!strncmp(line, "out ", 4)) {
             if (room((void **)&p->out, &p->cap, p->n, sizeof(*p->out)) != 0) return -1;
             struct recon_out *o = &p->out[p->n];
@@ -365,11 +357,11 @@ int recon_plan_parse(const char *text, size_t n, struct recon_plan *p) {
         } else if (!strncmp(line, "stale ", 6)) {
             if (room((void **)&p->stale, &p->stale_cap, p->stale_n, sizeof(*p->stale)) != 0) return -1;
             if (sscanf(line + 6, "%x %d", &p->stale[p->stale_n].mark,
-                       &p->stale[p->stale_n].table) == 2)
-                p->stale_n++;
+                       &p->stale[p->stale_n].table) != 2) return -1;
+            p->stale_n++;
         }
     }
-    return have_fp && p->nftc >= 0 ? 0 : -1;
+    return have_fp && counts && p->n == p->out_n && p->nftc >= 0 ? 0 : -1;
 }
 
 static const struct recon_out *out_find(const struct recon_out *v, size_t n, const char *name) {
@@ -378,19 +370,20 @@ static const struct recon_out *out_find(const struct recon_out *v, size_t n, con
     return NULL;
 }
 
-static void drop_add(struct recon_diff *d, const struct recon_plan *p, unsigned mark, int table) {
-    if (!mark) return;
+static int drop_add(struct recon_diff *d, const struct recon_plan *p, unsigned mark, int table) {
+    if (!mark) return 0;
     for (size_t i = 0; i < p->n; i++)
-        if (p->out[i].mark == mark) return;      /* метку несёт выход новой спеки */
+        if (p->out[i].mark == mark && p->out[i].table == table) return 0;
     for (size_t i = 0; i < d->drop_n; i++)
-        if (d->drop[i].mark == mark && d->drop[i].table == table) return;
-    if (room((void **)&d->drop, &d->drop_cap, d->drop_n, sizeof(*d->drop)) != 0) return;
+        if (d->drop[i].mark == mark && d->drop[i].table == table) return 0;
+    if (room((void **)&d->drop, &d->drop_cap, d->drop_n, sizeof(*d->drop)) != 0) return -1;
     d->drop[d->drop_n].mark = mark;
     d->drop[d->drop_n].table = table;
     d->drop_n++;
+    return 0;
 }
 
-void recon_decide(const struct recon_state *st, const struct recon_plan *p, const struct spec *sp,
+int recon_decide(const struct recon_state *st, const struct recon_plan *p, const struct spec *sp,
                   struct fo_store *outs, struct recon_diff *d) {
     memset(d, 0, sizeof(*d));
     int full = !st->valid;
@@ -458,29 +451,41 @@ void recon_decide(const struct recon_state *st, const struct recon_plan *p, cons
         }
         /* route и route_kern растут вместе (одна ёмкость): рост route_kern — по ёмкости route. */
         size_t old_cap = d->route_cap;
-        if (room((void **)&d->route, &d->route_cap, d->route_n, sizeof(*d->route)) != 0) continue;
+        if (room((void **)&d->route, &d->route_cap, d->route_n, sizeof(*d->route)) != 0) goto fail;
         if (d->route_cap != old_cap) {
             unsigned char *nk = realloc(d->route_kern, d->route_cap);
-            if (!nk) { d->route_cap = old_cap; continue; }
+            if (!nk) goto fail;
             d->route_kern = nk;
         }
         d->route_kern[d->route_n] = (unsigned char)kern;
         snprintf(d->route[d->route_n++], sizeof(d->route[0]), "%s", o->name);
         if (o->awg) d->awg = 1;
     }
-    for (size_t i = 0; i < p->stale_n; i++) drop_add(d, p, p->stale[i].mark, p->stale[i].table);
+    for (size_t i = 0; i < p->stale_n; i++)
+        if (drop_add(d, p, p->stale[i].mark, p->stale[i].table)) goto fail;
     if (st->valid)
         for (size_t i = 0; i < st->n; i++) {
             const struct recon_out *was = &st->out[i];
             const struct recon_out *now = out_find(p->out, p->n, was->name);
-            if (now && now->mark == was->mark && now->table == was->table) continue;
-            drop_add(d, p, was->mark, was->table);
+            /* Был awg — больше не awg: устройство снимает проход awg (awg_apply_all), и спрашивать это
+             * надо ДО сверки метки и таблицы. Член kind: warp при смене transport с awg на masque
+             * сохраняет имя, метку и таблицу, и раньше проход awg для него не звался: устройство
+             * AmneziaWG оставалось, а TUN с тем же именем модуль создать не мог («Invalid argument»,
+             * стенд QEMU 2026-10-12). */
             if (was->awg && (!now || !now->awg)) d->awg = 1;
+            if (now && now->mark == was->mark && now->table == was->table) continue;
+            if (drop_add(d, p, was->mark, was->table)) goto fail;
         }
     free(rules);
     free(rules6);
     if (full) d->awg = d->masq = 1;
     else d->masq = d->route_n || d->drop_n;
+    return 0;
+fail:
+    free(rules);
+    free(rules6);
+    recon_diff_free(d);
+    return -1;
 }
 
 int recon_diff_any(const struct recon_diff *d) {
@@ -652,9 +657,9 @@ static void kel_reset(void *arg) {
 }
 
 struct kel_sets {
-    struct nfd_set v[256];
-    size_t n;
-    int over;
+    struct nfd_set *v;
+    size_t n, cap;
+    int over;                       /* нет памяти под список наборов */
 };
 
 static void kel_set(void *arg, const struct nfd_set *s) {
@@ -664,18 +669,21 @@ static void kel_set(void *arg, const struct nfd_set *s) {
     /* Префикс хоста у донора IPv6: элементы ведёт сторож (v6donor_sync, failover.c) — выведенный
      * префикс меняется без смены спеки, и сверка считала бы каждое такое изменение чужой правкой. */
     if (!strcmp(s->name, V6DONOR_SET)) return;
-    if (c->n == sizeof(c->v) / sizeof(c->v[0])) { c->over = 1; return; }
+    if (c->over) return;
+    if (c->n == c->cap) {
+        size_t cap = c->cap ? c->cap * 2 : 64;
+        struct nfd_set *g = realloc(c->v, cap * sizeof(*g));
+        if (!g) { c->over = 1; return; }
+        c->v = g;
+        c->cap = cap;
+    }
     c->v[c->n++] = *s;
 }
 
-int recon_kernel_elems(uint64_t *sum, uint64_t *n) {
-    *sum = *n = 0;
-    static struct kel_sets sets;
-    memset(&sets, 0, sizeof(sets));
-    if (nfd_sets(nft_table(), kel_set, &sets) != 0 || sets.over) return -1;
+static int kernel_elems_of(const struct kel_sets *sets, uint64_t *sum, uint64_t *n) {
     uint64_t total = 0, total_n = 0;
-    for (size_t i = 0; i < sets.n; i++) {
-        const struct nfd_set *st = &sets.v[i];
+    for (size_t i = 0; i < sets->n; i++) {
+        const struct nfd_set *st = &sets->v[i];
         struct kel_sum s = { (st->flags & KEL_TIMEOUT) != 0, 0, 0 };
         /* Доменный набор пишет и резолвер — дамп, посреди которого прошла транзакция, заново
          * (шапка); три таких подряд — «не прочитать». */
@@ -699,6 +707,17 @@ int recon_kernel_elems(uint64_t *sum, uint64_t *n) {
     *sum = total;
     *n = total_n;
     return 0;
+}
+
+int recon_kernel_elems(uint64_t *sum, uint64_t *n) {
+    *sum = *n = 0;
+    struct kel_sets sets;
+    memset(&sets, 0, sizeof(sets));
+    int rc = nfd_sets(nft_table(), kel_set, &sets) != 0 || sets.over
+                 ? -1 : kernel_elems_of(&sets, sum, n);
+    free(sets.v);
+    if (rc) *sum = *n = 0;
+    return rc;
 }
 
 /* Строка ребёнка apply-commit: `recon-kernel НОМЕР ОТПЕЧАТОК СВОДКА ЧИСЛО` (шестнадцатеричные,

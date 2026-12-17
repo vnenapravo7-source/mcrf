@@ -33,6 +33,12 @@
  *     до конца рукопожатия (0-RTT, dupq_early_ready в pick_conn); сервер, отвергший 0-RTT, получает
  *     их заново на том же соединении (on_early_rejected, quic_after). Без билета — полное
  *     рукопожатие, и платить его приходится раз на простой в DUP_IDLE_MS.
+ *   - DoH3 (RFC 8484 по HTTP/3, RFC 9114) — то же соединение QUIC, ALPN `h3`, и тот же порядок:
+ *     одно соединение, вопрос — свой двунаправленный поток. По нему идёт запрос HTTP/3 (HEADERS: POST,
+ *     :authority, :path, content-type, accept; DATA с вопросом) и приходит ответ (HEADERS с :status,
+ *     DATA) до FIN; кадры и QPACK — doh3.c. QPACK — только статическая таблица (своя динамическая
+ *     равна нулю), потоки кодировщика и декодировщика не открываются. С рукопожатием уходит поток
+ *     управления с SETTINGS. 0-RTT не берётся. Ответ с кодом не 200 — отказ вопроса, соединение живёт.
  * Соединение TLS создаётся потоком (dial), сокет тогда переходит циклу. Пока соединения нет,
  * вопросы ждут в той же таблице (ci < 0); не установилось — все ожидающие получают отказ сразу,
  * а следующая попытка — через растущую паузу (1, 2, 4 ... 30 с). Обрыв соединения под вопросом —
@@ -54,11 +60,15 @@
 #include <stddef.h>
 #include <netinet/tcp.h>
 #include "dnsd_int.h"
+#include "monotime.h"
+#include "jsonw.h"
 #include "dupint.h"
 #include "tls13.h"
 #include "doq.h"
 #include "doh2.h"
+#include "doh3.h"
 #include "dupq.h"
+#include "sockmark.h"
 
 /* Обёртка QUIC — через шов dupq.h, слабыми ссылками, как и TLS ниже: в статической базовой сборке
  * (без src/proto/quic) DoQ-апстрим отвечает причиной в status, а сборка не падает. В разделяемой
@@ -74,13 +84,14 @@ extern int dupq_timeout_ms(struct dupq *q) __attribute__((weak));
 extern int dupq_on_readable(struct dupq *q) __attribute__((weak));
 extern int dupq_on_timer(struct dupq *q) __attribute__((weak));
 extern int dupq_stream_open(struct dupq *q, int64_t *sid) __attribute__((weak));
+extern int dupq_stream_open_uni(struct dupq *q, int64_t *sid) __attribute__((weak));
 extern int dupq_early_ready(const struct dupq *q) __attribute__((weak));
 extern ssize_t dupq_stream_send(struct dupq *q, int64_t sid, const uint8_t *d, size_t n, int fin) __attribute__((weak));
 extern int dupq_stream_reset(struct dupq *q, int64_t sid, uint64_t app_err) __attribute__((weak));
 
 int dup_have_quic(void) {
     return dupq_prepare && dupq_ready && dupq_open && dupq_close && dupq_free && dupq_fd && dupq_timeout_ms &&
-           dupq_on_readable && dupq_on_timer && dupq_stream_open && dupq_stream_send && dupq_stream_reset;
+           dupq_on_readable && dupq_on_timer && dupq_stream_open && dupq_stream_open_uni && dupq_stream_send && dupq_stream_reset;
 }
 
 extern int tls13_read(struct tls13 *t, unsigned char *out, size_t cap, size_t *got) __attribute__((weak));
@@ -101,7 +112,7 @@ static int dup_conn_limit(void) {
     if (lim) return lim;
     struct rlimit rl;
     long v = 1024;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) v = (long)rl.rlim_cur;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) v = rl.rlim_cur == RLIM_INFINITY ? 262144 : (long)rl.rlim_cur;
     v /= 4;
     lim = v < 3 ? 3 : v > 65536 ? 65536 : (int)v;
     return lim;
@@ -119,6 +130,34 @@ static int dup_conn_limit(void) {
  * подтвердить пакет хотя бы на канале в сотни миллисекунд. Соединение пересоздаётся, вопрос
  * уходит на новом (один раз, как при любом обрыве). */
 #define DUP_QUIC_DEAD_MS 1500
+/* DoQ и DoH3: PING при молчании, пока соединение держится (DUP_IDLE_MS после последнего вопроса).
+ * Без него о смерти пути (запись NAT о потоке UDP истекла у провайдера, адрес PPPoE сменился) узнавал
+ * первый же вопрос клиента после паузы: DUP_QUIC_DEAD_MS тишины и новое рукопожатие — «сайты
+ * открываются с задержкой после простоя». Пятнадцать секунд — вдвое чаще, чем истекает самая
+ * короткая запись о потоке UDP (30 с — столько conntrack Linux держит поток без ответа): запись не
+ * истекает, и потеря одного PING ничего не меняет. На срок простоя соединения PING не влияет: тот считается от последнего вопроса (last_ms),
+ * а не от последнего пакета (qrx_ms).
+ *
+ * С PING молчание сервера стало знанием, а не догадкой: живой путь даёт пакет не реже чем раз в
+ * DUP_QUIC_KEEPALIVE_MS плюс круг до сервера.
+ *   - DUP_QUIC_QUIET_MS: дольше не было ни пакета — PING остался без подтверждения (две секунды сверх
+ *     срока — на круг и один повтор потерянного). Вопрос на такое соединение ждёт ответа не
+ *     DUP_QUIC_DEAD_MS, а DUP_QUIC_DEAD_QUIET_MS: живой сервер за это время подтверждает пакет и
+ *     на канале в сотни миллисекунд, а мёртвый путь стоит клиенту 400 мс, не полторы секунды.
+ *   - DUP_QUIC_LOST_MS: без вопросов и без пакета столько — без ответа остались PING и его повторы
+ *     за пять секунд. Соединение закрывается сейчас, не дожидаясь вопроса: следующий
+ *     сразу заведёт новое (с билетом — в 0-RTT), а группа failover видит, что готового соединения
+ *     у сервера нет (dup_warm). */
+#define DUP_QUIC_KEEPALIVE_MS 15000
+/* То же для соединений TCP (tcp://, DoT, DoH), только следит ядро (conn_tcp_watch): отправленное и
+ * не подтверждённое за DUP_TCP_DEAD_MS — соединение мертво (TCP_USER_TIMEOUT), а простаивающее
+ * проверяется пробой раз в DUP_TCP_KEEPIDLE_S секунд. Сроки — те же, что у QUIC, по тем же причинам. */
+#define DUP_TCP_DEAD_MS DUP_QUIC_DEAD_MS
+#define DUP_TCP_KEEPIDLE_S (DUP_QUIC_KEEPALIVE_MS / 1000)
+#define DUP_TCP_KEEPINTVL_S 5
+#define DUP_QUIC_QUIET_MS (DUP_QUIC_KEEPALIVE_MS + 2000)
+#define DUP_QUIC_DEAD_QUIET_MS 400
+#define DUP_QUIC_LOST_MS (DUP_QUIC_KEEPALIVE_MS + 5000)
 /* Срок простоя первого соединения. Пять минут; STEER_DNSD_IDLE_MS (не меньше 200) — только для стендов:
  * 0-RTT виден лишь на соединении, которое закрылось само, и ждать ради этого пять минут в тесте незачем
  * (tests/doqup.sh). */
@@ -150,14 +189,23 @@ static struct dup **g_store;
 static size_t g_store_n, g_store_cap;
 struct dup **g_dups;                /* dupint.h: видны стенду */
 size_t g_dups_n;
-static size_t g_dups_cap;
 /* Вопросы в полёте — блоками по DUP_REQ_BLOCK: адрес вопроса стабилен (его держат вызовы
  * обратной связи), рост — новый блок. */
 static struct dreq **g_reqb;
-int g_req_cap;                      /* dupint.h */
-               /* всего мест: кратно DUP_REQ_BLOCK */
+int g_req_cap;                      /* dupint.h: всего мест, кратно DUP_REQ_BLOCK */
+/* Верхняя граница занятых мест: все занятые — ниже g_req_hi (проходы по вопросам идут до неё, а
+ * не до пика за всё время работы), а новый вопрос берёт самое нижнее свободное (g_req_free — с
+ * него и ищем), поэтому граница держится у числа вопросов в полёте. */
+static int g_req_hi, g_req_free;
 struct dreq *req_ref(int k) { return &g_reqb[k / DUP_REQ_BLOCK][k % DUP_REQ_BLOCK]; }
 #define RQ(k) (*req_ref(k))
+/* Занятое место освободить: номер в апстриме снова свободен, границы подтянуть. */
+static void req_release(struct dreq *r) {
+    if (r->up && r->up->wid_used) r->up->wid_used[r->wid >> 3] &= (uint8_t)~(1u << (r->wid & 7));
+    r->used = 0;
+    if (r->slot < g_req_free) g_req_free = r->slot;
+    while (g_req_hi > 0 && !RQ(g_req_hi - 1).used) g_req_hi--;
+}
 static int req_grow(void) {
     struct dreq **nb = realloc(g_reqb, (size_t)(g_req_cap / DUP_REQ_BLOCK + 1) * sizeof(*nb));
     if (!nb) return -1;
@@ -171,11 +219,7 @@ static int req_grow(void) {
 }
 #define CN(up, i) ((up)->c[i])
 
-static long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
-}
+static int64_t now_ms(void) { return steer_mono_ms(); }
 
 static int sa_len(const struct sockaddr_storage *a) {
     return a->ss_family == AF_INET6 ? (int)sizeof(struct sockaddr_in6) : (int)sizeof(struct sockaddr_in);
@@ -185,9 +229,19 @@ static int sa_len(const struct sockaddr_storage *a) {
  * ответам). */
 static int stream_proto(const struct dup *up) {
     return up->cfg.u.proto == DNSP_TCP || up->cfg.u.proto == DNSP_DOT || up->cfg.u.proto == DNSP_DOH ||
-           up->cfg.u.proto == DNSP_QUIC;
+           up->cfg.u.proto == DNSP_QUIC || up->cfg.u.proto == DNSP_DOH3;
 }
-static int quic_proto(const struct dup *up) { return up->cfg.u.proto == DNSP_QUIC; }
+/* Транспорты поверх QUIC: DoQ и DoH по HTTP/3 — соединение, потоки вопросов и обратные вызовы общие,
+ * различается то, что идёт по потоку (кадр DoQ или запрос HTTP/3), и коды закрытия. */
+static int quic_proto(const struct dup *up) { return up->cfg.u.proto == DNSP_QUIC || up->cfg.u.proto == DNSP_DOH3; }
+static int h3_proto(const struct dup *up) { return up->cfg.u.proto == DNSP_DOH3; }
+static const char *qname(const struct dup *up) { return h3_proto(up) ? "DoH3" : "DoQ"; }
+/* Коды приложения при закрытии соединения и сброса потока: у DoQ свои (RFC 9250, 4.3), у HTTP/3 свои
+ * (RFC 9114, 8.1). «Нет ошибки» в dconn.qerr — 0 у обоих; при закрытии он становится кодом протокола. */
+static uint64_t q_code_ok(const struct dup *up) { return h3_proto(up) ? H3D_E_NO_ERROR : DOQ_NO_ERROR; }
+static uint64_t q_code_cancel(const struct dup *up) { return h3_proto(up) ? H3D_E_REQUEST_CANCELLED : DOQ_REQUEST_CANCELLED; }
+static uint64_t q_code_proto(const struct dup *up) { return h3_proto(up) ? H3D_E_GENERAL_PROTOCOL : DOQ_PROTOCOL_ERROR; }
+static uint64_t q_code_internal(const struct dup *up) { return h3_proto(up) ? H3D_E_INTERNAL : DOQ_INTERNAL_ERROR; }
 static int tls_proto(const struct dup *up) {
     return up->cfg.u.proto == DNSP_DOT || up->cfg.u.proto == DNSP_DOH;
 }
@@ -201,31 +255,9 @@ static void up_err(struct dup *up, const char *fmt, ...) {
     up->err_ms = now_ms();
 }
 
-/* Конец секции вопроса пакета (после имени, типа и класса); 0 — не разобралось. */
-static size_t qsec_end(const uint8_t *p, size_t n) {
-    if (n < 17 || ((p[4] << 8) | p[5]) != 1) return 0;
-    size_t off = 12;
-    for (;;) {
-        if (off >= n) return 0;
-        uint8_t l = p[off];
-        if (!l) { off++; break; }
-        if (l & 0xC0) return 0;
-        off += 1u + l;
-    }
-    return off + 4 <= n ? off + 4 : 0;
-}
-
-/* Вопрос ответа совпадает с вопросом запроса (без учёта регистра имени). */
 static int same_question(const struct dreq *r, const uint8_t *a, size_t an) {
-    size_t qe = qsec_end(r->q, r->qn);
-    if (!qe || an < qe) return 0;
-    for (size_t i = 12; i < qe; i++) {
-        uint8_t x = r->q[i], y = a[i];
-        if (x >= 'A' && x <= 'Z') x = (uint8_t)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (uint8_t)(y + 32);
-        if (x != y) return 0;
-    }
-    return 1;
+    size_t qe = dns_question_end(r->q, r->qn);
+    return qe && dns_answer_matches(r->q + 12, qe - 12, r->q[2], a, an);
 }
 
 /* ---- запросы --------------------------------------------------------------------------------- */
@@ -236,6 +268,8 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
     uint8_t q[DUP_QMAX];
     uint16_t qn = r->qn;
     memcpy(q, r->q, qn);
+    q[0] = (uint8_t)(r->oid >> 8);
+    q[1] = (uint8_t)r->oid;
     dup_done_fn cb = r->cb;
     void *ctx = r->ctx;
     struct dup *up = r->up;
@@ -245,7 +279,7 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
          * 4.3): сервер перестаёт работать над ответом, а поток освобождается под следующий вопрос.
          * Поток, дочитанный до конца или уже закрытый, не трогаем. */
         if (!ans && r->sid >= 0 && c->qc && !c->qclosed && !r->rxfin && dupq_stream_reset)
-            dupq_stream_reset(c->qc, r->sid, DOQ_REQUEST_CANCELLED);
+            dupq_stream_reset(c->qc, r->sid, q_code_cancel(up));
         if (r->sid >= 0 && c->busy > 0) c->busy--;
     }
     if (up->cfg.u.proto == DNSP_DOH && r->sid >= 0 && r->ci >= 0 && r->ci < up->c_n) {
@@ -261,7 +295,8 @@ static void req_finish(struct dreq *r, uint8_t *ans, size_t n) {
     }
     uint8_t *rx = r->rx;            /* ans при DoQ и DoH/h2 лежит внутри него: освободить после обратного вызова */
     r->rx = NULL;
-    r->used = 0;
+    req_release(r);
+    if (!cb) { free(rx); return; }   /* клиент снял вопрос, серверу отказ не считаем */
     if (ans) {
         ans[0] = (uint8_t)(r->oid >> 8);
         ans[1] = (uint8_t)r->oid;
@@ -281,12 +316,75 @@ static struct dreq *req_at(int i) { return (i >= 0 && i < g_req_cap && RQ(i).use
 static void conn_free_bufs(struct dconn *c) {
     free(c->rb); free(c->wb);
     c->rb = c->wb = NULL;
-    c->rn = c->rcap = c->wn = c->woff = 0;
+    c->rn = c->rcap = c->wn = c->woff = c->wcap = 0;
 }
 
 static int cidx(const struct dconn *c) { return c->idx; }
 
 static void up_kick(struct dup *up);
+
+/* ---- сроки вопросов: куча, а не проход по всем -------------------------------------------------
+ *
+ * Прежде dup_tick и dup_wait_ms на каждом витке цикла обходили ВСЕ вопросы в полёте: при каскаде
+ * таймаутов (апстрим лёг, вопросов тысячи) каждый виток стоил O(R), и весь каскад — O(R²). Теперь
+ * у каждого вопроса одна живая запись в куче по ближайшему из его сроков (req_due): общий срок
+ * ответа, повтор по UDP, подозрение на мёртвое соединение QUIC. Тик берёт из кучи только те, чей
+ * срок пришёл, и каждому делает то же, что прежний проход (tick_req); ближайший срок для сна цикла —
+ * корень кучи. Запись может быть РАНЬШЕ нужного (состояние вопроса изменилось, срок отодвинулся) —
+ * тогда при срабатывании срок пересчитывается и вопрос ложится в кучу заново; позже нужного она быть
+ * не должна, поэтому req_rekey зовётся там, где срок приближается: при постановке вопроса, при
+ * открытии потока QUIC (срок «сервер молчит») и после каждого срабатывания. */
+struct hent { int64_t due; int slot; uint32_t seq; };
+static struct hent *g_heap;
+static size_t g_heap_n, g_heap_cap;
+static uint32_t g_req_seq;
+
+static int heap_push(int64_t due, int slot, uint32_t seq) {
+    if (g_heap_n == g_heap_cap) {
+        size_t nc = g_heap_cap ? g_heap_cap * 2 : 256;
+        struct hent *nh = realloc(g_heap, nc * sizeof(*nh));
+        if (!nh) return -1;
+        g_heap = nh;
+        g_heap_cap = nc;
+    }
+    size_t i = g_heap_n++;
+    while (i) {
+        size_t p = (i - 1) / 2;
+        if (g_heap[p].due <= due) break;
+        g_heap[i] = g_heap[p];
+        i = p;
+    }
+    g_heap[i] = (struct hent){ due, slot, seq };
+    return 0;
+}
+
+static void heap_pop(void) {
+    struct hent last = g_heap[--g_heap_n];
+    size_t i = 0;
+    while (g_heap_n) {
+        size_t c = 2 * i + 1;
+        if (c >= g_heap_n) break;
+        if (c + 1 < g_heap_n && g_heap[c + 1].due < g_heap[c].due) c++;
+        if (g_heap[c].due >= last.due) break;
+        g_heap[i] = g_heap[c];
+        i = c;
+    }
+    if (g_heap_n) g_heap[i] = last;
+}
+
+static int64_t req_due(const struct dreq *r);
+
+/* Запись в кучу не удалась (нет памяти): вопросы без записи подбирает следующий тик проходом по
+ * таблице (dup_tick), пока память не появится, а цикл просыпается раз в 100 мс (dup_wait_ms). */
+static int g_heap_lost;
+
+void req_rekey(struct dreq *r) {
+    if (!r->used) return;
+    int64_t due = req_due(r);
+    if (r->hkey && r->hkey <= due) return;             /* уже стоит раньше или тогда же */
+    if (heap_push(due, r->slot, r->hseq) == 0) r->hkey = due;
+    else g_heap_lost = 1;
+}
 
 /* Закрыть соединение: вопросы на нём переставляются в ожидание (один раз) или получают отказ. */
 static void conn_close(struct dconn *c, const char *why) {
@@ -306,13 +404,13 @@ static void conn_close(struct dconn *c, const char *why) {
          * закрывает dupq_free, из epoll он уходит до него. */
         struct dupq *q = c->qc;
         c->qc = NULL;
-        if (!c->qclosed && dupq_close) dupq_close(q, c->qerr);
+        if (!c->qclosed && dupq_close) dupq_close(q, c->qerr ? c->qerr : q_code_ok(up));
         if (c->qfd >= 0) epoll_ctl(g_epfd, EPOLL_CTL_DEL, c->qfd, NULL);
         if (dupq_free) dupq_free(q);
     }
     c->qfd = -1;
     c->qhs = c->qclosed = 0;
-    c->qerr = DOQ_NO_ERROR;
+    c->qerr = 0;
     c->fd = -1;
     c->tls = NULL;
     int was_ready = c->st == CS_READY;
@@ -326,7 +424,7 @@ static void conn_close(struct dconn *c, const char *why) {
     c->hbn = 0;
     conn_free_bufs(c);
     int had = 0;
-    for (int k = 0; k < g_req_cap; k++) {
+    for (int k = 0; k < g_req_hi; k++) {
         struct dreq *r = &RQ(k);
         if (!r->used || r->up != up || r->ci != i) continue;
         had = 1;
@@ -393,23 +491,53 @@ static int conn_write(struct dconn *c, const uint8_t *b, size_t n) {
     }
     if (c->wn - c->woff + (n - done) > 256 * 1024) return -1;
     if (c->woff == c->wn) c->wn = c->woff = 0;
-    uint8_t *nb = realloc(c->wb, c->wn + (n - done));
-    if (!nb) return -1;
-    c->wb = nb;
+    /* Ёмкость растёт вдвое, а не ровно на добавку: очередь, к которой дописывают по кусочку (медленный
+     * сервер), иначе перевыделялась бы на каждую запись — квадрат от числа записей. Ушедшее с головы
+     * (woff) вытесняется сдвигом, а не ростом. */
+    if (c->woff && c->wn + (n - done) > c->wcap) {
+        memmove(c->wb, c->wb + c->woff, c->wn - c->woff);
+        c->wn -= c->woff;
+        c->woff = 0;
+    }
+    if (c->wn + (n - done) > c->wcap) {
+        size_t nc = c->wcap ? c->wcap : 4096;
+        while (nc < c->wn + (n - done)) nc *= 2;
+        uint8_t *nb = realloc(c->wb, nc);
+        if (!nb) return -1;
+        c->wb = nb;
+        c->wcap = nc;
+    }
     memcpy(c->wb + c->wn, b + done, n - done);
     c->wn += n - done;
     conn_ev(c, EPOLLIN | EPOLLOUT);
     return 0;
 }
 
+/* Одна и та же запись адреса в Host и :authority всех версий HTTP. */
+static void doh_authority(const struct dup *up, char *auth, size_t cap) {
+    const char *host = up->cfg.u.host;
+    int n = snprintf(auth, cap, strchr(host, ':') ? "[%s]" : "%s", host);
+    if (up->cfg.u.port != 443 && n > 0 && (size_t)n < cap)
+        snprintf(auth + n, cap - (size_t)n, ":%u", up->cfg.u.port);
+}
+
 /* Поставить вопрос r на готовое соединение c. */
 static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
     if (quic_proto(up)) {
-        /* DoQ: новый двунаправленный поток, в нём один запрос и FIN (RFC 9250, 4.2). Потоков
-         * больше нет (сервер разрешил столько-то одновременных) — QC_EAGAIN, вопрос остаётся в
-         * очереди и уйдёт, когда закроется чей-то поток (quic_after зовёт up_kick). */
-        uint8_t buf[2 + DUP_QMAX];
-        size_t fn = doq_frame_query(buf, sizeof(buf), r->q, r->qn);
+        /* DoQ: новый двунаправленный поток, в нём один запрос и FIN (RFC 9250, 4.2); DoH3 — то же с
+         * запросом HTTP/3 (HEADERS и DATA, RFC 9114, 4.1). Потоков больше нет (сервер разрешил столько-то
+         * одновременных) — QC_EAGAIN, вопрос остаётся в очереди и уйдёт, когда закроется чей-то поток
+         * (quic_after зовёт up_kick). */
+        uint8_t buf[1200 + DUP_QMAX];
+        size_t fn;
+        if (h3_proto(up)) {
+            if (c->st != CS_READY) return 1;           /* поток управления уходит с рукопожатием (quic_after) */
+            char auth[160];
+            doh_authority(up, auth, sizeof(auth));
+            fn = h3d_request(buf, sizeof(buf), auth, up->cfg.u.path, r->q, r->qn);
+        } else {
+            fn = doq_frame_query(buf, sizeof(buf), r->q, r->qn);
+        }
         int64_t sid = -1;
         if (!fn) return -1;
         int rc = dupq_stream_open(c->qc, &sid);
@@ -419,11 +547,12 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
         if (w != (ssize_t)fn) {
             /* Кадр в несколько сотен байт буфер отправки (1 МиБ) принимает целиком; иначе
              * соединение неисправно. Поток, открытый впустую, сбрасывается. */
-            dupq_stream_reset(c->qc, sid, DOQ_INTERNAL_ERROR);
+            dupq_stream_reset(c->qc, sid, q_code_internal(up));
             return -1;
         }
         r->ci = cidx(c);
         r->sid = sid;
+        req_rekey(r);                           /* появился срок «сервер молчит» (DUP_QUIC_DEAD_MS) */
         c->busy++;
         c->last_ms = now_ms();
         up->q_sent++;
@@ -440,8 +569,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
         if (c->busy >= 0 && (uint32_t)c->busy >= c->h2_maxs) return 1;
         if (c->h2_win < r->qn || c->h2_iwin < r->qn) return 1;
         char auth[160];
-        if (up->cfg.u.port != 443) snprintf(auth, sizeof(auth), "%s:%u", up->cfg.u.host, up->cfg.u.port);
-        else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
+        doh_authority(up, auth, sizeof(auth));
         uint8_t buf[1200 + DUP_QMAX];
         size_t bn = h2d_request(buf, sizeof(buf), c->h2_next, auth, up->cfg.u.path, r->q, r->qn);
         if (!bn) return -1;
@@ -460,8 +588,7 @@ static int conn_send(struct dup *up, struct dconn *c, struct dreq *r) {
     if (up->cfg.u.proto == DNSP_DOH) {
         /* Порт в Host — только нестандартный (RFC 9110, 7.2), как у остальных HTTPS движка. */
         char auth[160], hdr[512];
-        if (up->cfg.u.port != 443) snprintf(auth, sizeof(auth), "%s:%u", up->cfg.u.host, up->cfg.u.port);
-        else snprintf(auth, sizeof(auth), "%s", up->cfg.u.host);
+        doh_authority(up, auth, sizeof(auth));
         int hn = snprintf(hdr, sizeof(hdr),
                           "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/dns-message\r\n"
                           "Accept: application/dns-message\r\nContent-Length: %u\r\n\r\n",
@@ -511,13 +638,13 @@ static int up_want_conns(const struct dup *up) {
     /* DoH по http/1.1: по соединению на ожидающий вопрос, но не больше предела дескрипторов (dup_conn_limit),
      * и уже идущие не считаются. */
     int waiting = 0, lim = dup_conn_limit();
-    for (int k = 0; k < g_req_cap; k++)
+    for (int k = 0; k < g_req_hi; k++)
         if (RQ(k).used && RQ(k).up == up && RQ(k).ci == -1) waiting++;
     return waiting > lim ? lim : (waiting ? waiting : 1);
 }
 
 static void fail_waiting(struct dup *up) {
-    for (int k = 0; k < g_req_cap; k++)
+    for (int k = 0; k < g_req_hi; k++)
         if (RQ(k).used && RQ(k).up == up && RQ(k).ci == -1) req_finish(&RQ(k), NULL, 0);
 }
 
@@ -527,11 +654,34 @@ static void up_backoff(struct dup *up) {
     up->retry_at_ms = now_ms() + up->backoff_ms;
 }
 
+/* СОЕДИНЕНИЕ TCP, ЗА КОТОРЫМ СЛЕДИТ ЯДРО. Путь к серверу пропадает молча (запись NAT истекла, адрес
+ * сменился): вопрос, ушедший в такое соединение, ждал весь свой срок (DUP_REQ_MS, четыре секунды)
+ * и получал отказ — повторить его к тому времени было уже некому, клиент ждёт пять секунд. Теперь:
+ *   - TCP_USER_TIMEOUT: данные, не подтверждённые сервером DUP_TCP_DEAD_MS, — ядро рвёт соединение
+ *     и будит цикл ошибкой сокета. conn_close переставляет вопрос в ожидание (один раз), и он
+ *     уходит на новом соединении — через полторы секунды, а не отказом через четыре. Живой сервер,
+ *     который долго думает над ответом, под это не попадает: сам вопрос он подтверждает сразу;
+ *   - SO_KEEPALIVE: простаивающее соединение ядро проверяет пробой через DUP_TCP_KEEPIDLE_S секунд
+ *     тишины и, не получив подтверждения за DUP_TCP_KEEPINTVL_S, рвёт его (с TCP_USER_TIMEOUT
+ *     хватает одной пробы без ответа) — мёртвое соединение закрыто до вопроса клиента, как у QUIC.
+ * Опроса нет: всё это таймеры ядра и событие сокета. Ставится на готовое соединение, а не до
+ * connect: срок установки — свой (DUP_DIAL_MS). Отказ setsockopt (сокет не TCP — у стенда) не беда:
+ * остаётся прежний срок вопроса. */
+static void conn_tcp_watch(int fd) {
+    int on = 1, idle = DUP_TCP_KEEPIDLE_S, intvl = DUP_TCP_KEEPINTVL_S, cnt = 1;
+    unsigned dead = DUP_TCP_DEAD_MS;
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &dead, sizeof(dead));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+}
+
 /* Начать соединение по TCP без TLS (tcp://): неблокирующий connect в цикле. */
 static int tcp_dial(struct dup *up, struct dconn *c) {
     int fd = socket(up->srv.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (up->cfg.mark && setsockopt(fd, SOL_SOCKET, SO_MARK, &up->cfg.mark, sizeof(up->cfg.mark)) != 0) {
+    if (steer_sock_mark(fd, up->cfg.mark) != 0) {
         close(fd);
         return -1;
     }
@@ -627,7 +777,7 @@ static void up_dial(struct dup *up) {
     d->quic = quic_proto(up);
     d->timeout_ms = DUP_DIAL_MS;
     if (g_dup_ca_file) snprintf(d->ca, sizeof(d->ca), "%s", g_dup_ca_file);
-    long now = now_ms();
+    int64_t now = now_ms();
     d->cached_n = up->ad_n;
     d->cached_fresh = up->ad_n && now < up->ad_exp_ms;
     for (int i = 0; i < up->ad_n; i++) d->cached[i] = up->ad[i];
@@ -705,6 +855,7 @@ static void dial_event_cb(struct dial *d) {
     up->retry_at_ms = 0;
     up->err[0] = '\0';
     dial_free(d);
+    conn_tcp_watch(c->fd);
     conn_register(c, EPOLLIN);
     if (c->h2) {
         uint8_t hello[64];
@@ -728,15 +879,15 @@ static void q_on_early_rej(void *u) { ((struct dconn *)u)->qerej = 1; }
 static void q_on_data(void *u, int64_t sid, const uint8_t *d, size_t n, int fin) {
     struct dconn *c = u;
     struct dup *up = c->up;
-    for (int k = 0; k < g_req_cap; k++) {
+    for (int k = 0; k < g_req_hi; k++) {
         struct dreq *r = &RQ(k);
         if (!r->used || r->up != up || r->ci != cidx(c) || r->sid != sid) continue;
         /* Потолок буфера ответа — формат: длина сообщения 16 бит, значит кадр не больше 2 + 65535
-         * (doq.h). Больше — сервер нарушил формат, и это видно уже здесь, до накопления гигабайтов. */
-        if (r->rxn + n > 2u + DOQ_MSG_MAX) {
+         * (doq.h; у HTTP/3 — H3D_RX_MAX). Больше — сервер нарушил формат, и это видно уже здесь, до накопления гигабайтов. */
+        if (r->rxn + n > (h3_proto(up) ? H3D_RX_MAX : 2u + DOQ_MSG_MAX)) {
             r->rxbad = 1;
             r->rxfin = 1;
-            c->qerr = DOQ_PROTOCOL_ERROR;
+            c->qerr = h3_proto(up) ? H3D_E_MESSAGE_ERROR : DOQ_PROTOCOL_ERROR;
             return;
         }
         if (r->rxn + n > r->rxcap) {
@@ -756,7 +907,7 @@ static void q_on_data(void *u, int64_t sid, const uint8_t *d, size_t n, int fin)
 
 static void q_on_sclose(void *u, int64_t sid, uint64_t app_err) {
     struct dconn *c = u;
-    for (int k = 0; k < g_req_cap; k++) {
+    for (int k = 0; k < g_req_hi; k++) {
         struct dreq *r = &RQ(k);
         if (!r->used || r->up != c->up || r->ci != cidx(c) || r->sid != sid) continue;
         r->rxfin = 1;
@@ -767,8 +918,8 @@ static void q_on_sclose(void *u, int64_t sid, uint64_t app_err) {
 
 static void q_on_closed(void *u, int reason, const char *why) {
     struct dconn *c = u;
+    (void)reason;
     c->qclosed = 1;
-    c->qreason = reason;
     snprintf(c->qwhy, sizeof(c->qwhy), "%s", why ? why : "");
 }
 
@@ -776,12 +927,46 @@ static void q_on_closed(void *u, int reason, const char *why) {
  * обратных вызовов (см. struct dconn). */
 static void quic_reap(struct dconn *c) {
     struct dup *up = c->up;
-    for (int k = 0; k < g_req_cap && c->qc; k++) {
+    for (int k = 0; k < g_req_hi && c->qc; k++) {
         struct dreq *r = &RQ(k);
         if (!r->used || r->up != up || r->ci != cidx(c) || r->sid < 0) continue;
         const uint8_t *m = NULL;
         size_t ml = 0;
-        int rc = doq_take_answer(r->rx, r->rxn, &m, &ml);
+        int rc;
+        if (h3_proto(up)) {
+            /* DoH3: ответ целый, когда сервер закончил поток (FIN или закрытие); разбор — doh3.c. Код,
+             * не равный 200, — отказ сервера с причиной в журнале, соединение остаётся (как у DoH/h2). */
+            if (!r->rxfin) continue;
+            if (r->rxbad || !r->rxn) {
+                up_err(up, r->rxbad ? "DoH3: сервер сбросил поток вопроса" : "DoH3: поток закрыт без ответа");
+                req_finish(r, NULL, 0);
+                continue;
+            }
+            int hs = 0;
+            size_t bl = 0;
+            const char *why = "";
+            uint64_t he = 0;
+            rc = h3d_response(r->rx, r->rxn, 1, &hs, &bl, &why, &he);
+            if (rc == 1 && hs != 200) {
+                up_err(up, "DoH3: сервер ответил HTTP %d", hs);
+                req_finish(r, NULL, 0);
+                continue;
+            }
+            if (rc == 1 && bl < 12) { rc = -1; why = "тело ответа короче заголовка DNS"; he = H3D_E_MESSAGE_ERROR; }
+            if (rc < 0) {
+                char nb[24];
+                up_err(up, "DoH3: %s (%s)", why, h3d_errname(he, nb, sizeof(nb)));
+                /* Ошибка сообщения — беда одного вопроса; ошибки кадров и сжатия — всего соединения
+                 * (RFC 9114, 8.1; RFC 9204, 6): его и закрываем. */
+                if (he != H3D_E_MESSAGE_ERROR) c->qerr = he;
+                req_finish(r, NULL, 0);
+                continue;
+            }
+            m = r->rx;
+            ml = bl;
+        } else {
+            rc = doq_take_answer(r->rx, r->rxn, &m, &ml);
+        }
         if (rc == 1) {
             if (same_question(r, m, ml)) {
                 c->last_ms = now_ms();
@@ -792,7 +977,7 @@ static void quic_reap(struct dconn *c) {
             }
         } else if (rc < 0) {
             up_err(up, "DoQ: ответ нарушает формат RFC 9250 (%zu байт на потоке)", r->rxn);
-            c->qerr = DOQ_PROTOCOL_ERROR;
+            c->qerr = q_code_proto(up);
             r->rxfin = 1;                               /* поток не сбрасывать: сервер и так наказан */
             req_finish(r, NULL, 0);
         } else if (r->rxfin) {
@@ -814,7 +999,7 @@ static void quic_after(struct dconn *c) {
              * уходят заново на этом же соединении, ставшем готовым; попытка не тратится, это не сбой
              * вопроса. Ответа на них не будет, поэтому ждать его нельзя. */
             int i = cidx(c);
-            for (int k = 0; k < g_req_cap; k++) {
+            for (int k = 0; k < g_req_hi; k++) {
                 struct dreq *r = &RQ(k);
                 if (!r->used || r->up != up || r->ci != i) continue;
                 r->ci = -1;
@@ -827,6 +1012,22 @@ static void quic_after(struct dconn *c) {
             c->busy = 0;
             c->qerej = 0;
             up->q_early_rej++;
+        }
+        if (h3_proto(up)) {
+            /* HTTP/3: первым делом поток управления с SETTINGS (RFC 9114, 6.2.1; он живёт, пока живо
+             * соединение). Потоки кодировщика и декодировщика QPACK не открываются: таблицы нет. */
+            uint8_t cb[32];
+            size_t cn = h3d_control_open(cb, sizeof(cb));
+            int64_t csid = -1;
+            if (!cn || dupq_stream_open_uni(c->qc, &csid) != 0 ||
+                dupq_stream_send(c->qc, csid, cb, cn, 0) != (ssize_t)cn) {
+                up_err(up, "DoH3: поток управления не открылся");
+                up->qpos++;
+                conn_close(c, NULL);
+                up_backoff(up);
+                fail_waiting(up);
+                return;
+            }
         }
         c->st = CS_READY;
         c->last_ms = now_ms();
@@ -841,7 +1042,7 @@ static void quic_after(struct dconn *c) {
             /* Не дошли до конца рукопожатия: отказ TLS (имя в сертификате, корни, ALPN), порт
              * закрыт, сервер молчит. Следующая попытка — с другого адреса из выдачи и не раньше
              * паузы, вопросы, что ждали, получают SERVFAIL сейчас. */
-            up_err(up, "DoQ: рукопожатие с %.60s не удалось (%s)", up->cfg.u.host,
+            up_err(up, "%s: рукопожатие с %.60s не удалось (%s)", qname(up), up->cfg.u.host,
                    c->qwhy[0] ? c->qwhy : "нет ответа");
             up->qpos++;
             conn_close(c, NULL);
@@ -851,12 +1052,13 @@ static void quic_after(struct dconn *c) {
             /* Простаивающее соединение закрывается сервером или по молчанию (QC_CLOSE_IDLE) — не
              * сбой; сбой — закрытие под вопросами, о нём conn_close напишет в error. */
             char why[128];
-            snprintf(why, sizeof(why), "DoQ: соединение закрыто (%s)", c->qwhy);
+            snprintf(why, sizeof(why), "%s: соединение закрыто (%s)", qname(up), c->qwhy);
             conn_close(c, why);
         }
         return;
     }
-    if (c->qerr != DOQ_NO_ERROR) conn_close(c, "DoQ: сервер нарушил протокол — соединение закрыто");
+    if (c->qerr != 0) conn_close(c, h3_proto(up) ? "DoH3: сервер нарушил протокол — соединение закрыто"
+                                                  : "DoQ: сервер нарушил протокол — соединение закрыто");
 }
 
 /* Событие сокета QUIC или таймера. */
@@ -877,9 +1079,9 @@ static void quic_start(struct dup *up, struct dconn *c, const struct sockaddr_st
     const char *err = NULL;
     char ip[64] = "";
     unsigned port = up->cfg.u.port;
-    if (!dup_have_quic()) err = "в этой сборке нет QUIC: DoQ недоступен";
+    if (!dup_have_quic()) err = h3_proto(up) ? "в этой сборке нет QUIC: DoH3 недоступен" : "в этой сборке нет QUIC: DoQ недоступен";
     else if (an <= 0) err = "нет адреса сервера";
-    else if (!dupq_ready()) err = "нет корней для проверки сертификата DoQ";
+    else if (!dupq_ready()) err = "нет корней для проверки сертификата";
     if (!err) {
         const struct sockaddr_storage *a = &ad[up->qpos % (unsigned)an];
         if (a->ss_family == AF_INET6) inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)a)->sin6_addr, ip, sizeof(ip));
@@ -896,12 +1098,16 @@ static void quic_start(struct dup *up, struct dconn *c, const struct sockaddr_st
          * DOQ_NO_ERROR; срок QUIC чуть длиннее, чтобы он не сработал первым молча. Сервер вправе
          * договориться о меньшем: тогда соединение уйдёт раньше и пересоздастся вопросом. */
         cfg.idle_ms = (unsigned)DUP_IDLE_MS + 30000u;
-        cfg.early_data = 1;                    /* 0-RTT по билету, если он есть (dupq_early_ready) */
+        cfg.keepalive_ms = DUP_QUIC_KEEPALIVE_MS;
+        /* 0-RTT по билету, если он есть (dupq_early_ready). У DoH3 не берём: запрос HTTP/3 идёт после
+         * потока управления, а он открывается по завершении рукопожатия (quic_after). */
+        cfg.early_data = !h3_proto(up);
+        cfg.alpn = h3_proto(up) ? H3D_ALPN : DOQ_ALPN;
         struct dupq_ops ops = { .on_handshake = q_on_hs, .on_stream_data = q_on_data,
                                 .on_stream_close = q_on_sclose, .on_closed = q_on_closed,
                                 .on_early_rejected = q_on_early_rej };
         c->qhs = c->qclosed = c->qerej = 0;
-        c->qerr = DOQ_NO_ERROR;
+        c->qerr = 0;
         c->qwhy[0] = '\0';
         int rc = dupq_open(&cfg, &ops, c, &c->qc);
         if (rc != 0) {
@@ -920,7 +1126,7 @@ static void quic_start(struct dup *up, struct dconn *c, const struct sockaddr_st
     }
     if (err) {
         c->st = CS_FREE;
-        up_err(up, "DoQ: %s", err);
+        up_err(up, "%s: %s", qname(up), err);
         up->qpos++;
         up_backoff(up);
         fail_waiting(up);
@@ -938,7 +1144,7 @@ static void quic_start(struct dup *up, struct dconn *c, const struct sockaddr_st
     if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, c->qfd, &e) != 0) {
         c->qfd = -1;
         conn_close(c, NULL);
-        up_err(up, "DoQ: сокет не встал в epoll");
+        up_err(up, "%s: сокет не встал в epoll", qname(up));
         up_backoff(up);
         fail_waiting(up);
         return;
@@ -966,7 +1172,7 @@ static struct dconn *pick_conn(struct dup *up) {
 }
 
 static void up_kick(struct dup *up) {
-    for (int k = 0; k < g_req_cap; k++) {
+    for (int k = 0; k < g_req_hi; k++) {
         struct dreq *r = &RQ(k);
         if (!r->used || r->up != up || r->ci != -1) continue;
         struct dconn *c = pick_conn(up);
@@ -984,7 +1190,7 @@ static void up_kick(struct dup *up) {
         else if (c->qc && c->qclosed) { quic_after(c); k = -1; }  /* соединение умерло при отправке */
     }
     int waiting = 0;
-    for (int k = 0; k < g_req_cap; k++) if (RQ(k).used && RQ(k).up == up && RQ(k).ci == -1) waiting++;
+    for (int k = 0; k < g_req_hi; k++) if (RQ(k).used && RQ(k).up == up && RQ(k).ci == -1) waiting++;
     if (!waiting) return;
     /* Соединение есть, вопросы ждут потоков, а не второго соединения (DoQ; DoH по h2). */
     if ((quic_proto(up) || (up->cfg.u.proto == DNSP_DOH && up->hproto == 2)) && pick_conn(up)) return;
@@ -1002,7 +1208,7 @@ static void up_kick(struct dup *up) {
 /* ---- чтение ---------------------------------------------------------------------------------- */
 
 static struct dreq *find_by_wid(struct dup *up, int ci, uint16_t wid) {
-    for (int k = 0; k < g_req_cap; k++) {
+    for (int k = 0; k < g_req_hi; k++) {
         struct dreq *r = &RQ(k);
         if (r->used && r->up == up && r->ci == ci && r->wid == wid) return r;
     }
@@ -1056,8 +1262,19 @@ static int doh_parse(struct dconn *c) {
         c->close_after = 0;
         for (char *ln = strstr(h, "\r\n"); ln; ln = strstr(ln + 2, "\r\n")) {
             char *v = ln + 2;
-            if (ci_lower(v, "content-length:")) c->clen = strtol(v + 15, NULL, 10);
-            else if (ci_lower(v, "transfer-encoding:")) {
+            if (ci_lower(v, "content-length:")) {
+                char *start = v + 15;
+                start += strspn(start, " \t");
+                char *end;
+                long len = strtol(start, &end, 10);
+                end += strspn(end, " \t");
+                if (!isdigit((unsigned char)*start) || (*end && *end != '\r') ||
+                    len > DOQ_MSG_MAX || (c->clen >= 0 && c->clen != len)) {
+                    free(h);
+                    return -1;
+                }
+                c->clen = len;
+            } else if (ci_lower(v, "transfer-encoding:")) {
                 char *t = v + 18;
                 size_t l = strcspn(t, "\r\n");
                 for (size_t i = 0; i + 7 <= l; i++) if (strncasecmp(t + i, "chunked", 7) == 0) c->chunked = 1;
@@ -1096,12 +1313,25 @@ static int doh_parse(struct dconn *c) {
             if (o + l + 2 > have) { if (l == sizeof(sz) - 1) return -1; break; }
             if (body[o + l] != '\r' || body[o + l + 1] != '\n') return -1;
             sz[l] = '\0';
+            size_t digits = strspn(sz, "0123456789abcdefABCDEF");
+            if (!digits || (digits < l && sz[digits] != ';')) return -1;
             long cl = strtol(sz, NULL, 16);
-            if (cl < 0 || (size_t)cl > sizeof(dec)) return -1;
+            if (cl < 0 || (size_t)cl > sizeof(dec) - out) return -1;
             o += l + 2;
-            if (cl == 0) { done = o + 2 <= have; break; }
+            if (!cl) {
+                /* После последнего куска возможны завершающие поля. Их конец —
+                 * пустая строка, которая может прийти уже следующей записью TLS. */
+                while (o + 2 <= have) {
+                    const uint8_t *nl = memchr(body + o, '\r', have - o);
+                    if (!nl || nl + 1 == body + have) break;
+                    if (nl[1] != '\n') return -1;
+                    if (nl == body + o) { done = 1; break; }
+                    o = (size_t)(nl - body) + 2;
+                }
+                break;
+            }
             if (o + (size_t)cl + 2 > have) break;
-            if (out + (size_t)cl > sizeof(dec)) return -1;
+            if (memcmp(body + o + cl, "\r\n", 2)) return -1;
             memcpy(dec + out, body + o, (size_t)cl);
             out += (size_t)cl;
             o += (size_t)cl + 2;
@@ -1110,7 +1340,7 @@ static int doh_parse(struct dconn *c) {
         msg = dec;
         mlen = out;
     } else {
-        if ((long)have < c->clen) return c->clen > DUP_RBUF_MAX ? -1 : 0;
+        if ((long)have < c->clen) return 0;
         msg = c->rb + c->body_off;
         mlen = (size_t)c->clen;
     }
@@ -1137,7 +1367,7 @@ static void h2_rst(struct dconn *c, uint32_t sid, uint32_t code) {
 }
 
 static struct dreq *find_by_sid(struct dup *up, int ci, uint32_t sid) {
-    for (int k = 0; k < g_req_cap; k++) {
+    for (int k = 0; k < g_req_hi; k++) {
         struct dreq *r = &RQ(k);
         if (r->used && r->up == up && r->ci == ci && r->sid == (int64_t)sid) return r;
     }
@@ -1261,7 +1491,7 @@ static int h2_frames(struct dconn *c) {
             c->h2_go = 1;
             /* Потоки за last_stream_id сервер не обрабатывал: их вопросы уходят на новое соединение,
              * попытка не считается. Остальные дорабатывают на этом. */
-            for (int k = 0; k < g_req_cap; k++) {
+            for (int k = 0; k < g_req_hi; k++) {
                 struct dreq *r = &RQ(k);
                 if (r->used && r->up == up && r->ci == cidx(c) && r->sid > (int64_t)last) h2_requeue(c, r);
             }
@@ -1383,7 +1613,7 @@ static int h2_frames(struct dconn *c) {
     return 0;
 }
 
-static void conn_readable(struct dconn *c) {
+static void conn_read(struct dconn *c) {
     struct dup *up = c->up;
     if (c->st == CS_TCPCONN) {
         int err = 0;
@@ -1400,8 +1630,8 @@ static void conn_readable(struct dconn *c) {
         up->backoff_ms = 0;
         up->retry_at_ms = 0;
         up->err[0] = '\0';
+        conn_tcp_watch(c->fd);
         conn_ev(c, EPOLLIN);
-        up_kick(up);
         return;
     }
     /* Предел в 64 витка — против того, чтобы один сокет держал цикл, пока сервер шлёт без остановки;
@@ -1423,12 +1653,12 @@ static void conn_readable(struct dconn *c) {
             }
             if (got) c->qrx_ms = now_ms();
             if (c->h2) {
-                if (c->rn && h2_frames(c) != 0) { up_kick(up); return; }
+                if (c->rn && h2_frames(c) != 0) return;
             } else if (up->cfg.u.proto == DNSP_DOH) {
                 if (c->rn) {
                     int pr = doh_parse(c);
                     if (pr < 0) { conn_close(c, NULL); return; }
-                    if (pr == 1 && c->close_after) { conn_close(c, NULL); up_kick(up); return; }
+                    if (pr == 1 && c->close_after) { conn_close(c, NULL); return; }
                 }
             } else if (got) {
                 stream_frames(c);
@@ -1444,6 +1674,16 @@ static void conn_readable(struct dconn *c) {
             stream_frames(c);
         }
     }
+}
+
+/* Событие чтения соединения. Диспетчер ожидающих зовётся после ЛЮБОГО исхода: пришли ответы —
+ * освободились места под вопросы; соединение оборвалось (сервер закрыл простаивавшее как раз под
+ * вопросом, ядро сняло мёртвое по TCP_USER_TIMEOUT) — conn_close переставил его вопросы в ожидание,
+ * и им нужно новое соединение сейчас. Прежде после обрыва диспетчер не звался, и переставленный
+ * вопрос ждал, пока апстрим не спросит кто-нибудь ещё, — обычно до своего срока и отказа. */
+static void conn_readable(struct dconn *c) {
+    struct dup *up = c->up;
+    conn_read(c);
     up_kick(up);
 }
 
@@ -1453,7 +1693,9 @@ static void conn_writable(struct dconn *c) {
         ssize_t w = send(c->fd, c->wb + c->woff, c->wn - c->woff, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (w < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+            struct dup *up = c->up;
             conn_close(c, "запись в соединение не удалась");
+            up_kick(up);                        /* вопросы закрытого соединения — на новое */
             return;
         }
         c->woff += (size_t)w;
@@ -1469,7 +1711,8 @@ static int udp_open(struct dup *up) {
     if (!up->srv_ok) return -1;
     int fd = socket(up->srv.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    if (up->cfg.mark && setsockopt(fd, SOL_SOCKET, SO_MARK, &up->cfg.mark, sizeof(up->cfg.mark)) != 0) {
+    dnsd_rcvbuf(fd);                        /* ответы пачкой — как у сокета клиентов (proxy.c) */
+    if (steer_sock_mark(fd, up->cfg.mark) != 0) {
         close(fd);
         return -1;
     }
@@ -1495,7 +1738,7 @@ static int udp_send(struct dup *up, struct dreq *r) {
 static void udp_readable(struct dup *up) {
     for (int guard = 0; guard < 64; guard++) {
         uint8_t buf[4096];
-        ssize_t n = recv(up->ufd, buf, sizeof(buf), MSG_DONTWAIT);
+        ssize_t n = recv(up->ufd, buf, sizeof(buf), MSG_DONTWAIT | MSG_TRUNC);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -1508,7 +1751,7 @@ static void udp_readable(struct dup *up) {
         /* UDP-вопросы живут с ci == -2: не «ждёт соединения» (-1), а «в полёте по UDP». */
         if (!r) r = find_by_wid(up, -2, (uint16_t)((buf[0] << 8) | buf[1]));
         if (!r || r->tcp || !same_question(r, buf, (size_t)n)) continue;
-        if (buf[2] & 0x02) {                                      /* TC: то же самое по TCP */
+        if ((size_t)n > sizeof(buf) || (buf[2] & 0x02)) {                                      /* TC: то же самое по TCP */
             r->tcp = 1;
             r->ci = -1;
             up_kick(up);
@@ -1537,13 +1780,13 @@ static void up_retire(struct dup *up) {
         if (c->dial) { c->dial->cancel = 1; c->dial = NULL; }
         if (c->st != CS_FREE && c->st != CS_DIAL) {
             /* Вопросы без повтора: апстрима больше нет. */
-            for (int k = 0; k < g_req_cap; k++)
+            for (int k = 0; k < g_req_hi; k++)
                 if (RQ(k).used && RQ(k).up == up && RQ(k).ci == i) RQ(k).tries = 2;
             conn_close(c, NULL);
         }
         c->st = CS_FREE;
     }
-    for (int k = 0; k < g_req_cap; k++)
+    for (int k = 0; k < g_req_hi; k++)
         if (RQ(k).used && RQ(k).up == up) req_finish(&RQ(k), NULL, 0);
     if (up->ufd >= 0) {
         epoll_ctl(g_epfd, EPOLL_CTL_DEL, up->ufd, NULL);
@@ -1557,7 +1800,7 @@ static void up_retire(struct dup *up) {
 static int cfg_same(const struct dup_cfg *a, const struct dup_cfg *b) {
     if (strcmp(a->u.name, b->u.name) || strcmp(a->u.url, b->u.url) || strcmp(a->via, b->via) ||
         a->mark != b->mark || a->need_mark != b->need_mark || a->u.ips_n != b->u.ips_n ||
-        a->u.boot_n != b->u.boot_n || a->grp != b->grp || a->gm_n != b->gm_n)
+        a->u.boot_n != b->u.boot_n || a->grp != b->grp || a->gm_n != b->gm_n || a->u.frag != b->u.frag)
         return 0;
     /* Группа — те же члены на тех же местах настройки: паузы членов переживают перенастройку. */
     for (size_t i = 0; i < a->gm_n; i++) if (a->gm[i] != b->gm[i]) return 0;
@@ -1566,19 +1809,32 @@ static int cfg_same(const struct dup_cfg *a, const struct dup_cfg *b) {
     return 1;
 }
 
+/* Сами номера членов могли сохраниться при полной замене серверов.
+ * С такой группой нельзя продолжать ни старый обход, ни старые паузы. */
+static int group_same(const struct dup_cfg *group, const struct dup_cfg *cfg, size_t n) {
+    for (size_t i = 0; i < group->gm_n; i++) {
+        unsigned idx = group->gm[i];
+        if (idx >= n || idx >= g_dups_n || !cfg_same(&g_dups[idx]->cfg, &cfg[idx])) return 0;
+    }
+    return 1;
+}
+
 void dup_apply(const struct dup_cfg *c, size_t n) {
     /* Число апстримов не ограничено: таблицы прежних и новых — по n. */
     size_t oldn = g_dups_n;
-    struct dup **old = oldn ? malloc(oldn * sizeof(*old)) : NULL;
     struct dup **nw = n ? calloc(n, sizeof(*nw)) : NULL;
-    int *taken = oldn ? calloc(oldn, sizeof(int)) : NULL;
-    if ((oldn && (!old || !taken)) || (n && !nw)) { free(old); free(nw); free(taken); return; }
-    if (oldn) memcpy(old, g_dups, oldn * sizeof(*old));
+    uint8_t *taken = n && oldn ? calloc(oldn, 1) : NULL;
+    if (n && (!nw || (oldn && !taken))) goto failed;
     for (size_t i = 0; i < n; i++) {
+        if (c[i].grp && !group_same(&c[i], c, n)) continue;
         for (size_t j = 0; j < oldn; j++)
-            if (!taken[j] && cfg_same(&old[j]->cfg, &c[i])) { taken[j] = 1; nw[i] = old[j]; break; }
+            if (!taken[j] && cfg_same(&g_dups[j]->cfg, &c[i])) {
+                taken[j] = 1;
+                nw[i] = g_dups[j];
+                break;
+            }
     }
-    for (size_t j = 0; j < oldn; j++) if (!taken[j]) up_retire(old[j]);
+    for (size_t j = 0; j < oldn; j++) if (!taken || !taken[j]) up_retire(g_dups[j]);
     for (size_t i = 0; i < n; i++) {
         if (nw[i]) continue;
         struct dup *up = NULL;
@@ -1588,15 +1844,17 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
             if (g_store_n == g_store_cap) {
                 size_t nc = g_store_cap ? g_store_cap * 2 : 8;
                 struct dup **ns = realloc(g_store, nc * sizeof(*ns));
-                if (!ns) continue;
+                if (!ns) goto failed;
                 g_store = ns;
                 g_store_cap = nc;
             }
             up = calloc(1, sizeof(*up));
-            if (!up) continue;
+            if (!up) goto failed;
             g_store[g_store_n++] = up;
         }
         unsigned gen = up->gen;
+        uint8_t *keepw = up->wid_used;          /* карта номеров вопросов — тоже; без вопросов она пуста */
+        if (keepw) memset(keepw, 0, 8192);
         struct dconn **keepc = up->c;           /* соединения (их блоки) переживают переназначение */
         int keep_n = up->c_n, keep_cap = up->c_cap;
         free(up->ips_own);                      /* личные копии адресов прежней настройки */
@@ -1604,6 +1862,7 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         free(up->gm_own);                       /* и номеров членов группы, их паузы */
         free(up->gp);
         memset(up, 0, sizeof(*up));
+        up->wid_used = keepw;
         up->c = keepc;
         up->c_n = keep_n;
         up->c_cap = keep_cap;
@@ -1616,23 +1875,19 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         if (up->cfg.u.ips_n) {
             up->ips_own = memdup(up->cfg.u.ips, up->cfg.u.ips_n * sizeof(*up->cfg.u.ips));
             up->cfg.u.ips = up->ips_own;
-            if (!up->ips_own) up->cfg.u.ips_n = 0;
+            if (!up->ips_own) goto failed;
         }
         if (up->cfg.u.boot_n) {
             up->boot_own = memdup(up->cfg.u.boot, up->cfg.u.boot_n * sizeof(*up->cfg.u.boot));
             up->cfg.u.boot = up->boot_own;
-            if (!up->boot_own) up->cfg.u.boot_n = 0;
+            if (!up->boot_own) goto failed;
         }
         up->cfg.gm = NULL;
         if (up->cfg.grp && c[i].gm_n) {
             /* Группа: свои копии номеров членов и место паузы на каждого (dupgrp.c). */
             up->gm_own = memdup(c[i].gm, c[i].gm_n * sizeof(*c[i].gm));
             up->gp = calloc(c[i].gm_n, sizeof(*up->gp));
-            if (!up->gm_own || !up->gp) {
-                free(up->gm_own); free(up->gp);
-                up->gm_own = NULL; up->gp = NULL;
-                up->cfg.gm_n = 0;
-            }
+            if (!up->gm_own || !up->gp) goto failed;
             up->cfg.gm = up->gm_own;
         } else {
             up->cfg.gm_n = 0;
@@ -1662,16 +1917,19 @@ void dup_apply(const struct dup_cfg *c, size_t n) {
         }
         nw[i] = up;
     }
-    if (n > g_dups_cap) {
-        struct dup **nd = realloc(g_dups, n * sizeof(*nd));
-        if (nd) { g_dups = nd; g_dups_cap = n; }
-    }
+    free(g_dups);
+    g_dups = nw;
+    g_dups_n = n;
+    free(taken);
+    return;
+failed:
+    /* Новые номера уже используются правилами. До следующей таблицы
+     * безопаснее отказать, чем отправить вопрос серверу под прежним номером. */
+    for (size_t k = 0; k < g_store_n; k++) up_retire(g_store[k]);
     g_dups_n = 0;
-    if (n <= g_dups_cap)
-        for (size_t i = 0; i < n; i++) g_dups[g_dups_n++] = nw[i];
-    free(old);
     free(nw);
     free(taken);
+    fprintf(stderr, "steer dnsd: не хватило памяти на таблицу апстримов, апстримы отключены\n");
 }
 
 int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
@@ -1688,11 +1946,19 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
         return -1;
     }
     if (quic_proto(up) && !dup_have_quic()) {
-        up_err(up, "в этой сборке нет QUIC: DoQ недоступен");
+        up_err(up, "в этой сборке нет QUIC: %s недоступен", qname(up));
         return -1;
     }
+    /* Сначала найти свободный номер и только потом занимать место вопроса.
+     * Памяти на карту нет или все номера заняты — отказ без коллизии. */
+    if (!up->wid_used) up->wid_used = calloc(8192, 1);
+    if (!up->wid_used) return -1;
+    uint16_t wid = up->next_id;
+    while (up->wid_used[wid >> 3] & (1u << (wid & 7)))
+        if (++wid == up->next_id) return -1;
+    up->next_id = (uint16_t)(wid + 1);
     struct dreq *r = NULL;
-    for (int k = 0; k < g_req_cap; k++) if (!RQ(k).used) { r = &RQ(k); break; }
+    for (int k = g_req_free; k < g_req_cap; k++) if (!RQ(k).used) { r = &RQ(k); break; }
     if (!r) {
         /* Мест нет — новый блок; растёт до нехватки памяти, а число вопросов в полёте держит
          * очередь ожидающих резолвера (MAX_PENDING). */
@@ -1703,6 +1969,8 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     int slot = r->slot;
     memset(r, 0, offsetof(struct dreq, q));
     r->slot = slot;
+    g_req_free = slot + 1;
+    if (slot >= g_req_hi) g_req_hi = slot + 1;
     r->sid = -1;                                        /* DoQ: поток ещё не открыт */
     memcpy(r->q, q, n);
     r->qn = (uint16_t)n;
@@ -1710,13 +1978,8 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     r->up = up;
     r->up_gen = up->gen;
     r->oid = (uint16_t)((q[0] << 8) | q[1]);
-    for (;;) {                                          /* номер, не занятый другим вопросом апстрима */
-        r->wid = up->next_id++;
-        int taken = 0;
-        for (int k = 0; k < g_req_cap; k++)
-            if (&RQ(k) != r && RQ(k).used && RQ(k).up == up && RQ(k).wid == r->wid) taken = 1;
-        if (!taken) break;
-    }
+    r->wid = wid;
+    up->wid_used[wid >> 3] |= (uint8_t)(1u << (wid & 7));
     r->q[0] = (uint8_t)(r->wid >> 8);
     r->q[1] = (uint8_t)r->wid;
     r->cb = cb;
@@ -1724,27 +1987,60 @@ int dup_ask(size_t idx, const uint8_t *q, size_t n, dup_done_fn cb, void *ctx) {
     r->t0 = now_ms();
     r->deadline = r->t0 + DUP_REQ_MS;
     r->ci = -1;
+    r->hseq = ++g_req_seq;
     if (up->cfg.u.proto == DNSP_UDP) {
         r->ci = -2;
+        req_rekey(r);
         if (udp_send(up, r) != 0) {
             up_err(up, "UDP: %s", strerror(errno));
-            r->used = 0;
+            req_release(r);
             return -1;
         }
         return 0;
     }
     if (now_ms() < up->retry_at_ms && !pick_conn(up)) {
-        r->used = 0;
+        req_release(r);
         return -1;                                     /* пауза после неудачи: отказ сразу */
     }
+    req_rekey(r);
     up_kick(up);
     if (!r->used) return 0;                             /* отказ уже отдан обратным вызовом */
     return 0;
 }
 
+/* Место pending уже снято. Оставлять его копию до таймаута нельзя:
+ * очередная пачка клиента порождала ещё столько же вопросов и повторов. */
+int dup_cancel_one(dup_done_fn cb, void *ctx) {
+    for (int k = 0; k < g_req_hi; k++) {
+        struct dreq *r = &RQ(k);
+        if (!r->used || r->cb != cb || r->ctx != ctx) continue;
+        struct dup *up = r->up;
+        struct dconn *c = r->ci >= 0 ? CN(up, r->ci) : NULL;
+        r->cb = NULL;
+        req_finish(r, NULL, 0);          /* освобождает также поток HTTP/2 или QUIC */
+        if (c) {
+            /* В HTTP/1.1 старый ответ неотличим от ответа на следующий вопрос. */
+            if (up->cfg.u.proto == DNSP_DOH && !c->h2) conn_close(c, NULL);
+            else if (!quic_proto(up) && !c->h2 && c->busy > 0) c->busy--;
+            up_kick(up);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void dup_cancel(dup_done_fn cb, void *ctx) {
+    if (!dup_cancel_one(cb, ctx)) grp_cancel(cb, ctx);
+}
+
 int dup_event(void *ptr, uint32_t evs) {
+    /* Сокеты origdst передают указатель на int из массива. Пока метка
+     * не проверена, у указателя нет ни типа, ни выравнивания struct dtag. */
+    if (!ptr) return 0;
+    uint32_t magic;
+    memcpy(&magic, ptr, sizeof(magic));
+    if (magic != DTAG_MAGIC) return 0;
     struct dtag *t = ptr;
-    if (!t || t->magic != DTAG_MAGIC) return 0;
     switch (t->kind) {
     case DT_UDP: {
         struct dup *up = t->obj;
@@ -1770,51 +2066,112 @@ int dup_event(void *ptr, uint32_t evs) {
     return 1;
 }
 
+/* Соединение QUIC к моменту at молчит дольше, чем молчит живой путь с PING (DUP_QUIC_QUIET_MS). */
+static int quic_quiet(const struct dconn *c, int64_t at) { return at - c->qrx_ms > DUP_QUIC_QUIET_MS; }
+
+/* Сколько вопрос r ждёт первого пакета от сервера, прежде чем соединение c считается мёртвым.
+ * Зовётся, пока после вопроса пакетов не было (qrx_ms <= t0), поэтому qrx_ms здесь — последний
+ * пакет ДО вопроса: по нему и видно, ушёл ли вопрос в соединение, которое уже молчало. */
+static long quic_dead_ms(const struct dreq *r, const struct dconn *c) {
+    return quic_quiet(c, r->t0) ? DUP_QUIC_DEAD_QUIET_MS : DUP_QUIC_DEAD_MS;
+}
+
+/* Ближайший срок вопроса: общий срок ответа, а раньше него — повтор по UDP или проверка мёртвого
+ * соединения QUIC, пока они ещё возможны (условия те же, что в tick_req). */
+static int64_t req_due(const struct dreq *r) {
+    const struct dup *up = r->up;
+    int64_t t = r->deadline;
+    if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && r->t0 + DUP_UDP_RETRY_MS < t)
+        t = r->t0 + DUP_UDP_RETRY_MS;
+    if (quic_proto(up) && r->sid >= 0 && r->tries == 0 && r->ci >= 0 &&
+        CN(up, r->ci)->st == CS_READY && CN(up, r->ci)->qrx_ms <= r->t0 &&
+        r->t0 + quic_dead_ms(r, CN(up, r->ci)) < t)
+        t = r->t0 + quic_dead_ms(r, CN(up, r->ci));
+    return t;
+}
+
+/* Что делает срок с вопросом r в момент now: повтор по UDP, закрытие мёртвого соединения QUIC или
+ * отказ по сроку ответа. Тело прежнего прохода dup_tick. */
+static void tick_req(struct dreq *r, int64_t now) {
+    struct dup *up = r->up;
+    if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && now - r->t0 >= DUP_UDP_RETRY_MS &&
+        now < r->deadline) {
+        r->tries = 1;
+        udp_send(up, r);
+        return;
+    }
+    if (quic_proto(up) && r->sid >= 0 && r->tries == 0 && r->ci >= 0 && now < r->deadline &&
+        CN(up, r->ci)->st == CS_READY && CN(up, r->ci)->qrx_ms <= r->t0 &&
+        now - r->t0 >= quic_dead_ms(r, CN(up, r->ci))) {
+        /* Ни пакета от сервера с тех пор, как ушёл вопрос: соединение мертво (DUP_QUIC_DEAD_MS, а
+         * молчавшее и до вопроса — DUP_QUIC_DEAD_QUIET_MS). conn_close переставит этот вопрос и
+         * остальные в ожидание, up_kick заведёт соединение. */
+        struct dconn *dc = CN(up, r->ci);
+        up_err(up, "%s: сервер молчит %ld мс — соединение пересоздаётся", qname(up), (long)(now - dc->qrx_ms));
+        conn_close(dc, NULL);
+        up_kick(up);
+        return;
+    }
+    if (now < r->deadline) return;
+    int ci = r->ci;
+    /* Причина, названная сервером или соединением после ухода вопроса (HTTP 505, сброс потока,
+     * отказ TLS), полезнее общего «нет ответа»: её и оставляем в last_error. */
+    if (!(up->err[0] && up->err_ms >= r->t0)) up_err(up, "нет ответа за %d мс", DUP_REQ_MS);
+    int silent = ci >= 0 && ci < up->c_n && CN(up, ci)->qrx_ms <= r->t0;
+    req_finish(r, NULL, 0);
+    if (ci >= 0 && CN(up, ci)->st == CS_READY) {
+        /* HTTP/2, DoT и TCP: остальные вопросы соединения живы (поток брошенного вопроса h2
+         * req_finish сбросил); соединение рвём, только если с ухода вопроса от сервера не пришло
+         * ни байта (мёртвый путь). Иначе мёртвое DoT-соединение принимало бы все вопросы апстрима,
+         * пока ядро не бросит повторы TCP (tcp_retries2 — десятки минут). */
+        int closed = 1;
+        if (up->cfg.u.proto == DNSP_DOH && CN(up, ci)->h2) { if (silent) conn_close(CN(up, ci), NULL); else closed = 0; }
+        else if (up->cfg.u.proto == DNSP_DOH) conn_close(CN(up, ci), NULL);
+        else if (!quic_proto(up)) {                                            /* у DoQ — req_finish */
+            if (CN(up, ci)->busy > 0) CN(up, ci)->busy--;
+            if (silent) conn_close(CN(up, ci), NULL); else closed = 0;
+        } else closed = 0;
+        /* Вопросы закрытого соединения conn_close переставил в ожидание — отправить их сейчас (по
+         * другому соединению или новому), а не в следующий раз, когда кто-нибудь спросит апстрим. */
+        /* На живом HTTP/2 освобождение последнего разрешённого потока
+         * тоже будит очередь. Нового события чтения может уже не быть. */
+        if (closed || CN(up, ci)->h2 || quic_proto(up)) up_kick(up);
+    }
+}
+
+/* Убрать с вершины кучи записи, которых уже нет в живых: вопрос закончен, место занято другим
+ * вопросом, срок отодвинут новой записью. */
+static void heap_clean(void) {
+    while (g_heap_n) {
+        const struct hent *e = &g_heap[0];
+        const struct dreq *r = e->slot < g_req_cap ? &RQ(e->slot) : NULL;
+        if (r && r->used && r->hseq == e->seq && r->hkey == e->due) return;
+        heap_pop();
+    }
+}
+
 void dup_tick(void) {
-    long now = now_ms();
-    for (int k = 0; k < g_req_cap; k++) {
-        struct dreq *r = &RQ(k);
-        if (!r->used) continue;
-        struct dup *up = r->up;
-        if (up->cfg.u.proto == DNSP_UDP && r->ci == -2 && r->tries == 0 && now - r->t0 >= DUP_UDP_RETRY_MS &&
-            now < r->deadline) {
-            r->tries = 1;
-            udp_send(up, r);
-            continue;
-        }
-        if (quic_proto(up) && r->sid >= 0 && r->tries == 0 && r->ci >= 0 && now - r->t0 >= DUP_QUIC_DEAD_MS &&
-            now < r->deadline && CN(up, r->ci)->st == CS_READY && CN(up, r->ci)->qrx_ms <= r->t0) {
-            /* Ни пакета от сервера с тех пор, как ушёл вопрос: соединение мертво (DUP_QUIC_DEAD_MS).
-             * conn_close переставит этот вопрос и остальные в ожидание, up_kick заведёт соединение. */
-            struct dconn *dc = CN(up, r->ci);
-            up_err(up, "DoQ: сервер молчит %d мс — соединение пересоздаётся", DUP_QUIC_DEAD_MS);
-            conn_close(dc, NULL);
-            up_kick(up);
-            k = -1;                                     /* таблицу вопросов сдвинули: с начала */
-            continue;
-        }
-        if (now < r->deadline) continue;
-        int ci = r->ci;
-        /* Причина, названная сервером или соединением после ухода вопроса (HTTP 505, сброс потока,
-         * отказ TLS), полезнее общего «нет ответа»: её и оставляем в last_error. */
-        if (!(up->err[0] && up->err_ms >= r->t0)) up_err(up, "нет ответа за %d мс", DUP_REQ_MS);
-        int silent = ci >= 0 && ci < up->c_n && CN(up, ci)->qrx_ms <= r->t0;
-        req_finish(r, NULL, 0);
-        if (ci >= 0 && CN(up, ci)->st == CS_READY) {
-            /* HTTP/2, DoT и TCP: остальные вопросы соединения живы (поток брошенного вопроса h2
-             * req_finish сбросил); соединение рвём, только если с ухода вопроса от сервера не пришло
-             * ни байта (мёртвый путь). Иначе мёртвое DoT-соединение принимало бы все вопросы апстрима,
-             * пока ядро не бросит повторы TCP (tcp_retries2 — десятки минут). */
-            int closed = 1;
-            if (up->cfg.u.proto == DNSP_DOH && CN(up, ci)->h2) { if (silent) conn_close(CN(up, ci), NULL); else closed = 0; }
-            else if (up->cfg.u.proto == DNSP_DOH) conn_close(CN(up, ci), NULL);
-            else if (!quic_proto(up)) {                                            /* у DoQ — req_finish */
-                if (CN(up, ci)->busy > 0) CN(up, ci)->busy--;
-                if (silent) conn_close(CN(up, ci), NULL); else closed = 0;
-            } else closed = 0;
-            /* Вопросы закрытого соединения conn_close переставил в ожидание — отправить их сейчас (по
-             * другому соединению или новому), а не в следующий раз, когда кто-нибудь спросит апстрим. */
-            if (closed) { up_kick(up); k = -1; }
+    int64_t now = now_ms();
+    if (g_heap_lost) {
+        g_heap_lost = 0;
+        for (int k = 0; k < g_req_hi; k++)
+            if (RQ(k).used && !RQ(k).hkey) req_rekey(&RQ(k));
+    }
+    for (;;) {
+        heap_clean();
+        if (!g_heap_n || g_heap[0].due > now) break;
+        struct hent e = g_heap[0];
+        heap_pop();
+        struct dreq *r = &RQ(e.slot);
+        r->hkey = 0;
+        tick_req(r, now);
+        if (r->used && r->hseq == e.seq) {
+            /* Срок не наступил или действие его не сняло — не раньше следующей миллисекунды: иначе
+             * вопрос, чей срок «уже» и который ничего не сдвинул, крутил бы этот цикл вечно. */
+            int64_t due = req_due(r);
+            if (due <= now) due = now + 1;
+            if (heap_push(due, r->slot, r->hseq) == 0) r->hkey = due;
+            else g_heap_lost = 1;
         }
     }
     for (size_t i = 0; i < g_dups_n; i++) {
@@ -1829,6 +2186,11 @@ void dup_tick(void) {
              * дескрипторы впрок. */
             long idle = k == 0 ? DUP_IDLE_MS : 30000L;
             if (c->st == CS_READY && !c->busy && now - c->last_ms > idle) conn_close(c, NULL);
+            /* QUIC без вопросов: PING и его повторы остались без ответа — путь мёртв, и узнаём мы это
+             * сейчас, а не с первым вопросом клиента (DUP_QUIC_LOST_MS). Под вопросами то же решает
+             * срок вопроса (tick_req). */
+            if (c->qc && c->st == CS_READY && !c->busy && now - c->qrx_ms > DUP_QUIC_LOST_MS)
+                conn_close(c, NULL);
             /* tcp:// (и TCP после усечённого UDP): connect идёт в цикле, и без своего срока SYN в никуда
              * держал бы место «соединяемся» столько, сколько ядро его повторяет (около двух минут), —
              * новое соединение всё это время не заводится. Срок — как у установки TLS в потоке. */
@@ -1844,17 +2206,10 @@ void dup_tick(void) {
 }
 
 int dup_wait_ms(void) {
-    long now = now_ms(), best = grp_deadline();
-    for (int k = 0; k < g_req_cap; k++) {
-        if (!RQ(k).used) continue;
-        long t = RQ(k).deadline;
-        if (RQ(k).ci == -2 && RQ(k).tries == 0 && RQ(k).t0 + DUP_UDP_RETRY_MS < t)
-            t = RQ(k).t0 + DUP_UDP_RETRY_MS;
-        if (RQ(k).sid >= 0 && RQ(k).tries == 0 && RQ(k).ci >= 0 && quic_proto(RQ(k).up) &&
-            CN(RQ(k).up, RQ(k).ci)->qrx_ms <= RQ(k).t0 && RQ(k).t0 + DUP_QUIC_DEAD_MS < t)
-            t = RQ(k).t0 + DUP_QUIC_DEAD_MS;
-        if (best < 0 || t < best) best = t;
-    }
+    int64_t now = now_ms(), best = grp_deadline();
+    heap_clean();
+    if (g_heap_n && (best < 0 || g_heap[0].due < best)) best = g_heap[0].due;
+    if (g_heap_lost && (best < 0 || now + 100 < best)) best = now + 100;
     /* Соединения DoQ живут и без вопросов: проснуться к таймеру QUIC (потерянный пакет, конец
      * рукопожатия, простой) и к сроку нашего закрытия простаивающего соединения. */
     for (size_t i = 0; i < g_dups_n; i++) {
@@ -1862,16 +2217,22 @@ int dup_wait_ms(void) {
         for (int k = 0; k < up->c_n; k++) {
             struct dconn *c = CN(up, k);
             if (c->st == CS_TCPCONN) {
-                long t = c->last_ms + DUP_DIAL_MS + 1;
+                int64_t t = c->last_ms + DUP_DIAL_MS + 1;
                 if (best < 0 || t < best) best = t;
                 continue;
+            }
+            /* Лишние соединения TCP, DoT и DoH закрываются и в тишине.
+             * В dup_tick сравнение строгое, поэтому будим через ещё 1 мс. */
+            if (c->st == CS_READY && !c->busy) {
+                int64_t t = c->last_ms + (k == 0 ? DUP_IDLE_MS : 30000L) + 1;
+                if (best < 0 || t < best) best = t;
             }
             if (!c->qc || (c->st != CS_READY && c->st != CS_QHS)) continue;
             int qt = dupq_timeout_ms ? dupq_timeout_ms(c->qc) : -1;
             if (qt >= 0 && (best < 0 || now + qt < best)) best = now + qt;
             if (c->st == CS_READY && !c->busy) {
-                long t = c->last_ms + (k == 0 ? DUP_IDLE_MS : 30000L);
-                if (best < 0 || t < best) best = t;
+                int64_t t = c->qrx_ms + DUP_QUIC_LOST_MS + 1;       /* PING без ответа: закрыть (dup_tick) */
+                if (t < best) best = t;
             }
         }
     }
@@ -1880,12 +2241,27 @@ int dup_wait_ms(void) {
 }
 
 int dup_busy(void) {
-    for (int k = 0; k < g_req_cap; k++) if (RQ(k).used) return 1;
+    for (int k = 0; k < g_req_hi; k++) if (RQ(k).used) return 1;
     return grp_busy();
 }
 
 void dup_close_all(void) {
     dup_apply(NULL, 0);
+}
+
+/* Уйдёт ли вопрос к апстриму сразу: по UDP — всегда, по соединению — когда готовое есть (у QUIC —
+ * ещё и не молчащее дольше PING). Нет — вопросу сперва ждать рукопожатия: группа failover тогда
+ * страхуется следующим сервером раньше (dupgrp.c, GRP_STEP_COLD_MS). */
+int dup_warm(const struct dup *up) {
+    if (!stream_proto(up)) return 1;
+    int64_t now = now_ms();
+    for (int i = 0; i < up->c_n; i++) {
+        const struct dconn *c = CN(up, i);
+        if (c->st != CS_READY || (c->h2 && c->h2_go)) continue;
+        if (c->qc && quic_quiet(c, now)) continue;
+        return 1;
+    }
+    return 0;
 }
 
 const char *dup_state(const struct dup *up) {
@@ -1910,30 +2286,39 @@ static const char *proto_name(int p) {
     case DNSP_DOT: return "dot";
     case DNSP_DOH: return "doh";
     case DNSP_QUIC: return "doq";
+    case DNSP_DOH3: return "doh3";
     default: return "?";
     }
 }
 
+const char *dup_error(size_t idx) {
+    if (idx >= g_dups_n || !g_dups[idx] || !g_dups[idx]->err[0]) return NULL;
+    return g_dups[idx]->err;
+}
+
 void dup_render(FILE *f) {
-    long now = now_ms();
+    int64_t now = now_ms();
     for (size_t i = 0; i < g_dups_n; i++) {
         const struct dup *up = g_dups[i];
         int conns = 0, queued = 0;
         for (int k = 0; k < up->c_n; k++) conns += CN(up, k)->st == CS_READY;
-        for (int k = 0; k < g_req_cap; k++) queued += RQ(k).used && RQ(k).up == up;
+        for (int k = 0; k < g_req_hi; k++) queued += RQ(k).used && RQ(k).up == up;
+        if (i) fputc(',', f);
+        fputs("{\"name\":", f);
+        jsonw_str(f, up->cfg.u.name);
+        fputs(",\"url\":", f);
+        jsonw_str(f, up->cfg.grp ? "" : up->cfg.u.url);
         if (up->cfg.grp) {
-            /* Группа серверов: свои поля (dupgrp.c), имя и пустой url — как у сервера. */
-            fprintf(f, "%s{\"name\":\"%s\",\"url\":\"\",", i ? "," : "", up->cfg.u.name);
+            fputc(',', f);
             grp_render(f, up);
             fputs(",\"error\":null,\"error_ago\":null}", f);
             continue;
         }
-        fprintf(f, "%s{\"name\":\"%s\",\"url\":\"%s\",\"proto\":\"%s\",\"via\":", i ? "," : "",
-                up->cfg.u.name, up->cfg.u.url, proto_name(up->cfg.u.proto));
-        if (up->cfg.via[0]) fprintf(f, "\"%s\"", up->cfg.via); else fputs("null", f);
+        fprintf(f, ",\"proto\":\"%s\",\"via\":", proto_name(up->cfg.u.proto));
+        if (up->cfg.via[0]) jsonw_str(f, up->cfg.via); else fputs("null", f);
         fprintf(f, ",\"state\":\"%s\",\"conns\":%d,\"inflight\":%d,\"sent\":%lu,\"ok\":%lu,\"failed\":%lu,"
                    "\"last_ok_ago\":", dup_state(up), conns, queued, up->q_sent, up->q_ok, up->q_fail);
-        if (up->ok_ms) fprintf(f, "%ld", (now - up->ok_ms) / 1000); else fputs("null", f);
+        if (up->ok_ms) fprintf(f, "%ld", (long)((now - up->ok_ms) / 1000)); else fputs("null", f);
         /* DoQ: сколько вопросов ушло в 0-RTT и сколько раз сервер его отверг. Только когда 0-RTT был. */
         if (up->q_early || up->q_early_rej)
             fprintf(f, ",\"early\":%lu,\"early_rejected\":%lu", up->q_early, up->q_early_rej);
@@ -1944,10 +2329,11 @@ void dup_render(FILE *f) {
                 if (*p == '"' || *p == '\\') fputc('\\', f);
                 if ((unsigned char)*p >= 0x20) fputc(*p, f);
             }
-            fprintf(f, "\",\"error_ago\":%ld", (now - up->err_ms) / 1000);
+            fprintf(f, "\",\"error_ago\":%ld", (long)((now - up->err_ms) / 1000));
         } else {
             fputs("null,\"error_ago\":null", f);
         }
+        if (up->cfg.u.proto == DNSP_DOH3) fputs(",\"http\":\"h3\"", f);
         /* DoH: по какому HTTP говорит сервер (выбор ALPN при последнем соединении). */
         if (up->cfg.u.proto == DNSP_DOH && up->hproto)
             fprintf(f, ",\"http\":\"%s\"", up->hproto == 2 ? "h2" : "http/1.1");

@@ -43,7 +43,9 @@
 
 Источник: review PR splify2/steer [#11](https://github.com/splify2/steer/pull/11)–[#27](https://github.com/splify2/steer/pull/27). Замечания относятся к предложенному upstream-коду и требуют сверки с текущей веткой MCRF; наличие дефектов в текущем приложении не подтверждено. Оценки сложности и статусы — в [подтаблице Android-пула](../README.md#доработки-после-review-steer).
 
-Последовательность: П0 — аудит двойного close fd → socket-prepare/protect вспомогательных сетевых путей; П1 — DNS TTL/CNAME и очистка synthetic IPv6 → фиксированные лимиты и очереди proxy → негативные тесты DNS/.srs/regex/handshake; П2 — событийное ожидание вместо polling → C/JNI API для reuse DNS/.srs matching; П3 — TCP для host-owned TUN.
+Последовательность: П0 — аудит двойного close fd → socket-prepare/protect вспомогательных сетевых путей; П1 — DNS TTL/CNAME и очистка synthetic IPv6 → фиксированные лимиты и очереди proxy → негативные тесты DNS/.srs/regex/handshake; П2 — событийное ожидание вместо polling → C/JNI API для reuse DNS/.srs matching.
+
+П3. [Steer 2.5.1](../work/steer-android-port/android-vpn/README.md) принимает TCP и UDP из TUN приложения через `stack_run_fd`. Hysteria 2 использует цикл событий Steer. На устройстве осталось проверить подключение, DNS, правила приложений, защиту сокетов и остановку с повторным запуском.
 
 ## Объективные ограничения
 

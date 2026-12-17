@@ -1743,7 +1743,7 @@ val candidateFatRuntimeVerified = if(p1SteerCandidate||p2SteerCandidate){
                 groovy.json.JsonSlurper().parse(stream) as Map<*,*>
             }
             require(caps["mcrf_snapshot_model"].toString()=="2"&&caps["candidate_only"]==true&&caps["runtime_accepted"]==false&&
-                caps["independent_probe"]=="native_https_204_fresh_worker_v1"){"Exact unaccepted P2 independent-probe candidate required"}
+                caps["independent_probe"]=="native_https_204_parallel_fresh_worker_v1"){"Exact unaccepted P2 independent-probe candidate required"}
         }
         val runtime=aar.getInputStream(requireNotNull(aar.getEntry("classes.jar"))).use {stream->ZipInputStream(stream).use {jar->
             buildMap<String,ByteArray>{while(true){val entry=jar.nextEntry?:break;if(entry.name.endsWith(".class")&&(entry.name.startsWith("kotlin/")||entry.name.startsWith("org/jetbrains/annotations/")))put(entry.name,jar.readBytes())}}

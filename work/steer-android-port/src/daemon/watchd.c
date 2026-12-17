@@ -1,12 +1,11 @@
-/* Сторож выходов в демоне: `steer daemon --watch` вместо `steer failover --loop`.
+/* Сторож выходов в демоне: `steer daemon --watch`.
  *
  * Шаг 3 устройства 1.8 (docs/architecture.md, «4а»): таймер и события netlink в цикле демона,
  * память выходов — в памяти демона. Проход тот же, что у `steer failover`, — автомат прохода
  * failover.c (fo_pass_start), а не его копия; отличается только то, где лежит память между
  * проходами (fostate.h), кто зовёт проход и куда уходят его новости.
  *
- * ВКЛЮЧАЕТСЯ ФЛАГОМ. До шага 6 procd и init по-прежнему держат `steer failover --loop`, а демон
- * на телефоне поднят всегда. Два сторожа сразу дрались бы за одни и те же таблицы выходов и
+ * ВКЛЮЧАЕТСЯ ФЛАГОМ. Демон на телефоне поднят всегда. Два сторожа сразу дрались бы за одни и те же таблицы выходов и
  * оживляли бы одни и те же устройства дважды, поэтому демон сторожит только с `--watch`, а
  * сервис, который его так запускает, обязан снять старый круг.
  *
@@ -20,10 +19,7 @@
  * одного процесса (тот же стенд считает процессы в своём пространстве PID). Устройство
  * автомата и что в нём по-прежнему синхронно — в failover.c, «ПРОХОД — КОНЕЧНЫЙ АВТОМАТ».
  *
- * Раньше (6c0cecf) проход шёл в ребёнке — копии демона без exec, с ответом по трубе: пробы и
- * оживление ждали синхронно, а неблокирующий проход был бы второй логикой рядом с
- * `steer failover`. Теперь автомат у них общий — `steer failover` крутит его на своём цикле до
- * конца прохода, — и копия с трубой ушли.
+ * Автомат общий с `steer failover`: тот крутит его на своём цикле до конца прохода.
  *
  * Спека прохода — своя копия спеки демона (проход пишет в неё выбранные устройства, а apply
  * посреди прохода может заменить спеку демона); память — прямо память демона: проход кладёт
@@ -31,15 +27,26 @@
  * Предел прохода остаётся (WATCHD_PASS_MAX_S): каждое ожидание автомата имеет свой срок, но
  * проход, который его всё же превысит, прерывается — с уборкой правила пробы и команды.
  *
- * РАСПИСАНИЕ — как у `failover --loop` (watch.c): первый проход при старте, следующий — через
+ * РАСПИСАНИЕ: первый проход при старте, следующий — через
  * период после конца предыдущего; событие сети (RTMGRP_LINK, адреса IPv4/IPv6) — внеочередной
- * проход через WATCH_SETTLE_S секунд после первого события пачки. На роутере (plat()->netifd)
- * события, пришедшие за время прохода, — следы его же ifdown/ifup, и они выбрасываются; на
- * телефоне сторож интерфейсы не трогает, и событие за время прохода настоящее — после прохода
- * ещё один через WATCH_SETTLE_S. Смена спеки в памяти демона (apply, reload, SIGHUP) — тоже
- * внеочередной проход: `failover --loop` перечитывал спеку на каждом проходе, демон — при смене.
+ * проход через WATCH_SETTLE_S секунд после первого события пачки. Смена спеки в памяти демона
+ * (apply, reload, SIGHUP) — тоже внеочередной проход. Проход, в котором у выхода началась серия
+ * молчания устройства, несущего его трафик (итог FO_PASS_RETRY; failover.c, «СОМНЕНИЕ»), зовёт
+ * следующий через WATCH_RETRY_S, а не через период: приговор выносится по серии проходов, и
+ * ждать её по минуте на шаг значило бы держать мёртвый туннель лишние минуты.
+ *
+ * СОБЫТИЯ ВО ВРЕМЯ ПРОХОДА. Проход на роутере сам шумит событиями сети: оживляя устройство, он
+ * делает ifdown/ifup (или перезапускает помощника, или перенастраивает awg), и события об ЭТОМ
+ * устройстве — следы его же работы: проход их видит сам (ждёт подъёма) и нового прохода они не
+ * стоят. Какие устройства проход оживляет, он говорит сам (fo_pass_on_revive), и выбрасываются
+ * события только о них — по имени и по номеру устройства. Раньше выбрасывалось ВСЁ, что пришло
+ * за проход, а проход с оживлением идёт до ≈70 с: вернувшийся за это время WAN (PPPoE
+ * переподключился) оставался незамеченным, и выход, которому проход только что поставил
+ * on_fail, лежал до следующего периода. Теперь чужое событие за время прохода — ещё один проход
+ * через WATCH_SETTLE_S после него; потерянные события (ENOBUFS) считаются чужими. На телефоне
+ * сторож интерфейсы не трогает, и там чужим было и остаётся любое событие.
  * В тишине демон просыпается только таймером периода (timerfd на CLOCK_MONOTONIC: во сне
- * устройства он стоит и не будит его) — не чаще, чем `--loop`.
+ * устройства он стоит и не будит его).
  *
  * ВЫКЛЮЧЕННЫЙ ДВИЖОК — НОЛЬ ПРОБУЖДЕНИЙ (требование батареи телефона). Демон работает и при
  * выключенном движке — он же управляющий сокет, — но сторожить тогда нечего: правила снял init, а
@@ -61,7 +68,7 @@
  * таймере — случайно, а не по устройству.
  *
  * ПАМЯТЬ ВЫХОДОВ — в демоне: `active`, `latency`, `restart-*` (fostate.h) и замеры awg
- * (awg_hs_memory, как у `--loop`). status демона берёт выбор устройств отсюда. `active` при
+ * (awg_hs_memory). status демона берёт выбор устройств отсюда. `active` при
  * этом ещё и отражается в файл — только при изменении, как и раньше: до шага 6 status, diag и
  * apply подкомандой (rpcd на роутере, дети демона) читают выбор сторожа из файла, и без него
  * apply привязал бы таблицу пула к первому кандидату в обход выбора сторожа. `latency` и
@@ -82,8 +89,8 @@
  * здоровья помощника в памяти (fostate.h), — а не из файлов probe-* и xsteer-*.json, которые
  * помощники с трубой событий и не пишут; обфускатор выхода interface оживляется перезапуском в
  * супервизоре демона (supd_restart), а не сигналом экземпляру procd через ubus. Смена состояния
- * помощника vless или xsteer (up, down, процесс вышел после up) — внеочередной проход через
- * WATCH_SETTLE_S, как событие сети: упавший туннель не ждёт периода. Клиент vless, следящий за
+ * помощника vless или xsteer (up, down, процесс вышел после up) — внеочередной проход без ожидания
+ * стабилизации сети: упавший туннель не ждёт периода. Клиент vless, следящий за
  * узлом сам (up с watch), говорит down и о потерянном узле — и выход уходит в отказ или группа на
  * другого члена тем же проходом, без пробы TCP (fostate.h). Без --supervise источник — прежние
  * файлы.
@@ -120,9 +127,9 @@
  * событие: RTM_NEWLINK приходит и на каждую смену состояния (порт моста, carrier, up), и сверка
  * на каждое такое была бы компиляцией на пустом месте; новый номер бывает только у нового
  * устройства. Только там, где устройства раздачи постоянны (plat()->lan_devs_persist — роутер):
- * на телефоне ingress не ставится вовсе. События за время прохода и перед ним по-прежнему
- * выбрасываются для прохода (следы его же ifdown/ifup), но устройства раздачи из них разбираются
- * всегда — выброшенное пересоздание моста оставило бы цепочку снятой до следующего прохода. */
+ * на телефоне ingress не ставится вовсе. Устройства раздачи разбираются из каждого события, и из
+ * того, что для прохода выброшено (следы его же оживления): выброшенное пересоздание моста
+ * оставило бы цепочку снятой до следующего прохода. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,6 +154,8 @@
 #include "nftdump.h"
 #include "folat.h"
 #include "watchd.h"
+#include "exitwatch.h"
+#include "rtnl.h"
 
 #define LOG_WW "steer[warn] watch: "
 
@@ -155,6 +164,12 @@
  * мёртвых устройств. Прерывается с уборкой (fo_pass_abort). С запасом: восемь выходов по восемь
  * мёртвых устройств с оживлением и замером — это минуты, а не десять. */
 #define WATCHD_PASS_MAX_S 600
+/* Срок растёт с числом выходов: на сервере с сотнями выходов проход честно идёт дольше, и
+ * постоянные десять минут прерывали бы его и записывали бы «проход завис» там, где он жив. */
+#define WATCHD_PASS_PER_OUT_S 10
+static long watchd_pass_max_s(const struct spec *sp) {
+    return WATCHD_PASS_MAX_S + (long)sp->out_n * WATCHD_PASS_PER_OUT_S;
+}
 /* События прохода копятся в растущем массиве (watchd_ev): их столько, сколько решений у выходов
  * за проход, а выходов не 16 (раньше — 64 записи, и события сверх них молча пропадали). */
 
@@ -238,6 +253,19 @@ struct fo_hmem {
  * прежним путём, по файлам: пишет их тот, кто его поднял. */
 static int hmem_state(struct fo_hsrc *hs, const char *out, struct fo_hstate *h) {
     const struct helper_state *st = helper_state_of(((struct fo_hmem *)hs)->d, out);
+    /* Член группы, о котором её помощник сказал своё (модуль steer-warpbox проверяет туннель сам раз в
+     * 30 с — эхо-запросами через устройство): приговор без пробы, как у помощника, который следит за
+     * узлом сам (watch). «Мёртв» — группа уходит с него в этом же проходе, не дожидаясь, пока устареет
+     * рукопожатие; «жив» — без своей пробы. «Не сказано» — решает обычная мера вида. */
+    struct steerd *d=((struct fo_hmem *)hs)->d;
+    const struct output *o=d->have ? out_by_name(d->sp,out) : NULL;
+    int mv = st && !(o && o->verdict_ttl) ? -1 : supd_member_verdict(d,out);
+    if (mv >= 0) {
+        h->st = mv ? FO_HS_UP : FO_HS_DOWN;
+        h->node = h->total = 0;
+        h->watch = 1;
+        return 0;
+    }
     if (!st) return fo_hsrc_files.ops->state(&fo_hsrc_files, out, h);
     h->node = h->total = 0;
     /* Процесс жив и сам следит за узлом (последний его up — с watch, evline.h): UP — приговор без
@@ -248,7 +276,7 @@ static int hmem_state(struct fo_hsrc *hs, const char *out, struct fo_hstate *h) 
         h->node = (int)st->nonode;
         h->total = (int)st->total;
     } else if (!st->running) {
-        h->st = FO_HS_DOWN;
+        h->st = FO_HS_STOPPED;
     } else if (st->up) {
         h->st = FO_HS_UP;
     } else if (st->known) {
@@ -287,6 +315,9 @@ struct wev {
     char *alive;                  /* имена живых членов через запятую — в куче, любой длины */
 };
 
+/* Keep a confirmed helper/latency event when netlink also asks for a follow-up. */
+enum { WATCH_PENDING_SETTLE = 1, WATCH_PENDING_READY = 2 };
+
 struct watchd {
     struct steerd *d;
     struct loop *l;
@@ -313,6 +344,13 @@ struct watchd {
      * 0 — устройства нет. */
     struct { char name[IFNAMSIZ]; int idx; } *lan;   /* растёт по числу устройств спеки */
     size_t lan_n, lan_cap;
+    /* Устройства, которые идущий проход взялся оживлять (шапка, «СОБЫТИЯ ВО ВРЕМЯ ПРОХОДА»): имя
+     * и номер на момент оживления — пересозданное устройство приходит с новым номером, а
+     * событие об адресе исчезнувшего несёт только старый. */
+    struct { char name[IFNAMSIZ]; int idx; } *rev;
+    size_t rev_n, rev_cap;
+    int foreign;                  /* дочитанное содержало событие не об оживляемом устройстве */
+    int retry;                    /* проход просил следующий раньше периода (FO_PASS_RETRY) */
 };
 
 /* Сбросить очередь событий: alive у каждого — своя строка в куче. */
@@ -396,21 +434,81 @@ static void watchd_lan_msg(struct watchd *w, const struct nlmsghdr *h) {
     watchd_lan_set(w, name, h->nlmsg_type == RTM_NEWLINK ? ifi->ifi_index : 0);
 }
 
-/* Дочитать сокет событий сети: 1 — было хоть одно событие (как watch_nl_drain). Устройства
- * раздачи разбираются всегда, даже когда событие для прохода выбрасывается. Переполнение
- * (ENOBUFS: события потеряны) — номера устройств раздачи сверяются с ядром заново. */
+/* Проход взялся оживлять устройство dev (fo_pass_on_revive) — события о нём до конца прохода
+ * его собственные. */
+static void watchd_reviving(void *arg, const char *dev) {
+    struct watchd *w = arg;
+    if (strlen(dev) >= IFNAMSIZ) return;
+    for (size_t i = 0; i < w->rev_n; i++)
+        if (!strcmp(w->rev[i].name, dev)) return;
+    if (w->rev_n == w->rev_cap) {
+        size_t nc = w->rev_cap ? w->rev_cap * 2 : 4;
+        void *nr = realloc(w->rev, nc * sizeof(*w->rev));
+        if (!nr) return;              /* без памяти события устройства сочтутся чужими: лишний проход */
+        w->rev = nr;
+        w->rev_cap = nc;
+    }
+    snprintf(w->rev[w->rev_n].name, IFNAMSIZ, "%s", dev);
+    w->rev[w->rev_n].idx = (int)if_nametoindex(dev);
+    w->rev_n++;
+}
+
+/* Событие сети h — об устройстве, которое идущий проход оживляет? Ссылка узнаётся по имени и
+ * номеру, адрес — по номеру: прежнему (устройство уже снято, имени у номера нет) или нынешнему
+ * (устройство пересоздано под тем же именем). Не событие ссылки или адреса — тоже «да»: это
+ * служебные сообщения netlink, а не перемена в сети. */
+static int watchd_msg_own(const struct watchd *w, const struct nlmsghdr *h) {
+    int idx = 0;
+    char name[IFNAMSIZ] = "";
+    if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK) {
+        const struct ifinfomsg *ifi = NLMSG_DATA(h);
+        size_t hl = NLMSG_ALIGN(sizeof(*ifi));
+        if (h->nlmsg_len < NLMSG_HDRLEN + hl) return 1;
+        idx = ifi->ifi_index;
+        const struct rtattr *a = (const struct rtattr *)((const char *)ifi + hl);
+        int left = (int)(h->nlmsg_len - NLMSG_HDRLEN - hl);
+        for (; RTA_OK(a, left); a = RTA_NEXT(a, left))
+            if (a->rta_type == IFLA_IFNAME) {
+                size_t n = RTA_PAYLOAD(a);
+                if (n >= sizeof(name)) n = sizeof(name) - 1;
+                memcpy(name, RTA_DATA(a), n);
+                name[n] = '\0';
+            }
+    } else if (h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR) {
+        if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) return 1;
+        idx = (int)((const struct ifaddrmsg *)NLMSG_DATA(h))->ifa_index;
+    } else {
+        return 1;
+    }
+    for (size_t i = 0; i < w->rev_n; i++) {
+        if (name[0] && !strcmp(name, w->rev[i].name)) return 1;
+        if (idx && (idx == w->rev[i].idx || idx == (int)if_nametoindex(w->rev[i].name))) return 1;
+    }
+    return 0;
+}
+
+/* Дочитать сокет событий сети: 1 — было хоть одно событие (как watch_nl_drain). Было ли среди
+ * них чужое — не об устройстве, которое идущий проход оживляет, — ложится в w->foreign (вне
+ * прохода таких устройств нет, и чужое — всякое). Устройства раздачи разбираются всегда, даже
+ * когда событие для прохода выбрасывается. Переполнение (ENOBUFS: события потеряны) — номера
+ * устройств раздачи сверяются с ядром заново, а потерянное считается чужим. */
 static int watchd_drain(struct watchd *w) {
     if (w->nl < 0) return 0;
     _Alignas(struct nlmsghdr) char buf[8192];
     int any = 0, lost = 0;
     ssize_t r;
     while ((r = recv(w->nl, buf, sizeof(buf), 0)) > 0 || (r < 0 && errno == ENOBUFS)) {
-        any = 1;
-        if (r < 0) { lost = 1; continue; }
-        if (!watchd_lan_on(w)) continue;
+        if (r < 0) { any = lost = 1; w->foreign = 1; continue; }
         size_t m = (size_t)r;
-        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, m); h = NLMSG_NEXT(h, m))
-            watchd_lan_msg(w, h);
+        for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, m); h = NLMSG_NEXT(h, m)) {
+            if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE) {
+                if (rtnl_main_path_event(h)) any = w->foreign = 1;
+                continue;
+            }
+            any = 1;
+            if (!watchd_msg_own(w, h)) w->foreign = 1;
+            if (watchd_lan_on(w)) watchd_lan_msg(w, h);
+        }
     }
     if (lost && watchd_lan_on(w) && w->d->have)
         for (size_t i = 0; i < w->d->sp->lan_dev_n; i++)
@@ -435,7 +533,12 @@ static void watchd_settle(struct watchd *w) {
 static void watchd_period(struct watchd *w) {
     w->settling = 0;
     if (watchd_dormant(w)) { loop_timer_stop(w->tm); return; }
-    loop_timer_set(w->tm, w->cf.period_s * 1000L);
+    /* Серия молчания у выхода (FO_PASS_RETRY) — следующий проход раньше; период короче
+     * WATCH_RETRY_S (стенды) остаётся периодом. */
+    long s = w->cf.period_s;
+    if (w->retry && s > WATCH_RETRY_S) s = WATCH_RETRY_S;
+    w->retry = 0;
+    loop_timer_set(w->tm, s * 1000L);
 }
 
 static void watchd_timer(struct loop *l, struct loop_timer *t, void *arg) {
@@ -467,12 +570,15 @@ static void watchd_nl(struct loop *l, int fd, uint32_t ev, void *arg) {
     (void)fd;
     if (!watchd_drain(w)) return;
     if (watchd_dormant(w)) return;
-    /* Во время прохода: на роутере — следы его же ifdown/ifup (выбрасываются после прохода),
-     * на телефоне — настоящее событие, и после прохода нужен ещё один. */
+    /* Во время прохода: событие об устройстве, которое проход сам оживляет, — след его работы и
+     * выбрасывается; чужое — настоящее, и после прохода нужен ещё один (шапка, «СОБЫТИЯ ВО
+     * ВРЕМЯ ПРОХОДА»). На телефоне сторож интерфейсы не трогает — там настоящее любое. */
     if (w->run) {
-        if (!plat()->netifd) w->pending = 1;
+        if (!plat()->netifd || w->foreign) w->pending |= WATCH_PENDING_SETTLE;
+        w->foreign = 0;
         return;
     }
+    w->foreign = 0;
     watchd_settle(w);
 }
 
@@ -482,13 +588,53 @@ void watchd_spec_changed(struct watchd *w) {
      * РАЗДАЧИ»). Только при открытом сокете: без него событий и не будет. */
     if (w->nl >= 0) watchd_lan_seed(w);
     if (watchd_dormant(w)) return;
-    if (w->run) w->pending = 1;
+    if (w->run) w->pending |= WATCH_PENDING_SETTLE;
     else watchd_settle(w);
 }
 
 void watchd_helper_changed(struct watchd *w) {
     watchd_spec_changed(w);
 }
+
+/* No topology debounce for a confirmed result. A running pass owns its spec
+ * and probes: never abort it; coalesce one immediate pass after completion. */
+void watchd_helper_ready(struct watchd *w) {
+    if (!w || watchd_dormant(w)) return;
+    if (w->run) { w->pending |= WATCH_PENDING_READY; return; }
+    w->eventful = 1;
+    w->settling = 1;
+    loop_timer_set(w->tm, 0);
+}
+
+static void watchd_schedule_next(struct watchd *w) {
+    if (w->pending) {
+        int ready = w->pending & WATCH_PENDING_READY;
+        w->pending = 0;
+        if (ready) watchd_helper_ready(w);
+        else watchd_settle(w);
+    } else {
+        watchd_period(w);
+    }
+}
+
+#ifdef STEER_WATCH_FIXTURE
+/* Drive the scheduler without opening the real watcher's netlink socket. */
+struct watchd *watchd_fixture(int on, int hold, int running) {
+    static struct watchd w;
+    w = (struct watchd){ .on = on, .hold = hold, .nl = -1 };
+    if (running) w.run = (void *)&w;
+    return &w;
+}
+void watchd_fixture_network_event(struct watchd *w) {
+    if (w->run) w->pending |= WATCH_PENDING_SETTLE;
+    else watchd_settle(w);
+}
+void watchd_fixture_complete(struct watchd *w) {
+    w->run = NULL;
+    watchd_schedule_next(w);
+}
+struct fo_run **watchd_fixture_pass(struct watchd *w) { return &w->run; }
+#endif
 
 /* ---- проход ------------------------------------------------------------------------------ */
 
@@ -594,25 +740,34 @@ static void watchd_after(struct watchd *w) {
     w->eventful = 0;
     /* Таймеры замеров групп latency — по спеке, которую проход только что прошёл (новая группа
      * получает свой, ушедшая теряет). */
-    if (!watchd_dormant(w)) folat_sync(w->lat);
-    /* На роутере события за время прохода — следы его же ifdown/ifup (см. шапку). */
-    if (plat()->netifd) watchd_drain(w);
-    if (w->pending) {
-        w->pending = 0;
-        watchd_settle(w);
-    } else {
-        watchd_period(w);
+    if (!watchd_dormant(w)) { folat_sync(w->lat); exitwatch_sync(w->sp,w->cf.period_s); }
+    /* На роутере недочитанное за время прохода — следы его же оживления, кроме событий о чужих
+     * устройствах: те зовут ещё один проход (шапка, «СОБЫТИЯ ВО ВРЕМЯ ПРОХОДА»). Со следующего
+     * события оживляемых устройств нет: то, что придёт о них ПОСЛЕ прохода (netifd поднимает
+     * интерфейс не мгновенно), — повод пройти ещё раз и вернуть выход. */
+    if (plat()->netifd) {
+        watchd_drain(w);
+        if (w->foreign) w->pending |= WATCH_PENDING_SETTLE;
     }
+    w->foreign = 0;
+    w->rev_n = 0;
+    watchd_schedule_next(w);
 }
 
 /* Итог FO_PASS_REVIVE — член группы v2 молчал, и его оживление отложено (fo_pass_defer_revive):
  * группа в этом проходе уже ушла на живого члена, а оживление — в следующем, через успокоение. */
 static void watchd_pass_done(void *arg, int res) {
     struct watchd *w = arg;
+    if (res & FO_PASS_PREEMPTED) {
+        w->run = NULL;
+        watchd_schedule_next(w);
+        return;
+    }
     if (res & FO_PASS_REVIVE) {
         w->revive_next = 1;
-        w->pending = 1;
+        w->pending |= WATCH_PENDING_SETTLE;
     }
+    if (res & FO_PASS_RETRY) w->retry = 1;
     watchd_after(w);
 }
 
@@ -620,7 +775,7 @@ static void watchd_kill(struct loop *l, struct loop_timer *t, void *arg) {
     (void)l; (void)t;
     struct watchd *w = arg;
     if (!w->run) return;
-    fprintf(stderr, LOG_WW "проход идёт дольше %d с — прерываю\n", WATCHD_PASS_MAX_S);
+    fprintf(stderr, LOG_WW "проход идёт дольше %ld с — прерываю\n", watchd_pass_max_s(w->sp));
     fo_pass_abort(w->run);
     /* Выбор прерванного прохода не записан (active кладётся в конце) — и его события тоже не
      * уходят: следующий проход решит заново и скажет сам. */
@@ -713,9 +868,7 @@ static void watchd_lat_kick(void *arg, const char *group) {
     if (watchd_dormant(w)) return;
     fprintf(stderr, "steer[info] watch: %s: по замеру быстрее другой член — внеочередной проход\n",
             group);
-    if (w->run) { w->pending = 1; return; }
-    w->settling = 1;
-    loop_timer_set(w->tm, 0);
+    watchd_helper_ready(w);
 }
 
 static void watchd_pass_start(struct watchd *w) {
@@ -745,7 +898,12 @@ static void watchd_pass_start(struct watchd *w) {
     if (w->lat) fo_pass_lat_extern(w->run);
     if (!w->revive_next) fo_pass_defer_revive(w->run);
     w->revive_next = 0;
-    loop_timer_set(w->kill_tm, WATCHD_PASS_MAX_S * 1000L);
+    /* Что успело прийти до прохода — уже в нём; оживляемые устройства — с чистого листа. */
+    w->rev_n = 0;
+    w->foreign = 0;
+    w->retry = 0;
+    fo_pass_on_revive(w->run, watchd_reviving, w);
+    loop_timer_set(w->kill_tm, watchd_pass_max_s(w->sp) * 1000L);
 }
 
 /* ---- заведение и уход ------------------------------------------------------------------ */
@@ -822,7 +980,7 @@ struct watchd *watchd_start(struct steerd *d, const struct watchd_conf *c, int o
         free(buf);
     }
     w->mem.mirror = 1;
-    /* Замеры awg — в памяти процесса, как у `failover --loop`. */
+    /* Замеры awg — в памяти процесса. */
     awg_hs_memory(1);
     /* Правило пробы, оставшееся от сторожа, убитого SIGKILL (прежний круг, прежний демон), —
      * один раз при старте: свои правила проход снимает сам (и при отмене). */
@@ -855,6 +1013,7 @@ void watchd_enable(struct watchd *w, int on) {
     }
     loop_timer_stop(w->kill_tm);
     loop_timer_stop(w->tm);
+    exitwatch_sync(NULL,0);
     w->settling = w->pending = 0;
     watchd_nl_down(w);
     /* И замеры групп: выключенный движок — ни одного пробуждения. */
@@ -872,17 +1031,19 @@ void watchd_release(struct watchd *w) {
 
 void watchd_preempt(struct watchd *w) {
     if (!w || !w->run) return;
-    fo_pass_abort(w->run);
-    w->run = NULL;
     wev_clear(w);
     loop_timer_stop(w->kill_tm);
-    w->pending = 0;
+    w->rev_n = w->foreign = 0;
+    w->pending |= WATCH_PENDING_SETTLE;
+    if (fo_pass_preempt(w->run)) return;
+    w->run = NULL;
     /* Следующий проход — после успокоения (он сверит всё заново по ядру и памяти); таймер периода
      * был снят на время прохода. */
-    watchd_settle(w);
+    watchd_schedule_next(w);
 }
 
 void watchd_stop(struct watchd *w) {
+    exitwatch_sync(NULL,0);
     if (w && w->run) {
         fo_pass_abort(w->run);
         w->run = NULL;

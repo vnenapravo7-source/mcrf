@@ -14,8 +14,8 @@
  *
  * ВЫВОД ТОТ ЖЕ. Ответ демона несёт код возврата, stdout и stderr одноимённой подкоманды — их
  * клиент и печатает, байт в байт, и выходит тем же кодом. Отказ самого сервера без кода
- * (denied, internal, bad-request…) — не ответ на вопрос, и клиент тогда тоже отдаёт команду
- * движку: прежнее поведение лучше отказа, который раньше не случался.
+ * (denied, internal, bad-request…) обычно передаётся движку, но для отправленного apply исход
+ * неизвестен: повторять его в обход демона нельзя.
  *
  * К ТОМУ ЛИ ДЕМОНУ. Сокет — STEER_SOCKET или путь платформы. Демон на нём может обслуживать
  * другую спеку или другой каталог состояния (стенд, ручной запуск с --spec), и тогда ответ на
@@ -48,6 +48,8 @@
  * кодов подкоманд (0, 1 — поломка, 2 — отказ разбора), чтобы init.d мог сказать «демон не
  * запущен» отдельно от «reload не прошёл». */
 #define EXIT_NODAEMON 3
+/* Исход отправленного apply неизвестен: повтор может применить его второй раз. */
+#define EXIT_UNKNOWN 4
 
 static char **g_argv;
 static char g_engine[PATH_MAX + 16];
@@ -137,7 +139,7 @@ static int parse_call(int argc, char **argv, struct call *c) {
         }
         if (fa && !strcmp(a, "--fast")) { c->fast = 1; continue; }
         if (dr && !strcmp(a, "--dry-run")) { c->dry_run = 1; continue; }
-        if (pos && a[0] != '-' && a[0] && npos < pos) {
+        if (pos && (a[0] != '-' || (!strcmp(c->cmd, "select") && npos == 1 && !strcmp(a, "--auto"))) && a[0] && npos < pos) {
             if (npos++ == 0) c->pos = a;
             else c->pos2 = a;
             continue;
@@ -158,7 +160,7 @@ static int parse_call(int argc, char **argv, struct call *c) {
 
 static int write_all(int fd, const char *p, size_t n) {
     while (n) {
-        ssize_t w = write(fd, p, n);
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         p += w;
@@ -208,21 +210,34 @@ static int do_subscribe(void) {
     if (s < 0) return -1;
     if (write_all(s, "subscribe\n", 10) != 0) { close(s); return -1; }
     char buf[16384];
-    ssize_t m;
-    int first = 1, ok = 0;
-    while ((m = read(s, buf, sizeof(buf))) > 0 || (m < 0 && errno == EINTR)) {
-        if (m <= 0) continue;
-        if (first) {
-            /* Код выхода — по первой строке, ответу на сам subscribe. */
-            ok = memmem(buf, (size_t)m, "\"code\":0", 8) != NULL &&
-                 memmem(buf, (size_t)m, "\"error\":", 8) == NULL;
-            first = 0;
+    size_t used = 0;
+    int first = 1, rc = 2;
+    for (;;) {
+        ssize_t m = read(s, buf + used, sizeof(buf) - used);
+        if (m < 0 && errno == EINTR) continue;
+        if (m <= 0) break;
+        if (fwrite(buf + used, 1, (size_t)m, stdout) != (size_t)m || fflush(stdout)) {
+            rc = 1;
+            break;
         }
-        fwrite(buf, 1, (size_t)m, stdout);
-        fflush(stdout);
+        if (!first) continue;
+        /* Ответ и первое событие могут прийти вместе, сам ответ — по частям.
+         * Запоминаем только первую строку, выводим поток без задержки. */
+        char *nl = memchr(buf + used, '\n', (size_t)m);
+        used += (size_t)m;
+        rc = 1;    /* Пока нет конца строки, ответ оборван. Код 2 — только без ответа. */
+        if (!nl && used < sizeof(buf)) continue;
+        if (nl) {
+            *nl = 0;
+            struct ctlcall_resp r;
+            if (ctlcall_parse(buf, &r) == 0 && r.has_code && !r.code && !r.error.p) rc = 0;
+            ctlcall_resp_free(&r);
+        }
+        first = 0;
+        used = 0;
     }
     close(s);
-    return first ? 2 : ok ? 0 : 1;
+    return rc;
 }
 
 int main(int argc, char **argv) {
@@ -282,9 +297,17 @@ int main(int argc, char **argv) {
     char *raw = NULL;
     for (int tries = 0;; tries++) {
         /* Срок ответа: apply у демона идёт до 420 с (план и применение), сверх того — зависание. */
-        raw = ctlcall_roundtrip(line, body, body_n, 600);
+        int sent = 0;
+        raw = ctlcall_roundtrip_sent(line, body, body_n, 600, &sent);
         if (!raw || ctlcall_parse(raw, &r) != 0) {
+            if (raw) ctlcall_resp_free(&r);
             free(raw);
+            if (!strcmp(c.cmd, "apply") && sent) {
+                free(body);
+                fprintf(stderr, "steer: apply: исход неизвестен — ответ демона потерян или "
+                                "некорректен; проверьте состояние перед повтором\n");
+                return EXIT_UNKNOWN;
+            }
             if (readonly || kind == K_ROUTE) {
                 if (!readonly) fprintf(stderr, "steer[warn] демон не ответил на %s — "
                                                "исполняю ядром\n", c.cmd);
@@ -305,22 +328,50 @@ int main(int argc, char **argv) {
     free(raw);
     free(body);
 
+    if (!strcmp(c.cmd, "apply") && r.error.p && !strcmp(r.error.p, "busy")) {
+        fprintf(stderr, "steer: apply: демон занят — повторите позже\n");
+        ctlcall_resp_free(&r);
+        return 1;
+    }
     if (!r.has_code) {
-        /* Отказ сервера без исполнения: прежний путь — движок — лучше отказа, которого раньше не
-         * было. Только демону принадлежащие команды отказом и отвечают. */
+        /* Для apply отсутствие кода не доказывает отсутствие исполнения. Для остальных команд
+         * сохраняется прежний fallback; команды только демона отвечают отказом. */
+        if (!strcmp(c.cmd, "apply")) {
+            fprintf(stderr, "steer: apply: исход неизвестен — ответ демона без кода; "
+                            "проверьте состояние перед повтором\n");
+            ctlcall_resp_free(&r);
+            return EXIT_UNKNOWN;
+        }
         if (kind == K_ROUTE) run_engine();
         fprintf(stderr, "steer: %s: %s\n", c.cmd, r.message.p ? r.message.p :
                 r.error.p ? r.error.p : "демон отказал");
+        ctlcall_resp_free(&r);
         return 1;
     }
     /* Обрезанный вывод читающей команды — повторить движком целиком, а не отдать обрубок. */
     if (r.truncated && readonly) run_engine();
     if (r.err.n) fwrite(r.err.p, 1, r.err.n, stderr);
+    /* Слово отказа подкоманды: демон вынул строку JSON из stderr в ecode и args — при STEER_ERR_JSON=1 вернуть её, как
+     * печатает подкоманда в командной строке (docs/errors.md). error — первая строка stderr без «steer: ». */
+    if (r.ecode.p && r.args.p && getenv("STEER_ERR_JSON")) {
+        const char *t = r.err.p ? r.err.p : "";
+        if (!strncmp(t, "steer: ", 7)) t += 7;
+        fputs("{\"ok\":false,\"error\":\"", stderr);
+        for (; *t && *t != '\n'; t++) {
+            unsigned char ch = (unsigned char)*t;
+            if (ch == '"' || ch == '\\') fprintf(stderr, "\\%c", ch);
+            else if (ch < 0x20) fprintf(stderr, "\\u%04x", ch);
+            else fputc(ch, stderr);
+        }
+        fprintf(stderr, "\",\"code\":\"%s\",\"args\":%s}\n", r.ecode.p, r.args.p);
+    }
     if (r.out.n) fwrite(r.out.p, 1, r.out.n, stdout);
     if (r.error.p)
         fprintf(stderr, "steer: %s: %s\n", c.cmd, r.message.p ? r.message.p : r.error.p);
     if (!strcmp(c.cmd, "apply") && r.applied == 0 && r.enabled == 0)
         fputs("steer: ядро выключено — спека сохранена, в ядро Linux не применялась\n", stderr);
     fflush(stdout);
-    return r.error.p && r.code == 0 ? 1 : r.code;
+    int code = r.error.p && r.code == 0 ? 1 : r.code;
+    ctlcall_resp_free(&r);
+    return code;
 }

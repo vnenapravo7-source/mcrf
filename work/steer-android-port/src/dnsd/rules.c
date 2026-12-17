@@ -9,7 +9,11 @@ static const char *ruleset_key(const void *owner, uint32_t idx) {
     return ((const struct ruleset *)owner)->rules[idx].pattern;
 }
 
+/* Правила каналов сменились — индекс подбора по имени (dch_match_mask, table.c) собрать заново. */
+int g_dch_stale = 1;
+
 void ruleset_free(struct ruleset *rs) {
+    g_dch_stale = 1;
     for (size_t i = 0; i < rs->n; i++) {
         free(rs->rules[i].pattern);
         if (rs->rules[i].re_valid)
@@ -42,6 +46,7 @@ static int clean_line(char *line) {
 }
 
 int ruleset_add(struct ruleset *rs, const char *raw) {
+    g_dch_stale = 1;
     if (rs->n == rs->cap) {                 /* число правил набора — память, не константа */
         size_t newcap = rs->cap ? rs->cap * 2 : 64;
         struct rule *nr = realloc(rs->rules, newcap * sizeof(*nr));
@@ -139,8 +144,8 @@ static int srs_to_rules(void *ctx, const struct srs_elem *el) {
     if (!rs) return 0;
     char buf[4200];
     int k = dom_rule(el, buf, sizeof(buf));
-    if (k > 0 && (size_t)k < sizeof(buf)) ruleset_add(rs, buf);
-    return 0;
+    if (k <= 0 || (size_t)k >= sizeof(buf)) return -1;
+    return ruleset_add(rs, buf);
 }
 
 /* Имена набора целиком — в rs: клаузы имён без исключений (путь к `.srs` без выбора клауз, как
@@ -180,8 +185,11 @@ int load_rules_into(const char *path, struct ruleset *rs) {
     if (srs_sniff(path)) return load_srs_all(path, rs);
     FILE *f = fopen(path, "r");
     if (!f) return -1; /* missing file: caller keeps what it has, not an error */
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
+    /* Одна физическая строка — одно правило. Хвост длинного комментария
+     * или регулярного выражения не должен стать самостоятельным именем. */
+    char *line = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) >= 0) {
         if (!clean_line(line)) continue;
         /* Адресные строки — не наши: их из этого же файла возьмёт компилятор набора правил
          * (emit_elements). Пропуск обязателен, а не косметичен: без него `8.8.8.0/24` стал
@@ -189,10 +197,12 @@ int load_rules_into(const char *path, struct ruleset *rs) {
          * которое не совпадёт ни с одним запросом и займёт место в индексе. На списке из
          * девятнадцати тысяч префиксов таких правил было бы девятнадцать тысяч. */
         if (spec_line_is_addr(line)) continue;
-        ruleset_add(rs, line);
+        if (ruleset_add(rs, line) != 0) { free(line); fclose(f); return -1; }
     }
-    fclose(f);
-    return 0;
+    free(line);
+    int failed = ferror(f) || !feof(f);
+    if (fclose(f) != 0) failed = 1;
+    return failed ? -1 : 0;
 }
 
 /* ---- источники правил канала ------------------------------------------------------------ */

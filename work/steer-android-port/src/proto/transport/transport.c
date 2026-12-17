@@ -1,44 +1,81 @@
 /* Транспорт до узла: сборка ярусов, ввод-вывод связи и транспорт tcp. Ярусы — в transport.h.
  *
- * Переехало из клиента VLESS (client.c) при выделении стека туннеля из протокола (шаг 2
- * выпуска 1.10): прежде соединение с узлом было `struct vless_conn`, и транспорт в нём решался
- * перечислением `enum vless_transport { VT_RAW, VT_GRPC, VT_XHTTP }` с разбором по switch в
- * каждой функции обмена. Теперь транспорт — таблица (struct transport_ops), и новый (ws,
- * httpupgrade) — это новая таблица, а не ещё одна ветка в каждом switch.
- *
- * Поведение не менялось ни в чём: порядок шагов установления, кто и чем закрывается на каждом
- * отказе, ALPN, нулевая копия на tcp — те же. Держат это стенды vlessmatch (ветви отказа под
+ * Транспорт — таблица (struct transport_ops): новый (ws, httpupgrade) — это новая таблица, а не
+ * ещё одна ветка в каждой функции обмена. Порядок шагов установления, кто и чем закрывается на
+ * каждом отказе, ALPN, нулевую копию на tcp держат стенды vlessmatch (ветви отказа под
  * AddressSanitizer), xhupmatch (ответы на выгрузку xhttp) и ext-test на настоящей библиотеке.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/socket.h>
 
 #include "transport.h"
+#include "trxmux.h"
 #include "reality.h"
 #include "ech.h"
-#ifdef MCRF_UTLS49
-#include "tls49.h"
-#endif
 
 /* ---- ввод-вывод связи ----------------------------------------------------------------- */
+int transport_can_halfclose(const struct transport *t) {
+    if(t->enc)return 0;
+    if(t->fr==&tr_grpc)return 1;
+    if(t->fr==&tr_xhttp || t->fr==&tr_xmux)return t->xh.req.mode!=XH_PACKET_UP;
+    return t->fr==&tr_tcp && (t->link.plain || (!t->link.tls.v12 && t->link.tls.post.phase==TLS13_POST_PHASE));
+}
+int transport_shutdown_write(struct transport *t) {
+    if (!transport_can_halfclose(t)) return 2;
+    struct tr_link *link=&t->link;
+    struct h2 *h=NULL;
+    if(t->fr==&tr_grpc || t->fr==&tr_xhttp) {
+        h=&t->h2;
+        if(t->fr==&tr_xhttp && t->xh.req.mode==XH_STREAM_UP){link=&t->xh.up.link;h=&t->xh.up.h2;}
+        if(!(link->live & TR_LINK_WRITE_END)) {
+            if(h2_end_stream(h))return -1;
+            link->live|=TR_LINK_WRITE_END;t->link.live|=TR_LINK_WRITE_END;
+        }
+        int rc=tr_link_flush(link);return rc>0?1:rc<0?-1:0;
+    }
+    if(!link->plain) {
+        int rc=tls13_shutdown_write(&link->tls);
+        if(!rc)link->live|=TR_LINK_WRITE_END;
+        return rc>=0?rc:-1;
+    }
+    if(link->live & TR_LINK_WRITE_END)return 0;
+    int rc=tr_link_flush(link);
+    if(rc)return rc>0?1:-1;
+    do {rc=shutdown(link->fd,SHUT_WR);} while(rc<0 && errno==EINTR);
+    if(!rc)link->live|=TR_LINK_WRITE_END;
+    return rc<0?-1:0;
+}
+int transport_read_end(const struct transport *t,int result) {
+    if(!result)return 0;
+    if(t->enc)return 2;
+    if(t->fr==&tr_xmux) return result == TR_ECLOSED ? 1 : 2;
+    if(t->fr==&tr_tcp) {
+        if(t->link.plain || t->link.rx_direct)return result==TR_ECLOSED?1:2;
+        return result==TLS13_ECLOSED && t->link.tls.post.phase==TLS13_POST_PHASE && t->link.tls.post.read_closed?1:2;
+    }
+    if(t->fr==&tr_grpc || t->fr==&tr_xhttp) {
+        const struct h2 *h=&t->h2;
+        if(result!=H2_ERESET || h->done!=1 || h->pend_err || h->status!=200 || h->frame_left)return 2;
+        if(h->why[0] && (!(t->link.live & TR_LINK_WRITE_END) || strcmp(h->why,"RST_STREAM NO_ERROR")))return 2;
+        if(t->fr==&tr_grpc && (t->de.hdr_n||t->de.msg_left||t->de.pb_n||t->de.field_left||
+           !(h->frame_peeked & H2_GRPC_STATUS_OK)||(h->frame_peeked & H2_GRPC_STATUS_ERROR)))return 2;
+        if(t->fr==&tr_xhttp && t->xh.drain_err)return 2;
+        return 1;
+    }
+    return 0;
+}
 
 int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
     struct tr_link *l = ctx;
-#ifdef MCRF_UTLS49
-    if(l->compat49)return tls49_write(l,d,n);
-#endif
     if (l->plain) {
+        if (l->live) return outq_send(l->fd, &l->oq, d, n) == 0 ? 0 : TR_EIO;
         size_t sent = 0;
         while (sent < n) {
-            /* send с MSG_NOSIGNAL, а не write: закрытый узлом сокет — отказ записи (EPIPE), а не
-             * SIGPIPE, даже у процесса, который его не выключал (проба узла, стенды). Поверх TLS
-             * ту же роль для tls13_write играет выключенный SIGPIPE модульных команд
-             * (cli/modcmd.c): tls13.c защищён от правок, и флага там не поставить. */
+            /* При обрыве возвращаем ошибку даже в процессе с обычной обработкой SIGPIPE. */
             ssize_t w = send(l->fd, d + sent, n - sent, MSG_NOSIGNAL);
             if (w <= 0) {
                 if (w < 0 && errno == EINTR) continue;
@@ -51,11 +88,23 @@ int tr_link_write(void *ctx, const unsigned char *d, size_t n) {
     return tls13_write(&l->tls, d, n);
 }
 
+/* Прочитать у голого сокета, НЕ ЖДА: данных нет — 0 байт и код 0, как «пока нечего» у tls13_read. Сокет
+ * узла блокирующий и со сроком (trdial.c), и обычный read на пустом ждал бы до его конца — восьми секунд
+ * на весь цикл туннеля. Поэтому цикл (stack.c, drain_conn_reads) прежде каждого чтения спрашивал poll;
+ * теперь чтение само не ждёт, и спрашивать незачем: один вызов вместо двух на каждое чтение у узла. */
+int tr_sock_read(int fd, unsigned char *d, size_t cap, size_t *got) {
+    *got = 0;
+    /* С EPOLLET нового события после прерванного чтения может уже не быть. */
+    ssize_t r;
+    do r = recv(fd, d, cap, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+    if (r > 0) { *got = (size_t)r; return 0; }
+    if (r == 0) return TR_ECLOSED;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return TR_EIO;
+}
+
 int tr_link_read(void *ctx, unsigned char *d, size_t cap, size_t *got) {
     struct tr_link *l = ctx;
-#ifdef MCRF_UTLS49
-    if(l->compat49)return tls49_read(l,d,cap,got);
-#endif
     /* Прямое копирование: сервер перестал шифровать в нашу сторону, и расшифровывать
      * теперь нечего — в сокете лежит поток целевого соединения. Читаем как есть.
      *
@@ -67,23 +116,30 @@ int tr_link_read(void *ctx, unsigned char *d, size_t cap, size_t *got) {
         size_t pending = tls13_take_pending(&l->tls, d, cap);
         if (pending) { *got = pending; return 0; }
     }
-    if (l->plain || l->rx_direct) {
-        ssize_t r = read(l->fd, d, cap);
-        if (r <= 0) return r == 0 ? TR_ECLOSED : TR_EIO;
-        *got = (size_t)r;
-        return 0;
-    }
+    if (l->plain || l->rx_direct) return tr_sock_read(l->fd, d, cap, got);
     return tls13_read(&l->tls, d, cap, got);
 }
 
+void tr_link_live(struct tr_link *l) {
+    l->live |= 1;
+    l->tls.live = 1;
+}
+
+size_t tr_link_pending(const struct tr_link *l) {
+    return l->plain ? outq_pending(&l->oq) : tls13_pending(&l->tls);
+}
+
+int tr_link_flush(struct tr_link *l) {
+    if (l->fd < 0) return -1;
+    return l->plain ? outq_flush(l->fd, &l->oq) : tls13_flush(&l->tls);
+}
+
 void tr_link_close(struct tr_link *l) {
-#ifdef MCRF_UTLS49
-    if(l->compat49){
-        mcrf49_close(l->compat49);l->compat49=0;
-        free(l->compat_buffer49);l->compat_buffer49=NULL;
-        if(l->fd>=0)close(l->fd);l->fd=-1;l->tls.ready=0;return;
-    }
-#endif
+    /* Последнее слово, без ожидания: ws шлёт при закрытии кадр close, и в живом режиме он мог остаться в
+     * очереди. Не ушёл — не страшно, закрытие сокета скажет то же. */
+    if (l->fd >= 0 && l->live && tr_link_pending(l)) (void)tr_link_flush(l);
+    outq_free(&l->oq);
+    l->live = 0;
     if (l->fd >= 0) close(l->fd);
     l->fd = -1;
     /* Контексты шифров живут в куче: без освобождения туннель за час работы утекает на
@@ -91,24 +147,6 @@ void tr_link_close(struct tr_link *l) {
      * состояния безвредно, а знать здесь, докуда дошло рукопожатие, незачем. */
     if (!l->plain) tls13_free(&l->tls);
     l->tls.ready = 0;
-}
-
-int tr_link_read_ref(struct tr_link *l,const unsigned char **data,size_t *got){
-#ifdef MCRF_UTLS49
-    if(l->compat49){
-        if(!l->compat_buffer49){l->compat_buffer49=malloc(16384);if(!l->compat_buffer49)return TR_EIO;}
-        *data=l->compat_buffer49;*got=0;
-        return tls49_read(l,l->compat_buffer49,16384,got);
-    }
-#endif
-    return tls13_read_ref(&l->tls,data,got);
-}
-int tr_link_has_data(const struct tr_link *l){
-    if(l->plain)return 0;
-#ifdef MCRF_UTLS49
-    if(l->compat49)return mcrf49_pending(l->compat49,l->rx_direct);
-#endif
-    return l->rx_direct?tls13_buffered(&l->tls)>0:tls13_has_record(&l->tls);
 }
 
 /* ---- транспорт tcp: поток протокола прямо в связи ------------------------------------- */
@@ -121,7 +159,11 @@ static int tcp_read(struct transport *t, unsigned char *d, size_t cap, size_t *g
     return tr_link_read(&t->link, d, cap, got);
 }
 
+/* Plain TCP writes directly to the live socket/outq, with no record framing. */
+static int tcp_big_write(const struct transport *t) { return t->link.plain; }
+
 const struct transport_ops tr_tcp = {
+    .big_write = tcp_big_write,
     .name = "tcp", .alpn = NULL, .zc = 1,
     .open = NULL, .write = tcp_write, .read = tcp_read, .moved = NULL, .close = NULL,
 };
@@ -130,7 +172,7 @@ const struct transport_ops tr_tcp = {
  * доходят только эти пять; всё прочее — tcp, как было всегда. */
 static const struct transport_ops *transport_of(const char *type) {
     if (!strcmp(type, "grpc")) return &tr_grpc;
-    if (!strcmp(type, "xhttp")) return &tr_xhttp;
+    if (!strcmp(type, "xhttp")) return &tr_xmux;
     if (!strcmp(type, "ws")) return &tr_ws;
     if (!strcmp(type, "httpupgrade")) return &tr_httpupgrade;
     return &tr_tcp;
@@ -157,10 +199,27 @@ static int tr_venc_after(struct transport *t, const struct tr_node *n, int timeo
 /* ---- сборка ярусов -------------------------------------------------------------------- */
 
 int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) {
-    memset(t, 0, sizeof(*t));
     /* Транспорт определяется ЗДЕСЬ, один раз: дальше он читается и при открытии, и при каждой
      * отправке, и независимые разборы строки разошлись бы. */
-    t->fr = transport_of(n->type);
+    const struct transport_ops *fr = transport_of(n->type);
+    if (fr == &tr_xmux || (fr == &tr_tcp && !strcmp(n->security, "none") &&
+                           (!n->encryption || !n->encryption[0]))) {
+        /* У xmux здесь только локальная пара. Оба буфера TLS, как и у голого TCP,
+         * не нужны. plain нужен и на отказе открытия, чтобы close не трогал TLS. */
+        memset(&t->link, 0, offsetof(struct tr_link, tls));
+        t->link.plain = 1;
+        t->enc = NULL;
+    } else {
+        memset(t, 0, sizeof(*t));
+    }
+    t->fr = fr;
+    if (fr == &tr_xmux) {
+        t->link.fd = -1;
+        t->xh.mux = NULL;
+        t->h2.status = 0;
+        int rc = fr->open(t, n, timeout_s);
+        return rc ? rc : tr_venc_after(t, n, timeout_s);
+    }
     int rc = tr_link_open(&t->link, n, t->fr->alpn, timeout_s);
     if (rc) return rc;
     if (!t->fr->open) return tr_venc_after(t, n, timeout_s);
@@ -207,18 +266,42 @@ int transport_open(struct transport *t, const struct tr_node *n, int timeout_s) 
 }
 
 int transport_write(struct transport *t, const unsigned char *d, size_t n) {
+    if(t->link.live & TR_LINK_WRITE_END)return TR_ECLOSED;
     if (t->enc) return tr_venc_write(t, d, n);
     return t->fr->write(t, d, n);
 }
 
-long transport_room(struct transport *t) {
-    if (!t->fr || !t->fr->room) return -1;
-    long r = t->fr->room(t);
-    /* Шифрование VLESS оборачивает каждую запись в запись AEAD: длина и метка. Берём запас, а не
-     * точную надбавку: она зависит от того, как данные разбиты на записи. */
-    if (t->enc) r -= r / 32 + 64;
-    return r > 0 ? r : 0;
+int transport_big_write(const struct transport *t) {
+    return !t->enc && t->fr && t->fr->big_write && t->fr->big_write(t);
 }
+
+long transport_room(struct transport *t) {
+    if(t->link.live & TR_LINK_WRITE_END)return 0;
+    long r = -1;
+    if (t->fr && t->fr->room) {
+        r = t->fr->room(t);
+        /* Шифрование VLESS оборачивает каждую запись в запись AEAD: длина и метка. Берём запас, а не
+         * точную надбавку: она зависит от того, как данные разбиты на записи. */
+        if (t->enc) r -= r / 32 + 64;
+        if (r < 0) r = 0;
+    }
+    /* Обратное давление живой записи (I-534): узел не успевает принимать — очередь связи растёт, и пока
+     * в ней TR_OUT_HIWAT байт и больше, новых данных клиента не берём. Окно клиента от этого сужается само
+     * (conn_room), а чтение его сокета ждёт события записи узла. */
+    size_t p = tr_link_pending(&t->link);
+    if (p) {
+        long cap = p >= TR_OUT_HIWAT ? 0 : (long)(TR_OUT_HIWAT - p);
+        if (r < 0 || cap < r) r = cap;
+    }
+    return r;
+}
+
+void transport_live(struct transport *t) {
+    tr_link_live(&t->link);
+    if (t->fr && t->fr->live) t->fr->live(t);
+}
+size_t transport_out_pending(const struct transport *t) { return tr_link_pending(&t->link); }
+int transport_out_flush(struct transport *t) { return tr_link_flush(&t->link); }
 
 int transport_read(struct transport *t, unsigned char *d, size_t cap, size_t *got) {
     *got = 0;
@@ -235,7 +318,7 @@ int transport_read_zc(struct transport *t, unsigned char *buf, size_t cap,
      * транспорта (остаток после ответа 101 у httpupgrade) — раньше записей TLS: оно раньше
      * их и приехало. */
     if (!t->enc && t->fr->zc && !t->link.plain && !t->link.rx_direct && !fr_pending(t) && !fr_busy(t))
-        return tr_link_read_ref(&t->link, data, got);
+        return tls13_read_ref(&t->link.tls, data, got);
     return transport_read(t, buf, cap, got);
 }
 
@@ -255,7 +338,9 @@ int transport_has_data(const struct transport *t) {
     /* Шифрованный поток: расшифрованное и целая запись во входе слоя (trvenc.c) — раньше всего. */
     if (t->enc && tr_venc_pending(t)) return 1;
     if (fr_pending(t)) return 1;
-    return tr_link_has_data(&t->link);
+    if (t->link.plain) return 0;
+    if (t->link.rx_direct) return tls13_buffered(&t->link.tls) > 0;
+    return tls13_has_record(&t->link.tls);
 }
 
 void transport_direct(struct transport *t) { t->link.rx_direct = 1; }
@@ -268,6 +353,11 @@ int transport_aux_fd(const struct transport *t) {
 int transport_aux_drain(struct transport *t) {
     if (!t->fr || !t->fr->aux_drain) return -1;
     return t->fr->aux_drain(t);
+}
+
+size_t transport_aux_pending(const struct transport *t) {
+    if (!t->fr || !t->fr->aux_pending) return 0;
+    return t->fr->aux_pending(t);
 }
 
 void transport_moved(struct transport *t) {
@@ -291,24 +381,12 @@ const char *transport_strerror(int rc) {
         case TR_EDNS: return "имя не разрешилось";
         case TR_ESOCK: return "нет сокета";
         case TR_ECONNECT: return "TCP не соединился";
+        case TR_EREFUSED: return "TCP: все адреса узла отклонили соединение";
         case TR_EIO: return "обрыв ввода-вывода";
         case TR_ECLOSED: return "сервер закрыл соединение";
-#ifdef MCRF_UTLS49
-        case -100:return "некорректные параметры TLS";
-        case -101:return "отпечаток не поддержан выбранным TLS-слоем";
-        case -102:return "ALPN несовместим с транспортом";
-        case -103:return "сервер не подтвердил ключ Reality";
-        case -104:return "не прошла проверка сертификата";
-        case -105:return "соединение остановлено";
-        case -106:return "превышен лимит ресурсов TLS";
-        case -108:return "истёк срок ожидания TLS";
-        case -109:return "ошибка TLS-рукопожатия или потока";
-#endif
         case TR_ENOH2: return "сервер не согласился на HTTP/2 (нужен для grpc и xhttp)";
         case TR_EGRPC: return "поток gRPC в неожиданной форме";
         case TR_ENOH1: return "сервер выбрал не HTTP/1.1 (нужен для ws и httpupgrade)";
-        case REALITY_EALPN: return "явный ALPN несовместим с транспортом";
-        case REALITY_EFINGERPRINT: return "запрошенный отпечаток TLS ещё не реализован в этом модуле";
         /* Код ответа — в тексте: 404 и 400 почти всегда значат не тот path или host (сервер Xray
          * так отвечает на чужой путь), 403 и 5xx — посредника или CDN перед сервером. */
         case TR_EUPSTATUS: {
@@ -350,6 +428,7 @@ const char *transport_strerror(int rc) {
          * выглядит блокировка по имени в SNI, лежачий узел и потерянный пакет — то есть
          * причина снаружи движка, и текст обязан отправлять смотреть туда. */
         case TLS13_ETIMEOUT: return "узел не ответил на ClientHello (таймаут)";
+        case TLS13_EHS_TIMEOUT: return "узел начал отвечать, но не завершил TLS-рукопожатие (таймаут)";
         /* Причина у отказа проверки одна на код, но РАЗНАЯ по сути — «нечем проверить» это
          * не то же самое, что «проверили и не сошлось». Точный текст приносит tls13.c, и
          * общее слово добавляется здесь, чтобы человек видел, о чём вообще речь. */

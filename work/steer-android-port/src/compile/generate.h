@@ -1,27 +1,24 @@
 #ifndef STEER_GENERATE_H
 #define STEER_GENERATE_H
 
-/* Компиляция набора групп в набор правил nftables (src/compile/generate.c): дерево (ir.h),
- * раскладка старого ядра (legacy.h) и печать (print.c). */
+/* Компиляция набора групп в набор правил nftables (src/compile/generate.c): дерево (ir.h) и
+ * печать (print.c). */
 
 #include <stdio.h>
 #include "groups.h"
 #include "ir.h"
-#include "legacy.h"
+#include "nftcompat.h"
+
+/* Факты об устройстве на момент apply (из внешнего ruleset, адресов LAN и main).
+ * Компилятор не опрашивает систему. Один вызов на устройство, не на каждый псевдоним. */
+struct nat_facts { int masq4, masq6, auto6, self_nat; };
+typedef struct nat_facts (*nat_probe_fn)(const char *dev, void *ctx);
 
 /* Дерево современной раскладки по спеке sp и её группам gr. 0 — успех; -1 — отказ
  * (недостижимо на разобранной спеке, кроме нехватки памяти), текст в e->msg — правило 5,
  * docs/architecture.md, раздел 2. Спека и группы — параметрами, правило 6. */
-int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr, struct err *e);
-/* Текст ruleset в f: nft_build, legacy_rewrite по g_nftc, nft_print. На отказе в f не
- * пишется ничего. */
-int generate(const struct spec *sp, const struct groups *gr, FILE *f, struct err *e);
-
-/* Каналы на само устройство (plat()->local_channels, src/platform/platform.h): цепочки на хуке
- * output. Код — здесь, у компилятора; платформа только говорит, бывают ли такие каналы. */
-int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
-                         struct err *e);
-void nft_emit_output_dns(struct nft_rs *rs, const struct spec *sp, const struct groups *gr);
+int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
+              nat_probe_fn probe, void *ctx, int live_groups, struct err *e);
 
 /* Замечания про IPv6 правил (docs/architecture.md, «4б») — для diag: выход без IPv6, в который
  * ведут правила (их IPv6 отвергается, а не уходит напрямую), и правило, чьих клиентов по IPv6 не
@@ -32,6 +29,7 @@ typedef void (*v6_note_fn)(void *ctx, const char *id, const char *verdict, const
                            const char *why);
 void v6_notes(const struct spec *sp, const struct groups *gr, v6_note_fn fn, void *ctx);
 
+void nft_save_output_mark(struct nft_rule *r, const struct spec *sp, unsigned mark);
 void counters_load(void);
 int counter_find(const char *name, int down, unsigned long *p, unsigned long *b);
 void l4_describe(const struct l4match *m, char *dst, size_t n);

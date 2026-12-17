@@ -1,11 +1,9 @@
 /* ---- генератор: спека и группы каналов → дерево набора правил -----------------------------
  *
- * С 1.7 генератор строит дерево (ir.h), а не печатает текст: печатает print.c, раскладку
- * старого ядра делает legacy.c преобразованием этого же дерева, и здесь про неё не знают
- * ничего — всё, что ниже, это набор правил современного ядра.
+ * Генератор строит дерево (ir.h), а не печатает текст: печатает print.c.
  *
- * Части, которые зависят от вида выхода, — kind_ops.emit модулей видов (zapret_emit в
- * kinds/zapret.c, tgws_emit в kinds/tgws.c, docs/architecture.md, «Вид выхода»): их зовёт
+ * Части, которые зависят от вида выхода, — kind_ops.emit модулей видов (tgws_emit в
+ * kinds/tgws.c, docs/architecture.md, «Вид выхода»): их зовёт
  * kind_emit_all (kind.c) двумя проходами по видам в порядке реестра, поэтому здесь про них не
  * знают ничего, кроме самого вызова в nft_build. Части, которые есть только на телефоне
  * (разметка на выходе, счёт скачанного на входе, заворот DNS приложений, «кто» по владельцу
@@ -24,12 +22,13 @@
 #include "nftdump.h"
 #include "nftcompat.h"
 #include "balance.h"
+#include "torrent.h"
 
 /* Строковый буфер для выражений-перечней («ip saddr { a, b }», «th dport { … }»). Растёт по
  * надобности: раньше это было 4 КБ «с запасом на 32 адреса», и клиент с сотней адресов терял хвост
  * перечня МОЛЧА — правило применялось, а часть устройств оно не касалось. Освобождается
  * sb_emit (вместе с выдачей выражения в правило) или sb_free. */
-struct sbuf { char *s; size_t n, cap; };
+struct sbuf { char *s; size_t n, cap; int oom; };
 
 static void sb_add(struct sbuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void sb_add(struct sbuf *b, const char *fmt, ...) {
@@ -40,12 +39,12 @@ static void sb_add(struct sbuf *b, const char *fmt, ...) {
     va_copy(cp, ap);
     int k = vsnprintf(probe, sizeof(probe), fmt, cp);
     va_end(cp);
-    if (k < 0) { va_end(ap); return; }
+    if (k < 0) { b->oom = 1; va_end(ap); return; }
     if (b->n + (size_t)k + 1 > b->cap) {
         size_t nc = b->cap ? b->cap : 256;
         while (nc < b->n + (size_t)k + 1) nc *= 2;
         char *p = realloc(b->s, nc);
-        if (!p) { va_end(ap); return; }
+        if (!p) { b->oom = 1; va_end(ap); return; }   /* sb_emit скажет об этом правилам: rs->oom */
         b->s = p;
         b->cap = nc;
     }
@@ -54,15 +53,20 @@ static void sb_add(struct sbuf *b, const char *fmt, ...) {
     b->n += (size_t)k;
 }
 static const char *sb_str(const struct sbuf *b) { return b->s ? b->s : ""; }
-static void sb_free(struct sbuf *b) { free(b->s); b->s = NULL; b->n = b->cap = 0; }
-/* Выражение — в правило, буфер — обратно. */
+static void sb_free(struct sbuf *b) { free(b->s); b->s = NULL; b->n = b->cap = 0; b->oom = 0; }
+/* Выражение — в правило, буфер — обратно. Без памяти на выражение оно НЕ уходит в правило урезанным:
+ * правило без условия сработало бы на весь трафик вместо перечня. Вместо этого rs->oom — общий отказ
+ * сборки (ir.h, «отказ памяти»), и применение спеки не состоится (I-543). */
 static void sb_emit(struct nft_rule *r, struct sbuf *b) {
-    ir_x(r, "%s", sb_str(b));
+    if (b->oom) {
+        if (r && r->chain && r->chain->o.table && r->chain->o.table->rs) r->chain->o.table->rs->oom = 1;
+    } else
+        ir_x(r, "%s", sb_str(b));
     sb_free(b);
 }
 
 /* Единственные оставшиеся в этом файле пользователи — построители цепочек output для каналов
- * на само устройство ниже (plat()->local_channels): kind_ops.emit видов zapret/tgws берёт
+ * на само устройство ниже (plat()->local_channels): kind_ops.emit вида tgws берёт
  * таблицу так же, но своим вызовом ir_table_find в src/kinds. */
 static struct nft_table *inet_table(struct nft_rs *rs) {
     return ir_table_find(rs, NFT_FAM_INET, NULL);
@@ -132,15 +136,21 @@ static void x_who6(struct nft_rule *r, const struct group *g, int reverse) {
  *
  * Один элемент печатается без фигурных скобок: так вывод `--dry-run` у обычной
  * конфигурации остаётся тем же текстом, что и раньше, и nft печатает его так же. */
-static void x_ifs(struct nft_rule *r, const struct spec *sp, int reverse) {
-    const char *kw = reverse ? "oifname" : "iifname";
-    if (sp->lan_dev_n == 1) { ir_x(r, "%s \"%s\"", kw, sp->lan_dev[0]); return; }
+static void x_devices(struct nft_rule *r, const struct spec *sp, const char *kw, int mesh) {
+    if (!mesh && sp->lan_dev_n == 1) { ir_x(r, "%s \"%s\"", kw, sp->lan_dev[0]); return; }
     struct sbuf b = { .n = 0 };
     sb_add(&b, "%s { ", kw);
-    for (size_t i = 0; i < sp->lan_dev_n; i++)
-        sb_add(&b, "%s\"%s\"", i ? ", " : "", sp->lan_dev[i]);
+    if (mesh) sb_add(&b, "%s", MESH_NFT_NAMES);
+    for (size_t i = 0; i < sp->lan_dev_n; i++) {
+        if (mesh && mesh_device(sp->lan_dev[i])) continue;  /* interval уже покрывает имя */
+        sb_add(&b, "%s\"%s\"", mesh || i ? ", " : "", sp->lan_dev[i]);
+    }
     sb_add(&b, " }");
     sb_emit(r, &b);
+}
+
+static void x_ifs(struct nft_rule *r, const struct spec *sp, int reverse) {
+    x_devices(r, sp, reverse ? "oifname" : "iifname", sp->dns.mesh_clients);
 }
 
 /* «Кто» у правила группы. Способ ровно один, и это принципиально: адреса ИЛИ устройства, а
@@ -167,7 +177,7 @@ static void x_to(struct nft_rule *r, const struct spec *sp, const struct group *
  * Правило группы в таблице inet смотрит в набор ipv4_addr, и пакет IPv6 его не касается. С 1.9
  * у группы есть v6-двойник: то же «кто», то же сужение, поиск в парном наборе «<имя>6» (или
  * «весь трафик»), та же метка — и тот же комментарий, поэтому счётчик канала остаётся одним
- * числом (counters_load складывает правила с одним именем, как у половин набора старого ядра).
+ * числом (counters_load складывает правила с одним именем).
  *
  * «Кто» у двойника:
  *   устройства (iifname) и MAC (ether saddr) — одно выражение на оба семейства. У группы «весь
@@ -192,20 +202,39 @@ static int who6_ok(const struct spec *sp, const struct group *g) {
 
 /* Есть ли у группы правило IPv4: «кто» из одних адресов IPv6 его не даёт. */
 static int who4_ok(const struct group *g) {
+    if (!(g->fam & 1)) return 0;               /* family: 6 — IPv4 не наше дело (R-154) */
     return who_any_family(g) || who_count(g, 4);
 }
 
 /* Правило IPv4 группы ловит и IPv6: «кто» без адресов и назначение без набора («весь трафик»). */
 static int group_v4_agn(const struct group *g) {
-    return who_any_family(g) && !group_has_set(g) && !g->xsrc_n;
+    /* С политикой семейства правило IPv4 семейство называет само (ir_family в build_mark_rule4), и
+     * двойник у группы свой — «оба семейства одним правилом» остаётся только у группы без неё. */
+    return !g->famreq && who_any_family(g) && !group_has_set(g) && !g->xsrc_n;
+}
+
+/* IPv6 клиентов группы «весь трафик» с политикой семейства, оставившей её без половины IPv6, —
+ * отвергается правилом в prerouting_mark: иначе при family: 4 (или запасном IPv4) он шёл бы
+ * напрямую мимо выхода, а правило «весь трафик» именно это и обещает не делать. Выходу без метки
+ * (direct) нечего охранять — его трафик и так идёт обычным путём. */
+static int group_v6_guard(const struct spec *sp, const struct group *g, const struct output *o) {
+    return g->famreq && g->all && !g->xsrc_n && !(g->fam & 2) && out_needs_mark(o) &&
+           who6_ok(sp, g);
 }
 
 /* Нужен ли группе v6-двойник: есть набор IPv6 или это «весь трафик» (не доп. группа с «ip saddr»
  * из набора — ограничение по клиенту у неё только IPv4), и правило IPv4 IPv6 не ловит. */
 static int group_needs6(const struct spec *sp, const struct group *g) {
+    if (!(g->fam & 2)) return 0;               /* family: 4 или IPv6 недоступен с запасом (R-154) */
     if (group_v4_agn(g)) return 0;
     if (!group_has_set6(g) && !(g->all && !g->xsrc_n)) return 0;
     return who6_ok(sp, g);
+}
+
+/* QUIC и торренты у «весь трафик» проверяют разные локальные сети v4/v6, даже
+ * если одна разметка охватывает оба семейства. Политика семейства остаётся общей. */
+static int group_policy6(const struct spec *sp, const struct group *g) {
+    return g->all ? (g->fam & 2) && who6_ok(sp, g) : group_needs6(sp, g);
 }
 
 /* «Кто» двойника. need_fam — у правила нет выражения, которое само сужает до IPv6 (поиска в
@@ -268,7 +297,7 @@ static int out_v6_ok(const struct output *o) {
  *
  * reverse — встречный путь: там наш клиент получатель, а порт сервера ИСХОДЯЩИЙ. */
 static void x_l4(struct nft_rule *r, const struct l4match *m, int reverse) {
-    if (l4match_empty(m)) return;
+    if (l4match_plain(m)) return;       /* признак quic трафик не сужает */
     if (m->proto == CH_PROTO_TCP)      ir_x(r, "meta l4proto tcp");
     else if (m->proto == CH_PROTO_UDP) ir_x(r, "meta l4proto udp");
     else                               ir_x(r, "meta l4proto { tcp, udp }");
@@ -340,10 +369,64 @@ void l4_describe(const struct l4match *m, char *dst, size_t n) {
  * нет, свой счётчик теряет — это и правильно, его больше не существует.
  */
 /* Счётчики растут по числу каналов в ядре (раньше — массивы на 64: у 65-го канала счётчик при
- * каждом apply обнулялся МОЛЧА, и «объём канала» врал). */
-struct ctr { char name[32]; unsigned long pkts, bytes; };
-static struct ctr *g_ctr_up, *g_ctr_down;
-static size_t g_ctr_up_n, g_ctr_down_n, g_ctr_up_cap, g_ctr_down_cap;
+ * каждом apply обнулялся МОЛЧА, и «объём канала» врал).
+ *
+ * Поиск по имени — через хеш-таблицу (открытая адресация, индексы в массиве записей), а не
+ * перебором: правило читается на каждый status, и при тысячах каналов перебор давал квадрат —
+ * сложение двойников в ctr_take и counter_find на каждый канал ответа. Имя — копия целиком:
+ * прежнее поле на 32 знака обрезало длинное имя, и такой канал не находился никогда. */
+struct ctr { char *name; unsigned long pkts, bytes; };
+struct ctrtab {
+    struct ctr *v;
+    size_t n, cap;
+    uint32_t *slot;     /* индекс записи + 1; 0 — пусто */
+    size_t slots;       /* степень двойки, не меньше 2 * cap */
+};
+static struct ctrtab g_ctr[2];   /* [0] — отданное, [1] — скачанное */
+
+static uint32_t ctr_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *q = (const unsigned char *)s; *q; q++) h = (h ^ *q) * 16777619u;
+    return h;
+}
+
+static struct ctr *ctr_get(const struct ctrtab *t, const char *name, size_t *slot_out) {
+    if (!t->slots) { if (slot_out) *slot_out = (size_t)-1; return NULL; }
+    size_t m = t->slots - 1, i = ctr_hash(name) & m;
+    for (; t->slot[i]; i = (i + 1) & m)
+        if (!strcmp(t->v[t->slot[i] - 1].name, name)) return &t->v[t->slot[i] - 1];
+    if (slot_out) *slot_out = i;
+    return NULL;
+}
+
+static int ctr_grow(struct ctrtab *t) {
+    size_t nc = t->cap ? t->cap * 2 : 32;
+    struct ctr *nv = realloc(t->v, nc * sizeof(*nv));
+    if (!nv) return -1;
+    t->v = nv;
+    size_t ns = 4;
+    while (ns < 2 * nc) ns *= 2;
+    uint32_t *sl = calloc(ns, sizeof(*sl));
+    if (!sl) return -1;
+    /* Пока индекс прежний, оставляем прежний предел вставки: в нём
+     * всегда нужно свободное место для завершения поиска. */
+    t->cap = nc;
+    free(t->slot);
+    t->slot = sl;
+    t->slots = ns;
+    for (size_t k = 0; k < t->n; k++) {
+        size_t i = ctr_hash(t->v[k].name) & (ns - 1);
+        while (sl[i]) i = (i + 1) & (ns - 1);
+        sl[i] = (uint32_t)(k + 1);
+    }
+    return 0;
+}
+
+static void ctr_reset(struct ctrtab *t) {
+    for (size_t k = 0; k < t->n; k++) free(t->v[k].name);
+    t->n = 0;
+    if (t->slot) memset(t->slot, 0, t->slots * sizeof(*t->slot));
+}
 
 /* Чтение счётчиков — ОДНО на apply и status. Раздельные разошлись бы в понимании одного и того
  * же, а расхождение здесь означало бы, что перенесённое и показанное — разные числа.
@@ -363,37 +446,30 @@ static void ctr_take(void *arg, const char *comment, int has_counter,
     else return;
     unsigned long p = has_counter ? (unsigned long)packets : 0;
     unsigned long b = has_counter ? (unsigned long)bytes : 0;
-    struct ctr **arrp = down ? &g_ctr_down : &g_ctr_up;
-    struct ctr *arr = *arrp;
-    size_t *n = down ? &g_ctr_down_n : &g_ctr_up_n;
-    size_t *cap = down ? &g_ctr_down_cap : &g_ctr_up_cap;
-    /* Одно имя — одно число. С 1.9 у правила группы бывает v6-двойник под тем же именем
-     * (docs/architecture.md, «4б»), а в старой раскладке у доменной группы с префиксами правил
-     * два (по одному на половину набора, см. legacy.c): объём канала — их сумма. */
-    size_t k = 0;
-    while (k < *n && strcmp(arr[k].name, c) != 0) k++;
-    if (k < *n) {
-        arr[k].pkts += p;
-        arr[k].bytes += b;
+    struct ctrtab *t = &g_ctr[down];
+    /* Одно имя — одно число. У правила группы бывает v6-двойник под тем же именем
+     * (docs/architecture.md, «4б»): объём канала — их сумма. */
+    size_t slot;
+    struct ctr *e = ctr_get(t, c, &slot);
+    if (e) {
+        e->pkts += p;
+        e->bytes += b;
         return;
     }
-    if (*n == *cap) {
-        size_t nc = *cap ? *cap * 2 : 32;
-        struct ctr *na = realloc(arr, nc * sizeof(*na));
-        if (!na) return;                /* нет памяти — счётчик этого канала не переносится */
-        *arrp = arr = na;
-        *cap = nc;
+    if (t->n == t->cap || slot == (size_t)-1) {
+        if (ctr_grow(t) != 0) return;   /* нет памяти — счётчик этого канала не переносится */
+        ctr_get(t, c, &slot);
     }
-    {
-        snprintf(arr[*n].name, sizeof(arr[*n].name), "%s", c);
-        arr[*n].pkts = p;
-        arr[*n].bytes = b;
-        (*n)++;
-    }
+    char *nm = strdup(c);
+    if (!nm) return;
+    t->v[t->n] = (struct ctr){ nm, p, b };
+    t->slot[slot] = (uint32_t)(t->n + 1);
+    t->n++;
 }
 
 void counters_load(void) {
-    g_ctr_up_n = g_ctr_down_n = 0;
+    ctr_reset(&g_ctr[0]);
+    ctr_reset(&g_ctr[1]);
     /* Все цепочки одним дампом: счётчики, снятые в разные моменты, дали бы «отдано больше,
      * чем скачано» на глазах у человека.
      *
@@ -413,17 +489,21 @@ void counters_load(void) {
     static const char *const chains[] = {
         "ingress_mark", "prerouting_mark", "postrouting_down", "output_mark", "input_down",
     };
-    nfd_chain_rules(NFD_INET, nft_table(), chains, sizeof(chains) / sizeof(chains[0]),
-                    ctr_take, NULL);
+    if (nfd_chain_rules(NFD_INET, nft_table(), chains, sizeof(chains) / sizeof(chains[0]),
+                        ctr_take, NULL) != 0) {
+        /* В оборванном дампе у канала может не хватать части правил. */
+        ctr_reset(&g_ctr[0]);
+        ctr_reset(&g_ctr[1]);
+    }
 }
 
 /* Найти прежнее значение. -1 — канала в ядре не было (первый apply или новый канал). */
 int counter_find(const char *name, int down, unsigned long *p, unsigned long *b) {
-    const struct ctr *arr = down ? g_ctr_down : g_ctr_up;
-    size_t n = down ? g_ctr_down_n : g_ctr_up_n;
-    for (size_t i = 0; i < n; i++)
-        if (!strcmp(arr[i].name, name)) { *p = arr[i].pkts; *b = arr[i].bytes; return 0; }
-    return -1;
+    const struct ctr *e = ctr_get(&g_ctr[down ? 1 : 0], name, NULL);
+    if (!e) return -1;
+    *p = e->pkts;
+    *b = e->bytes;
+    return 0;
 }
 
 /* `counter` с прежним значением, если оно есть (нули печатник пишет коротким `counter`). */
@@ -433,19 +513,37 @@ static void x_counter_carried(struct nft_rule *r, const char *name, int down) {
     ir_counter(r, p, b);
 }
 
-/* Разметка пакета выходом: НАШИ биты, а не всё слово — см. у prerouting_mark. */
-static void x_mark(struct nft_rule *r, const struct output *o, unsigned mark) {
+/* На старом nft нельзя объединить два регистра побитово. Значение выхода известно при
+ * компиляции: меняем его прямо в ct mark, сохраняя TS, offload и остальные чужие биты. */
+void nft_save_output_mark(struct nft_rule *r, const struct spec *sp, unsigned mark) {
+    if (sp->dns.mesh_clients && plat()->lan_devs_persist)
+        ir_x(r, "ct mark set ct mark and 0x%08x or 0x%08x", ~(spec_mark_write_mask(sp) | ZAPRET_SKIP_MARK), mark);
+    else ir_x(r, "ct mark set mark");
+}
+
+static void x_mark(struct nft_rule *r, const struct spec *sp, const struct output *o, unsigned mark) {
     if (!out_needs_mark(o)) return;
-    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
-    if (out_needs_ctmark(o)) ir_x(r, "ct mark set mark");
+    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), mark);
+    if (out_needs_ctmark(o)) nft_save_output_mark(r, sp, mark);
 }
 
 /* То же на хуке ingress: только метка пакета. Записи conntrack на ingress ещё нет (её заводит
  * conntrack на prerouting, приоритет -200), и `ct mark set` там ядро не выполнит; метку
  * соединения ставит prerouting_mark по готовой метке пакета (цепочка ingress_ct). */
-static void x_mark_ingress(struct nft_rule *r, const struct output *o, unsigned mark) {
+static void x_mark_ingress(struct nft_rule *r, const struct spec *sp, const struct output *o, unsigned mark) {
     if (!out_needs_mark(o)) return;
-    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, mark);
+    ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), mark);
+}
+
+/* В конце правила раздачи с torrent — goto вместо return. Счётчик остаётся
+ * в правиле группы, а общее копирование сохраняет биты распознавания. */
+static const char *x_lan_mark(struct nft_rule *r, const struct spec *sp, const struct output *o, unsigned mark,
+                              int ingress, int torrent) {
+    if (sp->dns.mesh_clients && plat()->lan_devs_persist) torrent = 0; /* запись ct уже маскирована */
+    if (ingress || torrent) x_mark_ingress(r, sp, o, mark);
+    else x_mark(r, sp, o, mark);
+    return !ingress && torrent && out_needs_ctmark(o) ?
+        "goto " TORRENT_CHAIN_CTMARK : "return";
 }
 
 /* ---- наборы групп ----------------------------------------------------------------------- */
@@ -565,8 +663,7 @@ static void build_group_sets(struct nft_table *t, const struct groups *gr) {
         /* Парный набор IPv6 (docs/architecture.md, «4б»): строки IPv6 тех же файлов и подсети
          * IPv6 тех же наборов .srs. У доменной группы с половиной IPv6 (dom6) его наполняет и
          * резолвер — поддельными адресами IPv6 (навсегда) и настоящими из ответов AAAA (со
-         * сроком ответа), поэтому флаг timeout, как у набора IPv4 доменной группы. На старом
-         * ядре такой набор делится надвое тем же шагом, что набор IPv4 (legacy.c). Без dom6
+         * сроком ответа), поэтому флаг timeout, как у набора IPv4 доменной группы. Без dom6
          * элементы в нём только постоянные, и флага нет. */
         if (group_has_set6(g)) {
             struct nft_set *s6 = ir_set_add(t, n6, "ipv6_addr");
@@ -596,14 +693,14 @@ static void x_dest6(struct nft_rule *r, const struct group *g, int reverse) {
 
 /* Назначение у правила группы: сужение и поиск в наборе, а у групп каналов с наборами sing-box
  * ещё и их условия. reverse — встречный путь (там наш клиент — получатель, сервер — источник).
- * lookup — ставить ли поиск в наборе (у разных цепочек своё условие, см. вызовы).
+ * Даже у опустевшей списочной группы поиск обязателен в обе стороны.
  *
  * Составной набор ищется одним выражением: адрес, протокол и порт сразу (`ip daddr . meta
  * l4proto . th dport`), и отдельного x_l4 у такого правила нет — сужение лежит в элементах.
  * У пакета без портов (ICMP, GRE) `th dport` читает два байта его заголовка, а элемент без
  * сужения покрывает протоколы 0-255 и порты 0-65535, поэтому такой пакет ловится тем же
  * правилом, что и раньше обычным набором. */
-static void x_dest(struct nft_rule *r, const struct group *g, int reverse, int lookup) {
+static void x_dest(struct nft_rule *r, const struct group *g, int reverse) {
     if (g->xsrc_n) {
         /* Ограничение по клиенту из набора (source_ip_cidr) — второе «ip saddr» рядом с «кому»
          * канала: два сравнения в одном правиле — это пересечение. */
@@ -618,14 +715,21 @@ static void x_dest(struct nft_rule *r, const struct group *g, int reverse, int l
         sb_emit(r, &b);
     }
     if (g->composite) {
-        if (lookup)
+        if (group_has_set(g))
             ir_setref(r, reverse ? "ip saddr . meta l4proto . th sport"
                                  : "ip daddr . meta l4proto . th dport", g->name);
         return;
     }
     x_l4(r, g->l4, reverse);
     if (g->xcidr) ir_x(r, "ip %s != @%s_x", reverse ? "saddr" : "daddr", g->name);
-    if (lookup) ir_setref(r, reverse ? "ip saddr" : "ip daddr", g->name);
+    if (group_has_set(g)) ir_setref(r, reverse ? "ip saddr" : "ip daddr", g->name);
+}
+
+/* У LAN-метки и встречного счётчика зеркальны и адреса, и семейство. */
+static void x_lan_match4(struct nft_rule *r, const struct spec *sp, const struct group *g, int reverse) {
+    if (reverse) x_to(r, sp, g); else x_from(r, sp, g);
+    if (g->famreq && !group_has_set(g) && who_any_family(g)) ir_family(r, 4);
+    x_dest(r, g, reverse);
 }
 
 /* ---- разметка: prerouting_mark ------------------------------------------------------------
@@ -647,7 +751,7 @@ static void x_counter_mh(struct nft_rule *r, const char *name, enum mark_hook mh
 }
 
 static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const struct group *g,
-                             const struct output *o, enum mark_hook mh);
+                             const struct output *o, enum mark_hook mh, int torrent);
 
 /* ---- IPv6 ОТ ХОСТА: донор (ipv6: routed), шаг 8 выпуска 1.10 ------------------------------
  *
@@ -681,7 +785,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
  *
  * Трафик самого роутера (хук output) сюда не входит: наружу роутер ходит со своих адресов WAN и
  * туннелей (выбор источника по устройству выхода), а не с адреса раздачи. */
-static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum mark_hook mh) {
+static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum mark_hook mh, int torrent) {
     const struct output *d = spec_v6_donor(sp);
     if (!d || !d->mark) return;
     struct nft_rule *r = ir_rule(c);
@@ -690,28 +794,110 @@ static void v6donor_catchall(struct nft_chain *c, const struct spec *sp, enum ma
     ir_setref(r, "ip6 daddr !=", V6DONOR_SET);
     ir_x(r, "ip6 daddr != { fc00::/7, fe80::/10, ff00::/8 }");
     unsigned mk = out_skips_zapret(d) ? (d->mark | ZAPRET_SKIP_MARK) : d->mark;
-    if (mh == MH_INGRESS) x_mark_ingress(r, d, mk);
-    else x_mark(r, d, mk);
+    const char *finish = x_lan_mark(r, sp, d, mk, mh == MH_INGRESS, torrent);
     ir_counter(r, 0, 0);
-    ir_x(r, "return");
+    ir_x(r, "%s", finish);
     ir_comment(r, "steer-v6donor:%s", d->name);
+}
+
+/* QUIC ВЫКЛЮЧЕН у правила (`quic: block`, l4.quic_block группы): UDP/443 к назначениям группы
+ * отвергается ДО правила разметки той же группы — первое совпавшее решает, и правило выше (иное
+ * назначение, иной выход) QUIC своих адресов не теряет. Отказ — тот же ICMP «запрещено», что у
+ * kind=block: браузер узнаёт о нём сразу и уходит на TCP, а не ждёт срока.
+ *
+ * Отвергает цепочка prerouting_mark: на ingress (netdev) reject недоступен, поэтому ingress_devs
+ * при таком правиле разметку на ingress не ставит. «Весь трафик» — это интернет, как у
+ * output_mark: своя сеть (принтер, NAS с HTTP/3) не затрагивается. Адреса домена здесь уже
+ * поддельные (fake-IP): dnat к настоящему стоит позже разметки, и набор группы их и содержит. */
+static void quic_reject(struct nft_chain *c, const struct spec *sp, const struct group *g) {
+    static const char *const LOCAL4 = "ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, "
+        "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }";
+    static const char *const LOCAL6 = "ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 }";
+    if (who4_ok(g)) {
+        struct nft_rule *r = ir_rule(c);
+        x_from(r, sp, g);
+        if (g->all) { ir_family(r, 4); ir_x(r, "%s", LOCAL4); }
+        x_dest(r, g, 0);
+        ir_x(r, "meta l4proto udp");
+        ir_x(r, "th dport 443");
+        ir_counter(r, 0, 0);
+        ir_x(r, "reject with icmpx admin-prohibited");
+        ir_comment(r, "steer-quic:%s", g->name);
+    }
+    if (group_policy6(sp, g)) {
+        struct nft_rule *r = ir_rule(c);
+        ir_rule_fam(r, 6);
+        x_from6(r, sp, g, 0, !group_has_set6(g));
+        if (g->all) ir_x(r, "%s", LOCAL6);
+        x_dest6(r, g, 0);
+        ir_x(r, "meta l4proto udp");
+        ir_x(r, "th dport 443");
+        ir_counter(r, 0, 0);
+        ir_x(r, "reject with icmpx admin-prohibited");
+        ir_comment(r, "steer-quic:%s", g->name);
+    }
+}
+
+/* ТОРРЕНТЫ у правила (`torrent: block | direct`, l4.torrent группы): пакет клиентов группы к её
+ * назначениям проходит распознавание (цепочка политики, compile/torrent.c) ДО правила разметки той же
+ * группы — как отказ QUIC выше: правило выше (иное назначение, иной выход) свои торренты не теряет.
+ * Цепочка распознавания решает сама (отказ или «напрямую» — accept без метки), а не узнанный пакет
+ * возвращается сюда и получает метку группы. «Весь трафик» — интернет, своя сеть не затрагивается. На
+ * ingress reject нет — ingress_devs при таком правиле разметку на ingress не ставит. */
+static void torrent_jump(struct nft_chain *c, const struct spec *sp, const struct group *g) {
+    static const char *const LOCAL4 = "ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, "
+        "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }";
+    static const char *const LOCAL6 = "ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 }";
+    const char *pc = g->l4->torrent == TORRENT_DIRECT ? TORRENT_CHAIN_DIRECT : TORRENT_CHAIN_BLOCK;
+    if (who4_ok(g)) {
+        struct nft_rule *r = ir_rule(c);
+        x_from(r, sp, g);
+        if (g->all) { ir_family(r, 4); ir_x(r, "%s", LOCAL4); }
+        x_dest(r, g, 0);
+        ir_x(r, "meta l4proto { tcp, udp }");
+        ir_x(r, "jump %s", pc);
+        ir_comment(r, "steer-torrent:%s", g->name);
+    }
+    if (group_policy6(sp, g)) {
+        struct nft_rule *r = ir_rule(c);
+        ir_rule_fam(r, 6);
+        x_from6(r, sp, g, 0, !group_has_set6(g));
+        if (g->all) ir_x(r, "%s", LOCAL6);
+        x_dest6(r, g, 0);
+        ir_x(r, "meta l4proto { tcp, udp }");
+        ir_x(r, "jump %s", pc);
+        ir_comment(r, "steer-torrent:%s", g->name);
+    }
 }
 
 static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const struct groups *gr,
                             enum mark_hook mh, struct err *e) {
+    int torrent = torrent_used(gr, 0);
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         struct output *o = out_by_name(sp, g->out);
-        if (!o) return err_set(e, "channel group %s points at a missing output", g->name);
+        if (!o) return err_setf(e, "compile.group_no_output", "channel group %s points at a missing output", g->name);
         /* Каналы на сам телефон — на хуке output, см. nft_emit_output_mark. */
         if (group_is_local(g)) continue;
-        /* ПРАВИЛО У ГРУППЫ ОДНО (в старой раскладке у доменной группы с префиксами их
-         * становится два — см. legacy.c, шаг 1), и с 1.9 у него бывает v6-двойник ниже.
+        if (g->l4 && g->l4->torrent && mh != MH_INGRESS) torrent_jump(c, sp, g);
+        if (g->l4 && g->l4->quic_block && mh != MH_INGRESS) quic_reject(c, sp, g);
+        /* ПРАВИЛО У ГРУППЫ ОДНО, и у него бывает v6-двойник ниже.
          * Клиент из одних адресов IPv6 правила IPv4 не даёт вовсе. */
         int carried = 0;
         if (who4_ok(g)) {
             carried = 1;
-            build_mark_rule4(c, sp, g, o, mh);
+            build_mark_rule4(c, sp, g, o, mh, torrent);
+        }
+        /* Политика семейства: IPv6 «весь трафик» без половины IPv6 — отказ, не утечка. */
+        if (mh != MH_INGRESS && group_v6_guard(sp, g, o)) {
+            struct nft_rule *rg = ir_rule(c);
+            ir_rule_fam(rg, 6);
+            x_from6(rg, sp, g, 0, 1);
+            x_l4(rg, g->l4, 0);
+            ir_x(rg, "ip6 daddr != { ::1, fe80::/10, fc00::/7, ff00::/8 }");
+            ir_counter(rg, 0, 0);
+            ir_x(rg, "reject with icmpx type admin-prohibited");
+            ir_comment(rg, "steer-v6fam:%s", g->name);
         }
         if (group_needs6(sp, g)) {
             struct nft_rule *r6 = ir_rule(c);
@@ -722,32 +908,31 @@ static int build_mark_rules(struct nft_chain *c, const struct spec *sp, const st
              * семейству безразличны (IPv6 группы без IPv6 там же уходит в отказ, balance.c). На
              * ingress — метка самой группы, как у правила IPv4 (build_mark_rule4). */
             char bc[32] = "";
+            const char *finish = "return";
             unsigned mk = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
             if (out_balanced(o) && mh == MH_INGRESS)
-                ir_markset(r6, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK,
+                ir_markset(r6, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp),
                            o->mark);
             else if (out_balanced(o)) group_bal_chain(o, bc, sizeof(bc));
-            else if (mh == MH_INGRESS) x_mark_ingress(r6, o, mk);
-            else x_mark(r6, o, mk);
+            else finish = x_lan_mark(r6, sp, o, mk, mh == MH_INGRESS, torrent);
             if (carried) ir_counter(r6, 0, 0);
             else x_counter_mh(r6, g->name, mh);
             if (bc[0]) ir_x(r6, "goto %s", bc);
-            else ir_x(r6, "return");
+            else ir_x(r6, "%s", finish);
             ir_comment(r6, "steer:%s", g->name);
         }
     }
-    v6donor_catchall(c, sp, mh);
+    v6donor_catchall(c, sp, mh, torrent);
     return 0;
 }
 
 /* Правило IPv4 группы в prerouting_mark — прежнее, до байта (снимок tests/golden/ruleset); на
  * ingress — без метки соединения, а у группы balance — с меткой самой группы вместо перехода. */
 static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const struct group *g,
-                             const struct output *o, enum mark_hook mh) {
+                              const struct output *o, enum mark_hook mh, int torrent) {
     {
         struct nft_rule *r = ir_rule(c);
-        x_from(r, sp, g);
-        x_dest(r, g, 0, group_has_set(g));
+        x_lan_match4(r, sp, g, 0);
         /* НАШИ биты, а не всё слово: `mark and ~маска or метка`. Перезапись стирала метку
          * mwan3/pbr/sqm молча, а их перезапись — нашу, и тогда помеченный пакет уходил по
          * таблице main, минуя запрет on_fail=drop (I-135). Диапазон объявлен в spec.h и в
@@ -768,10 +953,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
          * тот, которым системный zapret узнаёт «этот пакет не мой» (ZAPRET_SKIP_MARK,
          * см. spec.h; кому именно и почему — out_skips_zapret там же).
          *
-         * У kind=zapret без него трафик разбирали бы двое: сначала общий обход своей
-         * стратегией, потом наш экземпляр своей, — и вышло бы не то, что выбрал
-         * человек, ни в одном из двух смыслов. У туннельных выходов причина другая и
-         * не менее веская: обход стал бы рассинхронизировать ВНЕШНИЕ пакеты туннеля,
+         * У туннельных выходов обход стал бы рассинхронизировать ВНЕШНИЕ пакеты туннеля,
          * до полезной нагрузки не добираясь вовсе.
          *
          * Ставится ЗДЕСЬ, в prerouting, потому что цепочки zapret висят на
@@ -787,7 +969,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
          * группы, а prerouting_mark по ней переходит в цепочку группы (ingress_trust ниже):
          * дальше всё как без ingress — восстановление по метке соединения, карта, отказ. */
         if (out_balanced(o) && mh == MH_INGRESS) {
-            ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK, o->mark);
+            ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp), o->mark);
             x_counter_mh(r, g->name, mh);
             ir_x(r, "return");
             ir_comment(r, "steer:%s", g->name);
@@ -802,12 +984,11 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
             return;
         }
         unsigned mk = out_skips_zapret(o) ? (o->mark | ZAPRET_SKIP_MARK) : o->mark;
-        if (mh == MH_INGRESS) x_mark_ingress(r, o, mk);
-        else x_mark(r, o, mk);
+        const char *finish = x_lan_mark(r, sp, o, mk, mh == MH_INGRESS, torrent);
         /* `return` and not `accept`: it ends OUR chain, letting the rest of the
          * firewall proceed, while making the first matching group the winner. */
         x_counter_mh(r, g->name, mh);
-        ir_x(r, "return");
+        ir_x(r, "%s", finish);
         ir_comment(r, "steer:%s", g->name);
     }
 }
@@ -822,7 +1003,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
  *
  * ЧТО НЕ ПЕРЕЕЗЖАЕТ И ПОЧЕМУ. На ingress нет записи conntrack — её заводит conntrack на
  * prerouting (-200). Значит там нельзя ни поставить метку соединения (`ct mark set mark`: на неё
- * опираются снятие соединений выхода сторожем, очередь kind=zapret и счёт телефона), ни
+ * опираются снятие соединений выхода сторожем, очередь модуля DPI и счёт телефона), ни
  * прочитать её (память выбора группы balance, balance.c). Эти две вещи остаются в
  * prerouting_mark, и делает их там правило ingress_trust ниже по готовой метке пакета. Заворот
  * DNS, dnat fake-IP и перехват моста — цепочки nat, на ingress их нет вовсе; они на месте.
@@ -882,7 +1063,7 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
  *   (conntrack выключен) фрагменты шли по отдельности и без ingress — prerouting тоже видел их
  *   без портов.
  *
- * ГДЕ INGRESS НЕ СТАВИТСЯ (ingress_devs): старое ядро и ядро без inet ingress (NFTC_INGRESS,
+ * ГДЕ INGRESS НЕ СТАВИТСЯ (ingress_devs): ядро без inet ingress (NFTC_INGRESS,
  *   проба nft_ingress_ok), платформа, где устройства раздачи появляются по требованию
  *   (lan_devs_persist — телефон), поле метки без места под «разобран» (мини-сборка tgws), спека
  *   без правил для раздачи, и ни одного существующего устройства раздачи. Каналы на сам телефон (from self, uid) —
@@ -895,17 +1076,24 @@ static void build_mark_rule4(struct nft_chain *c, const struct spec *sp, const s
  *   (серия из семи кругов — 94,1, 98,9 и 139,9) — пересылка пакета на 2-5 % дороже, разбросы
  *   перекрываются; TCP на veth с GRO — в пределах разброса.
  *   Устройство — docs/architecture.md, раздел 2, «Набор правил», «Разметка на ingress». */
-static size_t ingress_devs(const struct spec *sp, const struct groups *gr, const char **devs) {
-    if (!(g_nftc & NFTC_INGRESS) || (g_nftc & NFTC_LEGACY)) return 0;
+static int ingress_enabled(const struct spec *sp, const struct groups *gr) {
+    if (!(g_nftc & NFTC_INGRESS)) return 0;
     if (!plat()->lan_devs_persist || !steer_ingress_seen_ok()) return 0;
     int any = 0;
     for (size_t i = 0; i < gr->n && !any; i++) any = !group_is_local(&gr->g[i]);
     if (!any) return 0;
-    size_t n = 0;
-    for (size_t i = 0; i < sp->lan_dev_n; i++)
-        if (nft_ingress_all_devs() || if_nametoindex(sp->lan_dev[i]))
-            devs[n++] = sp->lan_dev[i];
-    return n;
+    /* Правило с выключенным QUIC отвергает пакет в prerouting_mark, а на ingress reject нет, и
+     * раньше отказа пакет уже получил бы метку выхода (разметка на ingress решает первой). */
+    for (size_t i = 0; i < gr->n; i++)
+        if (gr->g[i].l4 && gr->g[i].l4->quic_block) return 0;
+    /* То же у торрентов: их отказ и «напрямую» решаются в prerouting_mark. */
+    if (torrent_used(gr, 0)) return 0;
+    /* То же у отказа IPv6 «весь трафик» по политике семейства (group_v6_guard). */
+    for (size_t i = 0; i < gr->n; i++) {
+        const struct output *go = out_by_name(sp, gr->g[i].out);
+        if (go && !group_is_local(&gr->g[i]) && group_v6_guard(sp, &gr->g[i], go)) return 0;
+    }
+    return 1;
 }
 
 /* «device "a"» или «devices = { "a", "b" }» — как пишет nft. */
@@ -926,7 +1114,7 @@ static void ingress_trust(struct nft_table *t, struct nft_chain *pm, const struc
            STEER_INGRESS_SEEN);
     /* Различных меток — не больше, чем выходов в спеке (плюс донор IPv6, который тоже выход). */
     uint32_t *keys = malloc((sp->out_n + 1) * sizeof(*keys));
-    if (!keys) { sb_free(&b); return; }
+    if (!keys) { t->rs->oom = 1; sb_free(&b); return; }
     size_t nk = 0;
     int ct = 0;
     /* Последним — донор IPv6: его метку ставит и правило «всё несовпавшее из префикса»
@@ -970,36 +1158,99 @@ static void ingress_trust(struct nft_table *t, struct nft_chain *pm, const struc
     sb_emit(r, &b);
     ir_comment(r, "steer-ingress");
     /* «Разобран, выхода нет» — снять значение: дальше пакет идёт с тем же пустым полем, что без
-     * ingress (его видят чужие правила postrouting, сторож, очередь zapret). */
+     * ingress (его видят чужие правила postrouting, сторож, очередь модуля DPI). */
     ir_markset(ir_rule(ir_chain_add(t, "ingress_seen")), "meta mark set mark and 0x%08x",
-               ~STEER_MARK_MASK);
-    if (ct) ir_x(ir_rule(ir_chain_add(t, "ingress_ct")), "ct mark set mark");
+               ~spec_mark_write_mask(sp));
+    if (ct) {
+        struct nft_chain *c = ir_chain_add(t, "ingress_ct");
+        if (!sp->dns.mesh_clients) ir_x(ir_rule(c), "ct mark set mark");
+        else for (size_t i = 0; i < sp->out_n; i++) {
+            const struct output *o = &sp->out[i];
+            if (!o->mark || !out_needs_ctmark(o) || out_balanced(o)) continue;
+            struct nft_rule *save = ir_rule(c);
+            ir_x(save, "meta mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+            nft_save_output_mark(save, sp, o->mark | (out_skips_zapret(o) ? ZAPRET_SKIP_MARK : 0));
+            ir_x(save, "return");
+        }
+    }
+}
+
+/* Linux 5.15 не допускает fib daddr на ingress. Там разбираем только назначения из
+ * зарезервированных пулов fake-IP. Для остальных решение принимает prerouting до DNAT.
+ * В частности, fd7a:115c:a1e0::/48 входит в ULA, а fake-IP внутри ULA исключён отдельно. */
+static void mesh_bypass(struct nft_chain *c, const struct spec *sp) {
+    if (!sp->dns.mesh_clients) return;
+    const char *const mesh = "iifname { " MESH_NFT_NAMES " }";
+    ir_x(ir_rule(c), "%s meta mark and 0x%08x != 0 return", mesh, STEER_MARK_NEIGHBOURS);
+    ir_x(ir_rule(c), "%s ct direction reply return", mesh);
+    ir_x(ir_rule(c), "%s fib daddr type { local, broadcast, multicast } return", mesh);
+    ir_x(ir_rule(c), "%s ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, "
+         "172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } return", mesh);
+    ir_x(ir_rule(c), "%s ip6 daddr != " FAKEIP6_NET " ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } return", mesh);
+    /* Публичная подсеть за LAN тоже локальная. Не проверяем здесь выход через
+     * mesh: в таблице 52 он может быть маршрутом по умолчанию, а не подсетью. */
+    struct sbuf lan = { .n = 0 };
+    for (size_t i = 0; i < sp->lan_dev_n; i++) {
+        if (mesh_device(sp->lan_dev[i])) continue;
+        sb_add(&lan, "%s\"%s\"", lan.n ? ", " : "", sp->lan_dev[i]);
+    }
+    if (lan.oom && c && c->o.table) c->o.table->rs->oom = 1;
+    if (lan.n) {
+        ir_x(ir_rule(c), "%s ip daddr != 198.18.0.0/15 fib daddr oifname { %s } return", mesh, sb_str(&lan));
+        ir_x(ir_rule(c), "%s ip6 daddr != " FAKEIP6_NET " fib daddr oifname { %s } return", mesh, sb_str(&lan));
+    }
+    sb_free(&lan);
 }
 
 /* Разметка каналов раздачи: prerouting_mark, а где можно — ingress_mark перед ним. */
 static int build_mark(struct nft_table *t, const struct spec *sp, const struct groups *gr,
                       struct err *e) {
-    /* Устройства ingress — не больше устройств спеки, массив по их числу (раньше 32 на стеке). */
-    const char **devs = malloc((sp->lan_dev_n ? sp->lan_dev_n : 1) * sizeof(*devs));
-    if (!devs) return err_set(e, "%s", "недостаточно памяти для разметки ingress");
-    size_t nd = ingress_devs(sp, gr, devs);
+    size_t nd = 0, mesh_n = 0;
+    int ingress = ingress_enabled(sp, gr);
+    /* Старые ядра привязывают ingress к существующим линкам поштучно. На пришедшем
+     * после apply линке работает тот же классификатор в prerouting, без переустановки. */
+    struct if_nameindex *ifs = ingress && sp->dns.mesh_clients ? if_nameindex() : NULL;
+    for (struct if_nameindex *p = ifs; p && p->if_index; p++)
+        if (mesh_device(p->if_name) && name_ok(p->if_name)) mesh_n++;
+    const char **devs = calloc(sp->lan_dev_n + mesh_n + 1, sizeof(*devs));
+    if (!devs) {
+        if (ifs) if_freenameindex(ifs);
+        return err_setf(e, "compile.no_memory", "%s", "недостаточно памяти для разметки ingress");
+    }
+    for (size_t i = 0; ingress && i < sp->lan_dev_n; i++)
+        if (nft_ingress_all_devs() || if_nametoindex(sp->lan_dev[i])) devs[nd++] = sp->lan_dev[i];
+    for (struct if_nameindex *p = ifs; p && p->if_index; p++) {
+        if (!mesh_device(p->if_name) || !name_ok(p->if_name)) continue;
+        size_t j = 0;
+        while (j < nd && strcmp(devs[j], p->if_name)) j++;
+        if (j == nd) devs[nd++] = p->if_name;
+    }
     int rc = 0;
     if (nd) {
         struct nft_chain *ic = ir_base_chain_add(t, "ingress_mark", "filter", "ingress",
                                                  "filter", 10);
         struct sbuf d = { .n = 0 };
         devs_text(&d, devs, nd);
-        ir_chain_devices(ic, sb_str(&d));
+        if (d.oom) t->rs->oom = 1;
+        else ir_chain_devices(ic, sb_str(&d));
         sb_free(&d);
+        if (sp->dns.mesh_clients) {
+            const char *mesh = "iifname { " MESH_NFT_NAMES " }";
+            ir_x(ir_rule(ic), "%s meta mark and 0x%08x != 0 return", mesh, STEER_MARK_NEIGHBOURS);
+            ir_x(ir_rule(ic), "%s meta nfproto != { ipv4, ipv6 } return", mesh);
+            ir_x(ir_rule(ic), "%s ip daddr != 198.18.0.0/15 return", mesh);
+            ir_x(ir_rule(ic), "%s ip6 daddr != " FAKEIP6_NET " return", mesh);
+        }
         struct nft_rule *r = ir_rule(ic);
         ir_x(r, "meta mark and 0x%08x == 0x00000000", STEER_MARK_MASK);
-        ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~STEER_MARK_MASK,
+        ir_markset(r, "meta mark set mark and 0x%08x or 0x%08x", ~spec_mark_write_mask(sp),
                    STEER_INGRESS_SEEN);
         ir_comment(r, "steer-ingress");
         if (build_mark_rules(ic, sp, gr, MH_INGRESS, e) != 0) { rc = -1; goto out; }
     }
     struct nft_chain *pm = ir_base_chain_add(t, "prerouting_mark", "filter", "prerouting",
                                              "mangle", 1);
+    mesh_bypass(pm, sp);
     if (!nd) { rc = build_mark_rules(pm, sp, gr, MH_PREROUTING, e); goto out; }
     /* Правило ingress_trust — первым в prerouting_mark, запасные правила каналов — за ним.
      * Цепочки ingress_seen и ingress_ct ingress_trust заводит сразу, и в тексте они встают прямо
@@ -1008,6 +1259,7 @@ static int build_mark(struct nft_table *t, const struct spec *sp, const struct g
     ingress_trust(t, pm, sp, gr, devs, nd);
     rc = build_mark_rules(pm, sp, gr, MH_FALLBACK, e);
 out:
+    if (ifs) if_freenameindex(ifs);
     free(devs);
     return rc;
 }
@@ -1033,12 +1285,18 @@ static int has_releasable(const struct spec *sp) {
     return 0;
 }
 
+const unsigned *g_failopen_seed;
+size_t g_failopen_seed_n;
+
 static void build_failopen(struct nft_table *t, const struct spec *sp) {
     int failopen = 0;
     for (size_t i = 0; i < sp->out_n; i++)
         if (out_failopen_capable(&sp->out[i])) failopen = 1;
     if (!failopen && !has_releasable(sp)) return;
-    ir_gap(ir_set_add(t, FAILOPEN_SET, "mark"));
+    struct nft_set *fs = ir_set_add(t, FAILOPEN_SET, "mark");
+    ir_gap(fs);
+    for (size_t i = 0; i < g_failopen_seed_n; i++)
+        ir_set_value(fs, ir_printf(t->rs, "0x%08x", g_failopen_seed[i]));
     if (!failopen) return;
     struct nft_rule *r = ir_rule(ir_base_chain_add(t, "prerouting_failopen", "filter",
                                                    "prerouting", "mangle", 2));
@@ -1048,9 +1306,14 @@ static void build_failopen(struct nft_table *t, const struct spec *sp) {
     ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
     ir_counter(r, 0, 0);
     ir_comment(r, "steer-failopen");
+    if (plat()->netifd && (ir_chain_find(t, "output_group") || ir_chain_find(t, "output_mark"))) {
+        r = ir_rule(ir_base_chain_add(t, "output_failopen", "filter", "output", "mangle", 2));
+        ir_setref(r, m, FAILOPEN_SET);
+        ir_markset(r, "meta mark set mark and 0x%08x", ~ZAPRET_SKIP_MARK);
+    }
 }
 
-/* ВОЗВРАТ РЕШЕНИЯ ПОСЛЕ ЧУЖОЙ ПЕРЕЗАПИСИ (STEER_MARK_RESTORE=1 в окружении apply).
+/* ВОЗВРАТ РЕШЕНИЯ ПОСЛЕ ЧУЖОЙ ПЕРЕЗАПИСИ (STEER_MARK_RESTORE=1: окружение apply или steer.platform плагина).
  *
  * Нужен экземпляру steer-box-connector — sing-box для podkop и forkop. Их цепочки ставят метку
  * пакету ЦЕЛИКОМ (`meta mark set 0x04000000`) на тех же хуках и приоритетах, что наша разметка:
@@ -1064,18 +1327,20 @@ static void build_failopen(struct nft_table *t, const struct spec *sp) {
  * которого наше поле пусто, а у соединения нет, получает поле и бит пропуска zapret обратно.
  * Пакет с непустым полем не трогается: у failopen бит zapret снят нарочно. Без переменной
  * цепочки нет, и набор правил прежний до байта. */
-static void build_mark_restore(struct nft_table *t) {
-    const char *e = getenv("STEER_MARK_RESTORE");
+static void build_mark_restore(struct nft_table *t, const struct spec *sp) {
+    const char *e = plat_setting("STEER_MARK_RESTORE");
     if (!e || strcmp(e, "1")) return;
-    struct nft_rule *r = ir_rule(ir_base_chain_add(t, "prerouting_restore", "filter",
-                                                   "prerouting", "dstnat", 10));
+    struct nft_chain *c = ir_base_chain_add(t, "prerouting_restore", "filter", "prerouting", "dstnat", 10);
+    mesh_bypass(c, sp);
+    struct nft_rule *r = ir_rule(c);
     /* Только прямое направление: ответ, который стек туннеля отдаёт клиенту из своего
      * устройства, несёт ту же метку соединения, и вернуть ему поле значило бы увести его по
      * таблице выхода обратно в туннель — петля (снято на стенде: миллионы пакетов в sbx0). */
+    if (sp->dns.mesh_clients) ir_x(r, "meta mark and 0x%08x == 0", STEER_MARK_NEIGHBOURS);
     ir_x(r, "ct direction original");
     ir_x(r, "meta mark and 0x%08x == 0", STEER_MARK_MASK);
-    ir_x(r, "ct mark and 0x%08x != 0", STEER_MARK_MASK);
-    ir_markset(r, "meta mark set ct mark and 0x%08x", STEER_MARK_MASK | ZAPRET_SKIP_MARK);
+    ir_x(r, "ct mark and 0x%08x != 0", spec_mark_write_mask(sp));
+    ir_markset(r, "meta mark set ct mark and 0x%08x", spec_mark_write_mask(sp) | ZAPRET_SKIP_MARK);
     ir_counter(r, 0, 0);
     ir_comment(r, "steer-restore");
 }
@@ -1118,11 +1383,7 @@ static void build_postrouting_down(struct nft_table *t, const struct spec *sp,
         if (who4_ok(g)) {
             carried = 1;
             struct nft_rule *r = ir_rule(c);
-            x_to(r, sp, g);
-            /* Зеркало сужения: без него счётчик скачанного считал бы и тот трафик, который
-             * правило разметки не берёт, — то есть врал бы ровно на ту величину, ради которой
-             * порты и заведены. Тот же довод, что у x_to рядом. */
-            x_dest(r, g, 1, g->files_n || g->srs_n || g->domains);
+            x_lan_match4(r, sp, g, 1);
             x_counter_carried(r, g->name, 1);
             ir_comment(r, "steer-down:%s", g->name);
         }
@@ -1161,8 +1422,9 @@ static void build_postrouting_down(struct nft_table *t, const struct spec *sp,
 static void v6donor_guard(struct nft_chain *c, const struct spec *sp, const struct output *d) {
     struct sbuf b = { .n = 0 };
     sb_add(&b, "oifname != { \"%s\"", d->device);
+    if (sp->dns.mesh_clients) sb_add(&b, ", " MESH_NFT_NAMES);
     for (size_t i = 0; i < sp->lan_dev_n; i++)
-        if (strcmp(sp->lan_dev[i], d->device)) sb_add(&b, ", \"%s\"", sp->lan_dev[i]);
+        if ((!sp->dns.mesh_clients || !mesh_device(sp->lan_dev[i])) && strcmp(sp->lan_dev[i], d->device)) sb_add(&b, ", \"%s\"", sp->lan_dev[i]);
     sb_add(&b, " }");
     struct nft_rule *r = ir_rule(c);
     ir_rule_fam(r, 6);
@@ -1187,7 +1449,7 @@ static void build_forward_v6(struct nft_table *t, const struct spec *sp, const s
     uint32_t *marks = malloc((sp->out_n ? sp->out_n : 1) * sizeof(*marks));
     const char **names = malloc((sp->out_n ? sp->out_n : 1) * sizeof(*names));
     size_t n = 0;
-    if (!marks || !names) { free(marks); free(names); return; }
+    if (!marks || !names) { t->rs->oom = 1; free(marks); free(names); return; }
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         if (group_is_local(g)) continue;
@@ -1240,8 +1502,8 @@ static void build_forward_v6(struct nft_table *t, const struct spec *sp, const s
  * вернули — никуда». TCP клиента повторит SYN через секунду и найдёт правило на месте.
  *
  * КАКИЕ МЕТКИ. Только выходов с устройством и своей таблицей (out_has_device, метка и таблица):
- *   - direct метки нет вовсе; kind=zapret и tgws метку имеют, но таблицы у них нет, и их трафик
- *     законно идёт обычным маршрутом (zapret — в очередь на postrouting, tgws — в мост на самом
+ *   - direct метки нет вовсе; tgws и модуль DPI метку имеют, но таблицы у них нет, и их трафик
+ *     законно идёт обычным маршрутом (модуль DPI — в очередь на postrouting, tgws — в мост на самом
  *     роутере, через input, сюда не доходит);
  *   - «пущен напрямую» (набор FAILOPEN_SET: сторож при on_fail=direct/zapret снял правило нарочно)
  *     — законно идёт по main: первым проверяется набор (out_releasable в spec.h — почему набор
@@ -1278,17 +1540,18 @@ static void build_forward_v6(struct nft_table *t, const struct spec *sp, const s
  * «лучше не работает заметно, чем работает не туда». Пересылаемый IPv6 такого выхода отвергает ещё
  * forward_v6 выше, раньше и с ответом клиенту.
  *
- * Старая раскладка (legacy.c) цепочку не трогает: filter на postrouting в inet есть и на 4.9, и в
- * ней нет ни nat, ни notrack. Счётчик на правиле — чтобы diag и человек видели, что пакеты
- * отбрасывались. */
+ * Счётчик на правиле — чтобы diag и человек видели, что пакеты отбрасывались. */
 struct guard_list { const char **v; size_t n, cap; int oom; };
 
 static void guard_devs(const struct spec *sp, const struct output *o, struct guard_list *d,
-                       size_t depth) {
-    if (depth > sp->out_n) return;      /* группы без кругов вкладываются не глубже, чем их всего */
+                       unsigned char *seen) {
+    if (d->oom) return;
     if (out_group(o)) {
+        size_t i = spec_out_idx(sp, o);
+        if (i >= sp->out_n || seen[i]) return;
+        seen[i] = 1;
         size_t mn = out_members_n(sp, o);
-        for (size_t k = 0; k < mn; k++) guard_devs(sp, out_member(sp, o, k), d, depth + 1);
+        for (size_t k = 0; k < mn; k++) guard_devs(sp, out_member(sp, o, k), d, seen);
         return;
     }
     if (!o->device[0]) return;
@@ -1320,9 +1583,12 @@ static void guard_use(const struct spec *sp, const struct output *o, unsigned ch
     for (size_t k = 0; k < mn; k++) guard_use(sp, out_member(sp, o, k), used, depth + 1);
 }
 
+static int has_tcp_redir(const struct spec *sp);
+
 static void build_guard(struct nft_table *t, const struct spec *sp, const struct groups *gr) {
-    unsigned char *used = calloc(sp->out_n ? sp->out_n : 1, 1);
-    if (!used) return;
+    unsigned char *used = calloc(sp->out_n ? sp->out_n : 1, 2);
+    if (!used) { t->rs->oom = 1; return; }
+    unsigned char *seen = used + sp->out_n;
     struct guard_list dl = {0};
     for (size_t i = 0; i < gr->n; i++) guard_use(sp, out_by_name(sp, gr->g[i].out), used, 0);
     for (size_t i = 0; i < sp->out_n; i++)
@@ -1343,7 +1609,9 @@ static void build_guard(struct nft_table *t, const struct spec *sp, const struct
         const struct output *o = &sp->out[i];
         if (!used[i] || !out_has_device(o) || !o->mark || !o->table) continue;
         dl.n = 0;
-        guard_devs(sp, o, &dl, 0);
+        if (out_group(o)) memset(seen, 0, sp->out_n);
+        guard_devs(sp, o, &dl, seen);
+        if (dl.oom) { t->rs->oom = 1; break; }
         const char *const *devs = dl.v;
         size_t nd = dl.n;
         if (!nd) continue;
@@ -1352,6 +1620,16 @@ static void build_guard(struct nft_table *t, const struct spec *sp, const struct
             struct nft_rule *r = ir_rule(c);
             ir_x(r, "meta mark and 0x%08x == 0x00000000", STEER_MARK_MASK);
             ir_x(r, "return");
+            /* Петля — не утечка. Собственный сокет роутера с меткой туннельного выхода (замер члена
+             * группы — urltest, туннель поверх туннеля — over) перенаправляется к слушателю модуля
+             * (R-152, build_tcp_redir) и уходит в lo; страж отбрасывал его как «не в устройство
+             * выхода», и замер членов-туннелей не проходил никогда («срок вышел: соединение не
+             * установилось», стенд QEMU 2026-10-13). */
+            if (has_tcp_redir(sp)) {
+                r = ir_rule(c);
+                ir_x(r, "oifname \"lo\"");
+                ir_x(r, "return");
+            }
             if (has_releasable(sp)) {
                 char m[40];
                 snprintf(m, sizeof(m), "meta mark and 0x%08x", STEER_MARK_MASK);
@@ -1438,8 +1716,10 @@ static void build_guard(struct nft_table *t, const struct spec *sp, const struct
  * выбор делать нельзя — разошедшиеся правило и процесс это ровно тот отказ, который
  * здесь и починен. */
 static void build_dns_redirect(struct nft_table *t, const struct spec *sp) {
+    /* dstnat - 2: раньше перенаправления TCP в модули (build_tcp_redir) — запрос к 53-му порту
+     * забирает резолвер, даже если метка клиента ведёт в выход. */
     struct nft_chain *c = ir_base_chain_add(t, "prerouting_dns", "nat", "prerouting",
-                                            "dstnat", 0);
+                                            "dstnat", -2);
     static const char *const protos[2] = { "udp", "tcp" };
     /* Подсети IPv6 в from_default (с 1.9 это законно): тогда и IPv6 забирается по адресу, а не по
      * устройству — ровно как IPv4. Без них — прежние две формы, до байта. */
@@ -1462,6 +1742,18 @@ static void build_dns_redirect(struct nft_table *t, const struct spec *sp) {
         ir_x(r, "%s dport 53", protos[k]);
         ir_counter(r, 0, 0);
         ir_x(r, "redirect to :%d", DNS_PORT);
+    }
+    /* При выборе клиентов по адресам сохраняем отдельный заворот DNS из mesh
+     * обоих семейств, не превращая адресные правила каналов в правила по устройству. */
+    if (sp->lan.from_n && sp->dns.mesh_clients) {
+        for (int k = 0; k < 2; k++) {
+            struct nft_rule *r = ir_rule(c);
+            if (!lan6) ir_family(r, 4); /* IPv6 уже покрыт x_ifs */
+            ir_x(r, "iifname { " MESH_NFT_NAMES " }");
+            ir_x(r, "%s dport 53", protos[k]);
+            ir_counter(r, 0, 0);
+            ir_x(r, "redirect to :%d", DNS_PORT);
+        }
     }
 }
 
@@ -1510,6 +1802,35 @@ static void port_override_rules(struct nft_chain *c, const struct groups *gr, co
             ir_x(r, "dnat ip6 to ip6 daddr map @fakeip6 : %u", g->l4->override_port);
             ir_comment(r, "%s:%s", comment, g->name);
         }
+    }
+}
+
+/* ПОДДЕЛЬНЫЙ АДРЕС НЕ ВЫХОДИТ В УСТРОЙСТВА КЛИЕНТОВ И В MESH-VPN (I-558).
+ *
+ * Пул fake-IP — адреса, которых настоящими не бывает, и дороги из него наружу нет нигде, кроме
+ * подмены в ядре steer (fakeip_nomap_drop держит первый пакет, но не остальные и не свой трафик
+ * роутера). Tailscale же ставит свои маршруты в таблицу 52 по правилу 5270 и при узле выхода или
+ * объявленной кем-то подсети 198.18.0.0/15 уводит пакет к пулу в tailscale0; пир возвращает его
+ * роутеру, и пакет идёт по кругу. Снято у пользователя: очередь установщиков стека туннеля
+ * (CONNQ) забита соединениями к поддельным адресам, лишние SYN получают RST, сайты не открываются.
+ *
+ * Поэтому пакет к пулу, которому остаётся выйти в устройство клиентов спеки или в сеть mesh-VPN
+ * (имена tailscale*, zt* — их демоны создают устройство позже сети, поэтому по имени, как iifname
+ * у x_ifs), отбрасывается. Клиентов Tailscale это не задевает: их пакеты ПРИХОДЯТ с tailscale0, а
+ * ответ роутера идёт на адрес клиента, не на пул. Подмена fake→real делается в prerouting, до
+ * postrouting, поэтому законный пакет несёт здесь уже настоящий адрес. Счётчик — чтобы петлю было
+ * видно (diag и человек). */
+static void build_fakeip_guard(struct nft_table *t, const struct spec *sp, int v6) {
+    struct nft_chain *c = ir_base_chain_add(t, "postrouting_fakeguard", "filter", "postrouting",
+                                            "filter", 0);
+    for (int fam = 4; fam <= (v6 ? 6 : 4); fam += 2) {
+        struct nft_rule *r = ir_rule(c);
+        ir_rule_fam(r, fam);
+        ir_x(r, "%s", fam == 4 ? "ip daddr 198.18.0.0/15" : "ip6 daddr " FAKEIP6_NET);
+        x_devices(r, sp, "oifname", 1);
+        ir_counter(r, 0, 0);
+        ir_x(r, "drop");
+        ir_comment(r, "steer-fakeip-guard");
     }
 }
 
@@ -1571,9 +1892,8 @@ static void build_fakeip(struct nft_table *t, const struct groups *gr, int v6) {
  *
  * ПОЧЕМУ ЗДЕСЬ. Цепочка nat видит только первый пакет соединения — правило ничего не стоит
  * остальному трафику, — и стоит там же, где решается подмена, поэтому не зависит от того, где и
- * когда ставится метка (цепочка разметки, хук ingress): метку оно не читает вовсе. В старой
- * раскладке оно уезжает вместе с dnat в таблицы ip и ip6 (legacy.c, шаг 4) — ссылок на наборы
- * inet у него нет. Счётчик — чтобы diag и человек видели, что такие пакеты были. */
+ * когда ставится метка (цепочка разметки, хук ingress): метку оно не читает вовсе. Счётчик —
+ * чтобы diag и человек видели, что такие пакеты были. */
 static void fakeip_nomap_drop(struct nft_chain *c, int v6, const char *comment) {
     struct nft_rule *r = ir_rule(c);
     ir_rule_fam(r, 4);
@@ -1635,9 +1955,7 @@ static void build_traceroute_raw(struct nft_table *t) {
  *
  * ОБА СЕМЕЙСТВА. Запрос по IPv6 (сервер сети из RDNSS, в том числе link-local) заворачивается
  * так же: резолвер ищет исходное назначение и в AF_INET6 и переспрашивает тот же IPv6-сервер
- * (см. g_origdst в dnsd/proxy.c). В современной раскладке это одно правило в inet, в старой — по
- * цепочке nat output в ip и ip6 (legacy.c разносит его по семействам); на старом ядре без nat в
- * ip6 (NFTC_IP6NAT) IPv6-половины нет — там такого правила не поставить, и apply об этом говорит. */
+ * (см. g_origdst в dnsd/proxy.c). Это одно правило в inet. */
 
 /* Само правило заворота — одно на всех раскладках и семействах (по правилу на протокол).
  *
@@ -1682,7 +2000,8 @@ static void local_dns_redirect(struct nft_chain *c, const struct spec *sp) {
 
 /* Заворот DNS приложений и перевод поддельных адресов для соединений самого телефона —
  * цепочка nat на хуке output. */
-void nft_emit_output_dns(struct nft_rs *rs, const struct spec *sp, const struct groups *gr) {
+static void nft_emit_output_dns(struct nft_rs *rs, const struct spec *sp,
+                                const struct groups *gr) {
     struct nft_chain *c = ir_base_chain_add(inet_table(rs), "output_dns", "nat", "output",
                                             "dstnat", 0);
     if (plat()->local_dns) local_dns_redirect(c, sp);
@@ -1694,8 +2013,7 @@ void nft_emit_output_dns(struct nft_rs *rs, const struct spec *sp, const struct 
     ir_counter(r, 0, 0);
     ir_dnat(r, "ip daddr", "fakeip");
     ir_comment(r, "steer-fakeip-local");
-    /* Поддельные IPv6 — тем же правилом по карте fakeip6 (только когда она есть; на старом ядре
-     * без nat в ip6 её нет — dom6_ok). */
+    /* Поддельные IPv6 — тем же правилом по карте fakeip6 (только когда она есть — dom6_ok). */
     int v6 = has_fakeip6(gr);
     if (v6) {
         r = ir_rule(c);
@@ -1740,8 +2058,10 @@ static int local_who(struct nft_rule *r, const struct group *g, struct err *e) {
     sb_add(&b, "%s", one ? "meta skuid " : "meta skuid { ");
     for (size_t i = 0; i < g->from_n; i++) {
         unsigned lo, hi;
-        if (from_uid_range(g->from[i], &lo, &hi) != 0)
-            return err_set(e, "группа %s: негодный UID", g->name);   /* спека это уже отвергла */
+        if (from_uid_range(g->from[i], &lo, &hi) != 0) {
+            sb_free(&b);
+            return err_setf(e, "compile.group_bad_uid", "группа %s: негодный UID", g->name);   /* спека это уже отвергла */
+        }
         if (lo == hi) sb_add(&b, "%s%u", i ? ", " : "", lo);
         else sb_add(&b, "%s%u-%u", i ? ", " : "", lo, hi);
     }
@@ -1757,24 +2077,65 @@ static int local_who(struct nft_rule *r, const struct group *g, struct err *e) {
  * решает», одно правило на группу, метка — наши биты с маской, метка соединения — как там.
  *
  * Тип цепочки — route, прямо в inet, где и наборы: смена метки в ней сама заставляет ядро
- * искать маршрут заново. В старой раскладке route в inet нет — там её переделывает legacy.c
- * (шаг 2: filter и бит перемаршрутизации).
+ * искать маршрут заново.
  *
  * IPv6 (docs/architecture.md, «4б»). У группы — v6-двойник: с набором IPv6 «<имя>6» или, у «весь
  * трафик», интернет IPv6 мимо своей сети. Выход с IPv6 ведёт его своей таблицей IPv6. Выходу без
  * IPv6 двойник отвечает отказом — приложения переходят на IPv4 (так устроен выбор адреса у
  * любого клиента с двумя стеками), и ничего не утекает напрямую. */
-int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
-                         struct err *e) {
+/* Android self/uid использует прежний маршрут netd. На роутере — та же
+ * цепочка листьев, что у LAN; счётчик остаётся на правиле канала. */
+static void local_verdict(struct nft_rule *r, const struct spec *sp, const struct output *o,
+                          int carried, const char *name) {
+    int card = plat()->netifd && group_carded(o);
+    if (!card) x_mark(r, sp, o, o->mark);
+    if (carried) x_counter_carried(r, name, 0);
+    else ir_counter(r, 0, 0);
+    if (card) {
+        char chain[32];
+        group_bal_chain(o, chain, sizeof(chain));
+        ir_x(r, "goto %s", chain);
+    } else ir_x(r, "return");
+}
+
+static void local_reply_mark(struct nft_rule *r, const struct spec *sp, const struct output *o) {
+    if (!plat()->netifd || !group_carded(o)) {
+        ir_x(r, "ct mark and 0x%08x == 0x%08x", spec_mark_write_mask(sp), o->mark);
+        return;
+    }
+    if (!r) return;
+    unsigned char *used = calloc(sp->out_n, 1);
+    if (!used) { r->chain->o.table->rs->oom = 1; return; }
+    guard_use(sp, o, used, 0);
+    struct sbuf b = {0};
+    sb_add(&b, "ct mark and 0x%08x == { ", spec_mark_write_mask(sp));
+    int first = 1;
+    for (size_t i = 0; i < sp->out_n; i++) if (used[i]) {
+        sb_add(&b, "%s0x%08x", first ? "" : ", ", sp->out[i].mark);
+        first = 0;
+    }
+    free(used);
+    sb_add(&b, " }");
+    sb_emit(r, &b);
+}
+
+static int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp,
+                                const struct groups *gr, struct err *e) {
     struct nft_table *t = inet_table(rs);
     struct nft_chain *c = ir_base_chain_add(t, "output_mark", "route", "output", "mangle", 1);
     ir_gap(c);
+    if (sp->dns.mesh_clients && plat()->lan_devs_persist) {
+        /* Пакет к пиру и сокеты подложки tailscaled (в том числе DERP, не только UDP/41641). */
+        ir_x(ir_rule(c), "oifname { " MESH_NFT_NAMES " } return");
+        ir_x(ir_rule(c), "udp sport 41641 return");
+        ir_x(ir_rule(c), "meta mark and 0x%08x != 0 return", STEER_MARK_NEIGHBOURS);
+    }
     for (size_t i = 0; i < gr->n; i++) {
         const struct group *g = &gr->g[i];
         if (!group_is_local(g)) continue;
         struct output *o = out_by_name(sp, g->out);
-        if (!o) return err_set(e, "channel group %s points at a missing output", g->name);
-        if (g->all && out_needs_mark(o) && !out_v6_ok(o)) {
+        if (!o) return err_setf(e, "compile.group_no_output", "channel group %s points at a missing output", g->name);
+        if (g->all && out_needs_mark(o) && (!out_v6_ok(o) || (g->famreq && !(g->fam & 2)))) {
             /* С тем же сужением по протоколу и портам, что и канал: канал «UDP 50000-65535»
              * не вправе отнимать у приложения весь IPv6. Своя сеть (петля, link-local, ULA,
              * мультикаст) — не наружу и не мимо туннеля, её не трогаем. */
@@ -1788,27 +2149,28 @@ int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp, const struct 
             ir_x(r, "reject");
             ir_comment(r, "steer-v6:%s", g->name);
         }
-        struct nft_rule *r = ir_rule(c);
-        if (local_who(r, g, e) != 0) return -1;
-        /* «Весь трафик» — это интернет, а не своя сеть: принтер, NAS и Chromecast в Wi-Fi
-         * через туннель не видны. Только IPv4 — IPv6 такой группы отвергнут правилом выше
-         * (выход без IPv6) или уведён двойником ниже. */
-        if (g->all) {
-            ir_family(r, 4);
-            ir_x(r, "ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, "
-                    "192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }");
-        } else {
-            ir_rule_fam(r, 4);          /* поиск в наборе IPv4 — только IPv4 */
+        struct nft_rule *r;
+        if (g->fam & 1) {
+            r = ir_rule(c);
+            if (local_who(r, g, e) != 0) return -1;
+            /* «Весь трафик» — это интернет, а не своя сеть: принтер, NAS и Chromecast в Wi-Fi
+             * через туннель не видны. Только IPv4 — IPv6 такой группы отвергнут правилом выше
+             * (выход без IPv6) или уведён двойником ниже. */
+            if (g->all) {
+                ir_family(r, 4);
+                ir_x(r, "ip daddr != { 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, "
+                        "192.168.0.0/16, 224.0.0.0/4, 255.255.255.255 }");
+            } else {
+                ir_rule_fam(r, 4);          /* поиск в наборе IPv4 — только IPv4 */
+            }
+            x_dest(r, g, 0);
+            local_verdict(r, sp, o, 1, g->name);
+            ir_comment(r, "steer:%s", g->name);
         }
-        x_dest(r, g, 0, group_has_set(g));
-        x_mark(r, o, o->mark);
-        x_counter_carried(r, g->name, 0);
-        ir_x(r, "return");
-        ir_comment(r, "steer:%s", g->name);
         /* v6-двойник (docs/architecture.md, «4б»). «Весь трафик» в выход с IPv6 (или direct) —
          * интернет IPv6 мимо своей сети, как у IPv4 выше; с набором IPv6 — поиск в нём. Выход без
          * IPv6: у «весь трафик» отказ стоит выше, у набора — отказ здесь же, тем же текстом. */
-        int all6 = g->all && out_v6_ok(o);
+        int all6 = g->all && out_v6_ok(o) && (g->fam & 2);
         if (!all6 && !group_has_set6(g)) continue;
         r = ir_rule(c);
         if (local_who(r, g, e) != 0) return -1;
@@ -1827,9 +2189,7 @@ int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp, const struct 
             ir_comment(r, "steer-v6:%s", g->name);
             continue;
         }
-        x_mark(r, o, o->mark);
-        ir_counter(r, 0, 0);
-        ir_x(r, "return");
+        local_verdict(r, sp, o, !(g->fam & 1), g->name);
         ir_comment(r, "steer:%s", g->name);
     }
 
@@ -1848,21 +2208,26 @@ int nft_emit_output_mark(struct nft_rs *rs, const struct spec *sp, const struct 
         if (!group_is_local(g)) continue;
         struct output *o = out_by_name(sp, g->out);
         if (!o || !out_needs_mark(o) || !out_needs_ctmark(o)) continue;
-        struct nft_rule *r = ir_rule(c);
-        ir_x(r, "ct direction reply");
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
-        x_dest(r, g, 1, group_has_set(g));
-        x_counter_carried(r, g->name, 1);
-        ir_comment(r, "steer-down:%s", g->name);
-        /* Скачанное по IPv6 из парного набора — тем же именем (у «весь трафик» набора нет, и
-         * правило выше и так считает оба семейства). */
+        /* Без набора одно правило покрывает оба семейства, но только если оба разрешены. */
+        int v4 = g->fam & 1;
+        int all6 = g->all && (g->fam & 2) && out_v6_ok(o);
+        if (v4 || all6) {
+            struct nft_rule *r = ir_rule(c);
+            ir_x(r, "ct direction reply");
+            local_reply_mark(r, sp, o);
+            if (g->all && !(v4 && all6)) ir_family(r, v4 ? 4 : 6);
+            x_dest(r, g, 1);
+            x_counter_carried(r, g->name, 1);
+            ir_comment(r, "steer-down:%s", g->name);
+        }
         if (!group_has_set6(g) || !out_v6_ok(o)) continue;
-        r = ir_rule(c);
+        struct nft_rule *r = ir_rule(c);
         ir_rule_fam(r, 6);
         ir_x(r, "ct direction reply");
-        ir_x(r, "ct mark and 0x%08x == 0x%08x", STEER_MARK_MASK, o->mark);
+        local_reply_mark(r, sp, o);
         x_dest6(r, g, 1);
-        ir_counter(r, 0, 0);
+        if (v4) ir_counter(r, 0, 0);
+        else x_counter_carried(r, g->name, 1);
         ir_comment(r, "steer-down:%s", g->name);
     }
     return 0;
@@ -1930,85 +2295,193 @@ static void build_v6donor_set(struct nft_table *t, const struct spec *sp) {
     }
 }
 
-/* NAT66 выхода `ipv6: nat` (spec.h, enum out_ipv6). ЯВНОЕ ИСКЛЮЧЕНИЕ из «steer не трогает
- * файрвол» (шапка src/daemon/fwcheck.c; docs/contract-v1.md, §7): masquerade IPv6 на устройство
- * выхода ставит сам движок, в своей таблице и только по этому ключу — решение владельца (шаг 8
- * выпуска 1.10). Довод: у пира один адрес IPv6, клиенты LAN на ULA, и без подмены IPv6 в туннель
- * не пойдёт вовсе, а masq6 зоны fw4 — это «подменять всё IPv6 зоны», то есть настройка чужого
- * пакета, которую человек заводил бы ради одного туннеля. Своё правило — ровно на устройство
- * выхода, снимается вместе с нашей таблицей, и fw4 оно не трогает. Если masq6 у зоны тоже
- * включён — вреда нет: подмену соединения выбирает первая цепочка nat, вторая его уже не меняет.
- *
- * По устройству, а не по метке: в устройство выхода IPv6 клиентов уводит только наша метка, а
- * свой трафик роутер шлёт с адреса этого же устройства — masquerade ему ничего не меняет. Цепочка
- * nat в inet; старая раскладка (legacy.c) переносит правило в ip6 по его семейству. */
-static void build_nat6(struct nft_table *t, const struct spec *sp) {
+/* Одно правило на устройство и семейство, включая безымянных членов пула v1.
+ * Группа меняет устройство без перезагрузки nft: правила строятся на её членов.
+ * Свою таблицу в masq/masq6 не засчитываем, иначе повторный apply снимал бы NAT. */
+struct nat_dev {
+    const struct output *v4, *v6;
+    int explicit6;
+};
+
+static void emit_nat(struct nft_table *t, const struct nat_dev *devs, size_t n, int fam) {
     struct nft_chain *c = NULL;
-    for (size_t i = 0; i < sp->out_n; i++) {
-        const struct output *o = &sp->out[i];
-        if (out_ipv6_mode(o) != OUT_V6_NAT || !o->device[0] || !out_route6(o)) continue;
-        if (!c) c = ir_base_chain_add(t, "postrouting_nat6", "nat", "postrouting", "srcnat", 0);
+    for (size_t i = 0; i < n; i++) {
+        const struct output *o = fam == 6 ? devs[i].v6 : devs[i].v4;
+        if (!o) continue;
+        if (!c) c = ir_base_chain_add(t, fam == 6 ? "postrouting_nat6" : "postrouting_nat4",
+                                      "nat", "postrouting", "srcnat", 0);
         struct nft_rule *r = ir_rule(c);
-        ir_rule_fam(r, 6);
+        ir_rule_fam(r, fam);
         ir_x(r, "oifname \"%s\"", o->device);
-        ir_family(r, 6);
+        ir_family(r, fam);
         ir_counter(r, 0, 0);
         ir_x(r, "masquerade");
-        ir_comment(r, "steer-nat6:%s", o->name);
+        ir_comment(r, "steer-nat%d:%s", fam, o->name[0] ? o->name : o->device);
+    }
+}
+
+static void build_nat(struct nft_table *t, const struct spec *sp, nat_probe_fn probe, void *ctx) {
+    if (!plat()->fw4) return;
+    size_t count = sp->out_n + sp->anon_n, n = 0;
+    if (!count) return;
+    struct nat_dev *devs = calloc(count, sizeof(*devs));
+    if (!devs) { t->rs->oom = 1; return; }
+    for (size_t i = 0; i < count; i++) {
+        const struct output *o = i < sp->out_n ? &sp->out[i] : &sp->anon[i - sp->out_n];
+        if (!out_nat4_by_steer(o)) continue;
+        size_t k = 0;
+        while (k < n && strcmp(devs[k].v4->device, o->device)) k++;
+        if (k == n) devs[n++].v4 = o;
+        /* Явное решение владельца устройства важнее автоматического у его псевдонима. */
+        enum out_ipv6 m = out_ipv6_mode(o);
+        if (m != OUT_V6_KIND) {
+            devs[k].explicit6 = 1;
+            devs[k].v6 = m == OUT_V6_NAT && out_route6(o) ? o : NULL;
+        } else if (!devs[k].explicit6 && !devs[k].v6 && out_route6(o)) devs[k].v6 = o;
+    }
+    for (size_t k = 0; k < n; k++) {
+        struct nat_facts fw = probe(devs[k].v4->device, ctx);
+        if (fw.masq4 || fw.self_nat) devs[k].v4 = NULL;
+        if (fw.masq6 || fw.self_nat || (!devs[k].explicit6 && !fw.auto6)) devs[k].v6 = NULL;
+    }
+    emit_nat(t, devs, n, 6);
+    emit_nat(t, devs, n, 4);
+    free(devs);
+}
+
+/* ---- TCP клиентов — к слушателю модуля (R-152) ----------------------------------------------
+ *
+ * У выхода с KC_TCP_REDIR (vless, hysteria2, прокси) TCP клиентов завершает ядро Linux: первый
+ * пакет соединения перенаправляется по метке выхода на порт слушателя модуля (out_tcp_port), а
+ * модуль гонит поток узлу. Прежде такой TCP шёл пакетами в TUN, и модуль разбирал его своим
+ * стеком: два прохода пакета через границу ядра и свой TCP поверх. Замер на одном стенде —
+ * перенаправление 21-27 Гбит/с при 0,22-0,27 с CPU на ГиБ против 10-12 Гбит/с и 0,59-0,85 у
+ * обхода через TUN (решение владельца 2026-10-11, R-152 в хабе). UDP по-прежнему идёт в TUN.
+ *
+ * КАРТА, А НЕ ПРАВИЛО НА ВЫХОД. Куда вести метку, решает не спека, а сторож: метка группы ведёт
+ * в порт того члена, на котором группа сейчас (таблица выхода привязана к его устройству), а у
+ * выхода без живого модуля элемента нет вовсе — тогда правило не совпадает, и соединение идёт
+ * по маршруту выхода, то есть туда, куда решает on_fail (запрет, напрямую). Элементы ведёт демон
+ * вместе с привязкой таблицы (tcp_redir_sync в failover.c); набор правил приходит с пустой картой
+ * и заполняется после загрузки.
+ *
+ * ПРИОРИТЕТ dstnat - 1 — РАНЬШЕ подмены fake-IP. Трансляция назначения у соединения одна: первая
+ * цепочка nat, назначившая её, решает за остальные (nf_nat_inet_fn), поэтому перенаправление
+ * после dnat по карте fakeip не сработало бы никогда. Поддельный адрес модуль разворачивает сам —
+ * по тому же файлу состояния резолвера, что засевает карту (fakeip.state), — и подделку без
+ * подмены сбрасывает, как сбросило бы правило steer-fakeip-nomap. Заворот DNS стоит ещё раньше,
+ * на dstnat - 2 (build_dns_redirect): запрос к 53-му порту забирает резолвер, а не выход.
+ *
+ * Хук output — для соединений самого роутера с меткой выхода: сокет туннеля поверх другого
+ * выхода (over) несёт метку цели и попадает к её слушателю так же, как трафик клиента. На
+ * платформе с заворотом DNS приложений (output_dns на dstnat) запрос к 53-му порту в выход не
+ * уводится — его забирает тот заворот, как и прежде.
+ */
+static int has_tcp_redir(const struct spec *sp) {
+    for (size_t i = 0; i < sp->out_n; i++)
+        if (sp->out[i].mark && out_has_cap(&sp->out[i], KC_TCP_REDIR)) return 1;
+    return 0;
+}
+
+/* Несёт ли хоть один выход с перенаправлением TCP IPv6 (KC_IPV6 стоит у видов, а `ipv6: off` его снимает):
+ * только тогда метка в карте может прийти от пакета IPv6, и правилу для IPv6 есть что ловить. */
+static int has_tcp_redir6(const struct spec *sp) {
+    for (size_t i = 0; i < sp->out_n; i++)
+        if (sp->out[i].mark && out_has_cap(&sp->out[i], KC_TCP_REDIR) &&
+            out_has_cap(&sp->out[i], KC_IPV6)) return 1;
+    return 0;
+}
+
+static void build_tcp_redir(struct nft_table *t, const struct spec *sp) {
+    if (!has_tcp_redir(sp)) return;
+    ir_gap(ir_map_add(t, TCP_REDIR_MAP, "mark", "inet_service"));
+    static const char *const hooks[2] = { "prerouting", "output" };
+    static const char *const names[2] = { "prerouting_tcp_redir", "output_tcp_redir" };
+    char m[40];
+    snprintf(m, sizeof(m), "meta mark and 0x%08x", STEER_MARK_MASK);
+    for (int k = 0; k < 2; k++) {
+        struct nft_chain *c = ir_base_chain_add(t, names[k], "nat", hooks[k], "dstnat", -1);
+        if (!k) ir_gap(c);
+        struct nft_rule *r = ir_rule(c);
+        ir_x(r, "ip protocol tcp");
+        /* Метка steer у соединения есть — иначе искать нечего. Проверки «метка есть в карте» здесь НЕТ, и это не
+         * упущение: искать ключ в КАРТЕ как в наборе (`meta mark and … @tcp_redir`) ядро Linux 5.15 (OpenWrt 23.05)
+         * запрещает — «Could not process rule: Invalid argument», и набор правил с туннелем на 23.05 не вставал
+         * вовсе; новые ядра это разрешают, поэтому на 24.10 и 25.12 было не видно. Решает сама карта в `redirect`:
+         * метки в ней нет — поиск не находит, правило не срабатывает, соединение идёт по маршруту выхода. Счётчик
+         * поэтому считает соединения с меткой steer, дошедшие до правила, а не только перенаправленные. */
+        ir_x(r, "%s != 0x00000000", m);
+        /* Адрес самого роутера (его WAN, адрес в другой своей сети) остаётся ему: в маршруте
+         * выхода такой пакет и прежде доставлялся локально — таблица local стоит раньше правил
+         * меток. */
+        ir_x(r, "fib daddr type != local");
+        if (k == 1 && plat()->local_dns) ir_x(r, "tcp dport != 53");
+        ir_counter(r, 0, 0);
+        ir_x(r, "redirect to :meta mark and 0x%08x map @%s", STEER_MARK_MASK, TCP_REDIR_MAP);
+        ir_comment(r, "steer-tcp-redir");
+        /* IPv6: то же правилом своего семейства (в таблице inet `ip protocol` смотрит только IPv4), тот же порт
+         * и та же карта — слушатель модуля двойного стека (stack.c, klisten_open), исходное назначение у него
+         * IP6T_SO_ORIGINAL_DST. Комментарий тот же: считает перенаправленное, а не семейство. */
+        if (has_tcp_redir6(sp)) {
+            r = ir_rule(c);
+            ir_family(r, 6);
+            ir_x(r, "meta l4proto tcp");
+            ir_x(r, "%s != 0x00000000", m);
+            ir_x(r, "fib daddr type != local");
+            if (k == 1 && plat()->local_dns) ir_x(r, "tcp dport != 53");
+            ir_counter(r, 0, 0);
+            ir_x(r, "redirect to :meta mark and 0x%08x map @%s", STEER_MARK_MASK, TCP_REDIR_MAP);
+            ir_comment(r, "steer-tcp-redir");
+        }
     }
 }
 
 /* Дерево набора правил современной раскладки. Порядок объектов — порядок печати, и он
  * прежний до байта (снимок tests/golden/ruleset). */
 int nft_build(struct nft_rs *rs, const struct spec *sp, const struct groups *gr,
-              struct err *e) {
+              nat_probe_fn probe, void *ctx, int live_groups, struct err *e) {
     /* Подмена порта делается по карте fake-IP (port_override_rules): у канала realip поддельных
      * адресов нет, и подмена молча не случилась бы. */
     for (size_t i = 0; i < gr->n; i++)
         if (gr->g[i].domains && gr->g[i].realip && gr->g[i].l4 && gr->g[i].l4->override_port)
-            return err_set(e, "группа %s: override_port у списка — только с dns.mode fakeip, а у "
+            return err_setf(e, "compile.override_port_realip", "группа %s: override_port у списка — только с dns.mode fakeip, а у "
                            "канала realip", gr->g[i].name);
     struct nft_table *t = ir_table_add(rs, NFT_FAM_INET, nft_table());
+    if (!t) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     build_group_sets(t, gr);
     build_v6donor_set(t, sp);
+    torrent_emit(t, gr, spec_mark_write_mask(sp));
     if (build_mark(t, sp, gr, e) != 0) return -1;
     /* Группы balance: цепочки, карты и цепочки меток (compile/balance.c). Без таких групп — ничего,
      * и текст прежний до байта. */
-    if (nft_emit_balance(t, sp, gr) != 0) return err_set(e, "out of memory building the ruleset", NULL);
+    if (rs->oom || nft_emit_balance(t, sp, gr, live_groups) != 0) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     if (plat()->local_channels && has_local(gr) && nft_emit_output_mark(rs, sp, gr, e) != 0)
         return -1;
     build_failopen(t, sp);
-    build_mark_restore(t);
+    build_mark_restore(t, sp);
     build_postrouting_down(t, sp, gr);
     build_forward_v6(t, sp, gr);
     build_guard(t, sp, gr);
-    build_nat6(t, sp);
+    build_nat(t, sp, probe, ctx);
     /* Построители видов (kind_ops.emit): по видам, в порядке реестра, поэтому все цепочки
-     * zapret в тексте стоят раньше цепочки моста, в каком бы порядке выходы ни шли в спеке
+     * видов в тексте стоят раньше цепочки моста, в каком бы порядке выходы ни шли в спеке
      * (kind.c: kind_emit_all). */
-    kind_emit_all(rs, sp);
-    if (!prof()->no_resolver) build_dns_redirect(t, sp);
+    if (rs->oom) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
+    if (kind_emit_all(rs, sp, e) != 0) return -1;
+    build_dns_redirect(t, sp);
+    build_tcp_redir(t, sp);
     /* Остальное по-прежнему по факту доменных каналов: карта fakeip и цепочка dstnat
      * стоят per-packet, и держать их пустыми на роутере без доменов незачем. Это гейт
      * по СТОИМОСТИ, а не по смыслу, и переворачиваться он может свободно — ни один
      * чужой ключ от него не зависит. */
     if (has_domains(gr)) {
-        if (has_fakeip(gr)) build_fakeip(t, gr, has_fakeip6(gr));
+        if (has_fakeip(gr)) {
+            build_fakeip(t, gr, has_fakeip6(gr));
+            build_fakeip_guard(t, sp, has_fakeip6(gr));
+        }
         if (plat()->local_channels && has_local_domains(gr)) nft_emit_output_dns(rs, sp, gr);
         if (sp->traceroute_hops) build_traceroute_raw(t);
     }
-    if (rs->oom) return err_set(e, "out of memory building the ruleset", NULL);
+    if (rs->oom) return err_setf(e, "compile.no_memory", "out of memory building the ruleset");
     return 0;
-}
-
-/* Текст набора правил этого запуска: дерево, раскладка ядра (g_nftc) и печать. На отказе в f
- * не пишется ничего — дерево строится целиком до печати. */
-int generate(const struct spec *sp, const struct groups *gr, FILE *f, struct err *e) {
-    struct nft_rs rs;
-    nft_rs_init(&rs);
-    int rc = nft_build(&rs, sp, gr, e);
-    if (rc == 0) rc = legacy_rewrite(&rs, sp, g_nftc, e);
-    if (rc == 0) nft_print(&rs, f);
-    nft_rs_free(&rs);
-    return rc;
 }

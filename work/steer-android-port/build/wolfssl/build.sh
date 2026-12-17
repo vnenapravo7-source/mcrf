@@ -14,7 +14,7 @@
 # библиотекой, собранной с ним, писал бы мимо полей. Поэтому вызывающий берёт ключи из файла, а не
 # выводит их сам.
 #
-# ПОЧЕМУ СВОЙ РЕЦЕПТ, А НЕ configure. Движок собирается zig под девять архитектур из одного образа
+# ПОЧЕМУ СВОЙ РЕЦЕПТ, А НЕ configure. Ядро собирается zig под все архитектуры build/arches.sh из одного образа
 # и NDK под телефон; configure wolfSSL на каждую цель — это autotools в образе, проба компилятора
 # под чужую архитектуру и опции, размазанные по командной строке. Официальный путь wolfSSL для
 # встраиваемых сборок — ровно такой: список .c, ключ -DWOLFSSL_USER_SETTINGS и один заголовок
@@ -24,7 +24,7 @@
 #
 # СПИСОК ФАЙЛОВ — ЯВНЫЙ, а не «всё из wolfcrypt/src»: там больше сотни файлов, из которых нам
 # нужна треть, и лишний файл под нашими опциями компилируется в пустоту — то есть ничего не
-# стоит на флеше, но стоит времени сборки на девяти архитектурах. Забытый нужный файл виден сразу:
+# стоит на флеше, но стоит времени сборки на каждой архитектуре. Забытый нужный файл виден сразу:
 # неопределённая ссылка при компоновке движка или стенда.
 #
 # ОШИБКА КОМПИЛЯЦИИ ФАЙЛА НЕ ГЛУШИТСЯ и называется словами «не удалась» — их читает барьер
@@ -43,9 +43,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # Сам список — функцией, чтобы его же печатал вызов `build.sh list` для сверки с Android.bp.
 wolfssl_c_files() {
     for f in internal keys ssl tls tls13 quic wolfio; do echo "src/$f.c"; done
-    # ge_operations.c — групповая математика Ed25519: X25519 берёт её для открытого ключа там, где
-    # у кривой свой ассемблер (aarch64, CURVED25519_ASM_64BIT); на остальных целях файл пуст.
-    for f in aes asn chacha chacha20_poly1305 coding cpuid curve25519 ecc error fe_operations \
+    # ge_operations.c — групповая математика Ed25519: проверка подписи плагинов (ed25519.c) стоит на
+    # ней, а X25519 берёт её для открытого ключа там, где у кривой свой ассемблер (aarch64).
+    for f in aes asn chacha chacha20_poly1305 coding cpuid curve25519 ecc ed25519 error fe_operations \
              ge_operations hash hmac kdf logging md5 memory poly1305 random rsa sha sha256 sha3 sha512 \
              sp_int wc_encrypt wc_mldsa wc_mlkem wc_mlkem_poly wc_port wolfmath; do
         echo "wolfcrypt/src/$f.c"
@@ -76,9 +76,25 @@ case "$ASM:$TRIPLE" in
 esac
 
 DEFS="-DWOLFSSL_USER_SETTINGS $ASMDEF ${STEER_WOLFSSL_DEFS:-}"
+# Record the effective archive profile, not a consumer's later header. Old
+# archives/sidecars intentionally lack this marker and must be rebuilt. Probe
+# with the same target/compiler/flags before stamping and compiling any object.
+MACROS=$(printf '%s\n' '#include <wolfssl/wolfcrypt/wc_port.h>' | \
+    $CC $CFLAGS $DEFS -I"$HERE" -I"$SRC" -dM -E -x c -)
+# Читаем весь вывод один раз. Ранний выход grep -q обрывает запись printf,
+# когда сборщик унаследовал игнорирование SIGPIPE.
+if printf '%s\n' "$MACROS" | awk '
+    /^#define (__linux__|__APPLE__) / { posix = 1 }
+    /^#define _WIN32/                 { win = 1 }
+    /^#define HAVE_GMTIME_R/          { have = 1 }
+    /^#define XGMTIME.*gmtime_r/      { safe = 1 }
+    END { exit !(posix && !win && have && safe) }
+'; then
+    DEFS="$DEFS -DSTEER_WOLFSSL_POSIX_TIME_SAFE=1"
+fi
 OBJ="$OUT.obj"
 # Отпечаток сборки: опции, флаги, компилятор. Архив с тем же отпечатком не пересобирается — у
-# девяти архитектур это минуты, — а любая правка user_settings.h или флагов пересобирает его.
+# одиннадцати архитектур это минуты, — а любая правка user_settings.h или флагов пересобирает его.
 STAMP="$(cat "$HERE/user_settings.h" "$0"; echo "$CC|$CFLAGS|$DEFS|$TRIPLE")"
 if [ -f "$OUT" ] && [ -f "$OUT.stamp" ] && [ "$(cat "$OUT.stamp")" = "$STAMP" ]; then
     exit 0

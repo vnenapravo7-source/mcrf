@@ -1,6 +1,12 @@
 #include "dnsd_int.h"
+#include "monotime.h"
 #include "nftnl.h"
 #include "srs.h"
+#include "ctnl.h"
+#include <linux/netlink.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nfnetlink_conntrack.h>
+#include <pthread.h>
 
 /* ---------------------------------------------------------------------- */
 /* fake-IP pool: one stable, exclusive synthetic IPv4 per matched domain    */
@@ -88,9 +94,13 @@ static int fakeip_table_add(struct fakeip_table *t, const char *domain, uint32_t
     t->entries[t->n].domain = strdup(domain);
     if (!t->entries[t->n].domain) return -1;
     t->entries[t->n].addr = addr;
+    t->entries[t->n].last_used = time(NULL);
     t->entries[t->n].real_host = 0;
     t->entries[t->n].real_saved = 0;
     t->entries[t->n].has_real6_saved = 0;
+    t->entries[t->n].real_seen = t->entries[t->n].real6_seen = 0;
+    t->entries[t->n].real_seen_valid = t->entries[t->n].real6_seen_valid = 0;
+    t->entries[t->n].idle4 = t->entries[t->n].idle6 = 0;
     t->entries[t->n].sets = 0;            /* unknown until the resolver routes it */
     t->entries[t->n].route_asserted = 0;
     t->entries[t->n].refreshed = 0;
@@ -99,6 +109,7 @@ static int fakeip_table_add(struct fakeip_table *t, const char *domain, uint32_t
     t->entries[t->n].sets6 = 0;
     t->entries[t->n].route6_asserted = 0;
     t->entries[t->n].refreshed6 = 0;
+    t->entries[t->n].owner = 0;
     t->n++;
     if (t == &g_fakeip &&
         sindex_put(&g_fakeip_idx, t, fakeip_key, t->entries[t->n - 1].domain,
@@ -124,7 +135,7 @@ static int fakeip_table_has(const struct fakeip_table *t, const char *domain) {
 }
 
 /* State file format: one entry per line.
- *   domain\tfake_ip            (legacy / --fakeip CLI output)
+ *   domain\tfake_ip            (real backend unknown; also what --fakeip writes)
  *   domain\tfake_ip\treal_ip   (extended: real backend, for post-restart rehydrate)
  *   domain\tfake_ip\treal_ip\treal_ip6
  *   domain\tfake_ip\t-\treal_ip6
@@ -133,18 +144,48 @@ static int fakeip_table_has(const struct fakeip_table *t, const char *domain) {
  *                               он выводится из fake_ip, см. шапку файла)
  * Missing file -> empty table, not an error (first run). A malformed line is
  * skipped, not fatal — the domain simply gets re-allocated (a fresh index) on
- * the next match. The legacy 2-field form is parsed identically to before, so
- * an existing state file upgrades transparently. Испорченное четвёртое поле строку не
- * отвергает: пропадает только настоящий IPv6, и первый AAAA спросит его заново. */
+ * the next match. Испорченное четвёртое поле строку не
+ * отвергает: пропадает только настоящий IPv6, и первый AAAA спросит его заново.
+ *
+ * СТРОГОСТЬ К ЧУЖИМ СТРОКАМ. Файл писали и версии, копировавшие имя из провода как есть: имя с
+ * табуляцией и переводом строки («x\t198.18.A.B\t6.6.6.6\n.youtube.com») дописывало в файл чужую
+ * строку, и после перезапуска запись «x» получала поддельный адрес youtube.com с настоящим
+ * адресом нападающего, а rehydrate ставил его в карту поверх элемента жертвы. Поэтому строка
+ * отвергается, если: имя не из тех, что даёт разбор вопроса (dns_name_ok); поддельный адрес уже
+ * выдан другому имени этого файла (первая раздача побеждает — так же решают засев карты в
+ * наборе правил, print.c, и наборов, fpseed.c); строка длиннее буфера (хвост строки иначе
+ * читался бы следующей строкой). Настоящий адрес внутри пула (подмена на поддельный же адрес) —
+ * не адрес: запись остаётся без него. Отвергнутое помечает таблицу грязной: ближайшая
+ * перезапись снимает такие строки и для остальных читателей файла (засев карты, туннель). */
 void fakeip_state_load(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return;
+    /* Поддельные адреса, уже занятые (в таблице до загрузки и строками выше): бит на адрес пула. */
+    uint8_t *taken = calloc(1, FAKEIP_POOL_SIZE / 8);
+    if (!taken) { fclose(f); return; }
+    for (size_t i = 0; i < g_fakeip.n; i++) {
+        uint32_t a = g_fakeip.entries[i].addr;
+        if (a >= FAKEIP_POOL_BASE && a < FAKEIP_POOL_BASE + FAKEIP_POOL_SIZE)
+            taken[(a - FAKEIP_POOL_BASE) >> 3] |= (uint8_t)(1u << ((a - FAKEIP_POOL_BASE) & 7));
+    }
+    size_t bad = 0;
     char line[MAX_HOSTNAME + 128];          /* имя, два адреса IPv4, IPv6 и табуляции */
     while (fgets(line, sizeof(line), f)) {
-        char *nl = strchr(line, '\n'); if (nl) *nl = '\0';
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        else if (!feof(f)) {
+            /* Длиннее любой строки, которую пишет резолвер: брак целиком, вместе с хвостом. */
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n') {}
+            bad++;
+            continue;
+        }
         char *tab1 = strchr(line, '\t');
         if (!tab1) continue;
         *tab1 = '\0';
+        if (!dns_name_ok(line)) { bad++; continue; }
+        /* В старых файлах встречается регистр клиента, ключ индекса всегда строчный. */
+        str_lower(line);
         /* Terminate the fake-IP field BEFORE parsing it. inet_aton() rejects a
          * string with anything after the address, so reading the 3-field form
          * without cutting at the second tab fed it "198.18.0.0\t104.20.39.144"
@@ -170,7 +211,10 @@ void fakeip_state_load(const char *path) {
          * both bloat the table and, before the high-water mark above, corrupt the
          * next index. */
         if (fakeip_table_has(&g_fakeip, line) == 0) continue;
+        uint32_t fi = ntohl(a.s_addr) - FAKEIP_POOL_BASE;
+        if (taken[fi >> 3] & (1u << (fi & 7))) { bad++; continue; }
         if (fakeip_table_add(&g_fakeip, line, ntohl(a.s_addr)) != 0) continue;
+        taken[fi >> 3] |= (uint8_t)(1u << (fi & 7));
 
         if (tab2) { /* optional third field: last-seen real backend */
             char *real_s = tab2 + 1;
@@ -180,45 +224,72 @@ void fakeip_state_load(const char *path) {
             /* И «в ядре» (real_host — до rehydrate, который подтвердит его или обнулит), и «знаем»
              * (real_saved — до следующего ответа; неудачная запись в ядро его не трогает, см.
              * struct fakeip_entry). */
-            if (inet_aton(real_s, &r) != 0)
+            uint32_t rh = inet_aton(real_s, &r) != 0 ? ntohl(r.s_addr) : 0;
+            if (rh >= FAKEIP_POOL_BASE && rh < FAKEIP_POOL_BASE + FAKEIP_POOL_SIZE) { rh = 0; bad++; }
+            if (rh) {
                 g_fakeip.entries[g_fakeip.n - 1].real_host =
-                    g_fakeip.entries[g_fakeip.n - 1].real_saved = ntohl(r.s_addr);
+                    g_fakeip.entries[g_fakeip.n - 1].real_saved = rh;
+                /* В fakeip.state нет времени наблюдения. Не продлеваем срок удержания
+                 * отсутствующего backend только потому, что процесс загрузил строку при старте. */
+                g_fakeip.entries[g_fakeip.n - 1].real_seen = 0;
+                g_fakeip.entries[g_fakeip.n - 1].real_seen_valid = 0;
+            }
             uint8_t r6[16];
             if (tab3 && inet_pton(AF_INET6, tab3 + 1, r6) == 1) {
-                memcpy(g_fakeip.entries[g_fakeip.n - 1].real6, r6, 16);
-                g_fakeip.entries[g_fakeip.n - 1].has_real6 = 1;
-                g_fakeip.entries[g_fakeip.n - 1].has_real6_saved = 1;
+                struct fakeip_entry *e = &g_fakeip.entries[g_fakeip.n - 1];
+                static const uint8_t zero[16];
+                if (!memcmp(r6, zero, 16) || fakeip6_to4(r6)) { bad++; continue; }
+                memcpy(e->real6, r6, 16);
+                e->has_real6 = 1;
+                e->has_real6_saved = 1;
+                e->real6_seen = 0;
+                e->real6_seen_valid = 0;
             }
         }
     }
     fclose(f);
+    free(taken);
+    if (bad) {
+        g_fakeip_dirty = 1;
+        fprintf(stderr, "steer dnsd: файл состояния fake-IP %s: отвергнуто строк — %zu (имя не "
+                        "имя DNS, поддельный адрес уже выдан другому имени или настоящий адрес из "
+                        "пула); файл будет перезаписан без них\n", path, bad);
+    }
+}
+
+/* Только главный поток меняет флаг таблицы и пишет предупреждения. */
+static void state_failed(void) {
+    static time_t said;
+    g_fakeip_dirty = 1;
+    if (warn_due(&said, time(NULL)))
+        fprintf(stderr, "steer dnsd: не удалось сохранить состояние fake-IP в %s, запись будет повторена\n",
+                g_fakeip_state_path);
 }
 
 static void fakeip_state_append(const char *path, const char *domain, uint32_t addr) {
+    /* Поток записи (ниже) держит снимок, снятый ДО этого имени, и его rename затёр бы дописанную строку:
+     * имя пропало бы из файла, а флаг «грязно» уже снят. Строка не дописывается — таблица грязная, и ближайшая
+     * перезапись (по сроку, по просьбе загрузчика, при выходе) унесёт имя в файл вместе со всеми. */
+    if (fakeip_state_pending()) { g_fakeip_dirty = 1; return; }
     FILE *f = fopen(path, "a");
-    if (!f) return;
+    if (!f) { state_failed(); return; }
     struct in_addr a; a.s_addr = htonl(addr);
     char ipstr[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &a, ipstr, sizeof(ipstr)))
-        fprintf(f, "%s\t%s\n", domain, ipstr);
-    fclose(f);
+    int ok = inet_ntop(AF_INET, &a, ipstr, sizeof(ipstr)) &&
+             fprintf(f, "%s\t%s\n", domain, ipstr) > 0;
+    if (fclose(f) != 0 || !ok) state_failed();
 }
 
 /* Rewrites the whole state file from g_fakeip in the extended 3-field format.
  * Called after we learn a fresh real_ip for an already-allocated domain, so
  * the next restart can rehydrate the DNAT map without re-resolving. Best-effort
  * (atomic via rename); a failure just means a later restart re-resolves. */
-void fakeip_state_rewrite(void) {
-    if (!g_fakeip_state_path) return;
-    /* Буфер — по длине ПУТИ, а не имени хоста: путь состояния задаёт снаружи
-     * (--state-file/--state-dir), и обрезка «%s.tmp» на произвольном месте давала
-     * чужое имя — от несуществующего до самого файла состояния или существующего
-     * каталога. Обрезка проверяется явно: писать некуда лучше, чем писать не туда. */
-    char tmp[PATH_MAX];
-    int need = snprintf(tmp, sizeof(tmp), "%s.tmp", g_fakeip_state_path);
-    if (need < 0 || (size_t)need >= sizeof(tmp)) return;
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+/* Содержимое файла состояния из g_fakeip — в памяти, без ввода-вывода (строки — формат выше). NULL — нет
+ * памяти. Вызывающий освобождает. */
+static char *fakeip_state_serialize(size_t *len) {
+    char *buf = NULL;
+    FILE *f = open_memstream(&buf, len);
+    if (!f) return NULL;
     for (size_t i = 0; i < g_fakeip.n; i++) {
         const struct fakeip_entry *en = &g_fakeip.entries[i];
         struct in_addr fa; fa.s_addr = htonl(en->addr);
@@ -237,8 +308,7 @@ void fakeip_state_rewrite(void) {
         if ((en->has_real6 || en->has_real6_saved) &&
             !inet_ntop(AF_INET6, en->real6, r6str, sizeof(r6str)))
             r6str[0] = '\0';
-        /* Строка без IPv6 — прежней формы до байта: файл, который пишет движок без IPv6 в
-         * доменных правилах, не меняется. */
+        /* Сохраняем действующий формат из 2–4 полей; время наблюдения намеренно не пишется. */
         if (r6str[0])
             fprintf(f, "%s\t%s\t%s\t%s\n", en->domain, fstr, rstr[0] ? rstr : "-", r6str);
         else if (rstr[0])
@@ -246,66 +316,269 @@ void fakeip_state_rewrite(void) {
         else
             fprintf(f, "%s\t%s\n", en->domain, fstr);
     }
+    int failed = ferror(f);
+    if (fclose(f) != 0 || failed) { free(buf); return NULL; }
+    return buf;
+}
+
+/* Записать содержимое в файл состояния атомарно: временный файл, fsync, rename. Может стоять на носителе
+ * сотни миллисекунд (флеш), поэтому из цикла резолвера её не зовут — только синхронные места (fakeip_state_flush)
+ * и поток записи (ниже). */
+static int fakeip_state_store(const char *path, const char *buf, size_t len) {
+    /* Буфер — по длине ПУТИ, а не имени хоста: путь состояния задаёт снаружи
+     * (--state-file/--state-dir), и обрезка «%s.tmp» на произвольном месте давала
+     * чужое имя — от несуществующего до самого файла состояния или существующего
+     * каталога. Обрезка проверяется явно: писать некуда лучше, чем писать не туда. */
+    char tmp[PATH_MAX];
+    int need = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (need < 0 || (size_t)need >= sizeof(tmp)) return -1;
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    if (len && fwrite(buf, 1, len, f) != len) { fclose(f); unlink(tmp); return -1; }
     /* Данные должны лечь на носитель ДО rename: иначе отключение питания между
      * rename и фактической записью оставляет пустой state-файл — ровно ту
      * потерю всей таблицы, от которой защищается разбор в fakeip_state_load. */
     if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
         fclose(f);
         unlink(tmp);
-        return;
+        return -1;
     }
-    fclose(f);
-    if (rename(tmp, g_fakeip_state_path) != 0)
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
         unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+/* ПОТОК ЗАПИСИ (I-534). Перезапись с fsync в цикле резолвера останавливала все вопросы клиентов на время записи
+ * на носитель — на флеше это десятки и сотни миллисекунд раз в FAKEIP_ANSWER_TTL. Теперь цикл только
+ * сериализует таблицу в память (процессор, без ввода-вывода) и передаёт буфер потоку, который пишет, делает fsync и
+ * rename. Передаётся последний снимок: пока поток занят, следующий просто заменяет ожидающий. Места, где файл
+ * должен лежать на носителе СЕЙЧАС (засев по просьбе загрузчика, выход резолвера), ждут поток
+ * (fakeip_state_wait) и пишут сами. */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    char *buf;                  /* ожидающий снимок */
+    size_t len;
+    char *path;                 /* копия пути: g_fakeip_state_path меняется только при старте, но поток живёт дольше */
+    int busy;                   /* поток пишет сейчас */
+    int started, failed;
+} g_fw = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+
+static void *fakeip_writer(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_fw.mu);
+    for (;;) {
+        while (!g_fw.buf) pthread_cond_wait(&g_fw.cv, &g_fw.mu);
+        char *buf = g_fw.buf;
+        size_t len = g_fw.len;
+        char *path = g_fw.path;
+        g_fw.buf = NULL;
+        g_fw.path = NULL;
+        g_fw.busy = 1;
+        pthread_mutex_unlock(&g_fw.mu);
+        int failed = fakeip_state_store(path, buf, len) != 0;
+        free(buf);
+        free(path);
+        pthread_mutex_lock(&g_fw.mu);
+        g_fw.failed = failed;
+        g_fw.busy = 0;
+        pthread_cond_broadcast(&g_fw.cv);
+    }
+    return NULL;
+}
+
+/* Последний полный снимок включает все предыдущие. Проверка нужна до сна,
+ * даже если больше не пришло ни одного запроса. */
+static int state_poll(int wait) {
+    if (!g_fw.started) return 0;
+    pthread_mutex_lock(&g_fw.mu);
+    while (wait && (g_fw.buf || g_fw.busy)) pthread_cond_wait(&g_fw.cv, &g_fw.mu);
+    int active = g_fw.buf != NULL || g_fw.busy;
+    int failed = !active && g_fw.failed;
+    if (failed) g_fw.failed = 0;
+    pthread_mutex_unlock(&g_fw.mu);
+    if (failed) state_failed();
+    return active;
+}
+
+int fakeip_state_pending(void) { return state_poll(0); }
+void fakeip_state_wait(void) { state_poll(1); }
+
+/* Перезапись файла в фоне: цикл не ждёт носителя. 0 — снимок передан, -1 — не вышло (нет памяти или потока:
+ * вызывающий оставит таблицу грязной и повторит). */
+int fakeip_state_rewrite_async(void) {
+    if (!g_fakeip_state_path) return 0;
+    size_t len;
+    char *buf = fakeip_state_serialize(&len);
+    if (!buf) return -1;
+    char *path = strdup(g_fakeip_state_path);
+    if (!path) { free(buf); return -1; }
+    pthread_mutex_lock(&g_fw.mu);
+    if (!g_fw.started) {
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_t t;
+        int er = pthread_create(&t, &a, fakeip_writer, NULL);
+        pthread_attr_destroy(&a);
+        if (er != 0) { pthread_mutex_unlock(&g_fw.mu); free(buf); free(path); return -1; }
+        g_fw.started = 1;
+    }
+    free(g_fw.buf);
+    free(g_fw.path);
+    g_fw.buf = buf;
+    g_fw.len = len;
+    g_fw.path = path;
+    pthread_cond_broadcast(&g_fw.cv);
+    pthread_mutex_unlock(&g_fw.mu);
+    return 0;
+}
+
+void fakeip_state_rewrite(void) {
+    if (!g_fakeip_state_path) { g_fakeip_dirty = 0; return; }
+    fakeip_state_wait();                      /* не наперегонки с потоком записи: тот же временный файл */
+    size_t len;
+    char *buf = fakeip_state_serialize(&len);
+    if (!buf || fakeip_state_store(g_fakeip_state_path, buf, len) != 0) state_failed();
+    else g_fakeip_dirty = 0;
+    free(buf);
 }
 
 /* ФАЙЛ НЕ ОТСТАЁТ ОТ ПАМЯТИ ТАМ, ГДЕ ИЗ НЕГО ЧИТАЮТ (проверка на QEMU 98b7964, 2026-09-28).
- * Перезапись по сроку — не чаще раза в FAKEIP_ANSWER_TTL (цикл в
- * proxy.c: носитель телефона — флеш, и молотить его на каждый переезд адреса незачем). Но из файла
- * читают двое, и обоим минутное отставание стоило связи: засев карты и наборов при замене набора
+ * Перезапись по сроку — не чаще раза в FAKEIP_STATE_DEBOUNCE_S (цикл в proxy.c; была минута
+ * «ради флеша» — отставание файла стоило связи, I-541). Но из файла читают двое, и обоим отставание
+ * стоило связи: засев карты и наборов при замене набора
  * правил (fpseed.c) — новое имя без подмены, старый адрес вместо нового; и новый резолвер после
  * `steer restart` — SIGTERM прежнего выход из цикла ничего не дописывал, и имена последних секунд
  * терялись вовсе, пока их не спросят заново. Поэтому файл пишется ещё в два мига, и оба — редкие
  * события, а не трафик: по просьбе загрузчика прямо перед засевом («flush», adopt.c) и при выходе
- * резолвера (proxy.c, после цикла). Писать при каждой новой паре было бы проще, но на телефоне
- * файл лежит на флеше, а новых имён в сети — сотни в час; здесь же запись одна на apply. Ничего
- * не менялось — ничего и не пишется. */
+ * резолвера (proxy.c, после цикла). Ничего не менялось — ничего и не пишется. */
 void fakeip_state_flush(void) {
+    /* Флаг чист, но снимок может быть ещё у потока записи (fakeip_state_flush_async снял его при передаче):
+     * файл нужен на носителе к возврату — загрузчик прочтёт его сразу, а резолвер сейчас выйдет. */
+    fakeip_state_wait();
     if (!g_fakeip_dirty) return;
     fakeip_state_rewrite();
-    g_fakeip_dirty = 0;
-    g_fakeip_last_rewrite = time(NULL);
+    g_fakeip_last_rewrite = steer_mono_ms() / 1000;
 }
+
+/* Возврат адресов — ниже, после работы с наборами каналов (ей нужны dch_del и карта). */
+static uint32_t *g_free;                 /* свободные адреса пула в порядке выдачи */
+static size_t g_free_n, g_free_i;
+static void fakeip_reclaim_try(time_t now);
+/* То же по сроку в цикле (proxy.c): запись идёт в фоне, цикл не ждёт носителя (I-534). Не вышло передать —
+ * таблица остаётся грязной, и срок придёт снова. */
+void fakeip_state_flush_async(void) {
+    if (!g_fakeip_dirty) return;
+    /* Даже при нехватке памяти следующая попытка по таймеру, без горячего цикла. */
+    g_fakeip_last_rewrite = steer_mono_ms() / 1000;
+    if (fakeip_state_rewrite_async() != 0) state_failed();
+    else g_fakeip_dirty = 0;
+}
+
+/* ПРЕДЕЛ ВЫДАЧИ НА КЛИЕНТА (аудит 2.1.0, D5).
+ *
+ * Пул один на всех (131070 адресов), а адрес возвращается только имени, которое молчит дольше
+ * g_fakeip_idle (30 мин). Один клиент сети, спрашивающий случайные имена под правилом с
+ * подстановочной зоной (<случайное>.blogspot.com, CDN), за минуты занимал весь пул — и прежде
+ * каждое новое имя под правилом у ВСЕХ клиентов получало настоящий адрес, то есть шло мимо
+ * выхода. Теперь за клиентом числятся адреса, выданные по его вопросам, и их не больше
+ * FAKEIP_PER_CLIENT. Восьмая часть пула (16384): чтобы занять пул целиком, нужно восемь
+ * клиентов, а одно устройство столько разных имён под правилами за полчаса не спрашивает —
+ * браузер с десятками вкладок даёт сотни, в худшем случае тысячи. Дойдя до предела, клиент
+ * сначала возвращает адреса своих же простоявших имён (fakeip_reclaim — тот же возврат, что у
+ * края пула, с тем же дросселем), и только если вернуть нечего, новое имя ему не выдаётся:
+ * SERVFAIL этому клиенту (proxy.c), остальным — как прежде. Имя, выданное по вопросу клиента,
+ * числится за ним, пока не вернётся в пул, даже если его спрашивают и другие: иначе второй
+ * адрес того же нападающего «разделял» бы его имена и снимал с него счёт без конца.
+ *
+ * Клиент — адрес IPv4 или префикс /64 адреса IPv6 (fakeip_client_key, proxy.c): устройство
+ * со SLAAC владеет всей /64 и меняет адреса в ней сколько угодно. Петля предела не имеет: за
+ * пересыльщиком на самом роутере (коннектор, AdGuard Home) — вся сеть. STEER_DNSD_FAKEIP_PER_CLIENT
+ * — то же число для стендов. */
+#define FAKEIP_PER_CLIENT (FAKEIP_POOL_SIZE / 8)
+
+unsigned fakeip_per_client(void) {
+    static unsigned v;
+    if (!v) {
+        const char *e = getenv("STEER_DNSD_FAKEIP_PER_CLIENT");
+        v = e && atoi(e) > 0 ? (unsigned)atoi(e) : FAKEIP_PER_CLIENT;
+    }
+    return v;
+}
+
+/* Счёт записей по клиентам (struct kcount, dnsd_int.h). */
+static struct kcount g_own;
+
+unsigned fakeip_owner_count(uint64_t owner) { return kc_get(&g_own, owner); }
+
+/* Запись ушла из таблицы — счёт её клиента уменьшается. */
+static void own_release(const struct fakeip_entry *e) { kc_sub(&g_own, e->owner); }
 
 /* Looks up domain's existing fake IP, or allocates the next free one and
  * persists it. Returns 0 and fills *out_addr (host order) on success; -1 if
- * the pool is exhausted (caller falls back to relaying the real answer
- * unchanged — fail open, never block DNS over an exhausted pool). */
+ * the pool is exhausted. Прежде исчерпание означало настоящий адрес клиенту — мимо выхода;
+ * теперь вызывающий резолвер отказывает (SERVFAIL, proxy.c): имя под правилом не уходит мимо
+ * канала ни при каком исходе выдачи. */
 int fakeip_lookup_or_alloc(const char *domain_in, uint32_t *out_addr) {
+    return fakeip_lookup_or_alloc_for(domain_in, 0, out_addr);
+}
+
+int fakeip_lookup_or_alloc_for(const char *domain_in, uint64_t owner, uint32_t *out_addr) {
     /* Ключ таблицы — строчные буквы, и приводит к ним сама таблица, а не каждый вызывающий:
      * демон приводил, команда `--fakeip` нет, и X.TEST получала второй адрес рядом с x.test. */
     char domain[MAX_HOSTNAME];
     snprintf(domain, sizeof(domain), "%s", domain_in);
     str_lower(domain);
     long at = fakeip_find(domain);
+    time_t now = time(NULL);
     if (at >= 0) {
+        fakeip_touch(&g_fakeip.entries[at], now);
         *out_addr = g_fakeip.entries[at].addr;
         return 0;
     }
-    if (g_fakeip_next >= FAKEIP_POOL_SIZE - 1) {   /* последний — широковещательный пула */
-        /* Пул кончился: домен уйдёт клиенту реальным адресом, то есть МИМО канала, в
-         * который его положил человек. Молчать об этом нельзя — снаружи это «правило
-         * перестало работать», и связать это с пулом нечем. */
-        static time_t said_pool;
-        time_t now = time(NULL);
-        if (warn_due(&said_pool, now))
-            fprintf(stderr, "steer dnsd: пул fake-IP исчерпан (%u адресов, занято %zu): "
-                            "новые домены идут мимо каналов\n",
-                    (unsigned)FAKEIP_POOL_SIZE, g_fakeip.n);
-        return -1;
+    if (owner && fakeip_owner_count(owner) >= fakeip_per_client()) {
+        /* Свой предел: сначала вернуть простоявшее (возврат общий — адреса молчащих имён всех
+         * клиентов, — но он и так случился бы у края пула), и только потом отказ. Дроссель свой,
+         * а не fakeip_reclaim_try: тот снимает его, когда свободные адреса есть, а до края пула
+         * они есть всегда — и каждый вопрос клиента у предела обходил бы таблицу и conntrack. */
+        static time_t own_reclaim_at;
+        if (!own_reclaim_at || now - own_reclaim_at >= WARN_EVERY_SEC) {
+            own_reclaim_at = now;
+            fakeip_reclaim(now);
+        }
+        if (fakeip_owner_count(owner) >= fakeip_per_client()) return -2;
     }
-    uint32_t addr = fakeip_index_to_addr(g_fakeip_next);
+    uint32_t addr;
+    int from_free = 0;
+    if (g_fakeip_next < FAKEIP_POOL_SIZE - 1) {    /* последний — широковещательный пула */
+        addr = fakeip_index_to_addr(g_fakeip_next);
+    } else {
+        /* Выдача дошла до края пула: возвращаем адреса простоявших имён. Свободные берутся по
+         * кругу от места последней выдачи, а не сразу заново: клиент с кэшем DNS успевает
+         * отпустить прежний адрес. */
+        if (g_free_i >= g_free_n) fakeip_reclaim_try(now);
+        if (g_free_i >= g_free_n) {
+            /* Пул кончился по-настоящему: новое имя под правилом не получает ни поддельного
+             * адреса, ни настоящего (резолвер отвечает SERVFAIL). Молчать об этом нельзя —
+             * снаружи это «правило перестало открывать новые имена», и связать это с пулом
+             * нечем. */
+            static time_t said_pool;
+            if (warn_due(&said_pool, now))
+                fprintf(stderr, "steer dnsd: пул fake-IP исчерпан (%u адресов, занято %zu: все "
+                                "спрошены в последние %d с или держат соединения): новые "
+                                "имена под правилами получают SERVFAIL\n",
+                        (unsigned)FAKEIP_POOL_SIZE - 2, g_fakeip.n, g_fakeip_idle);
+            return -1;
+        }
+        addr = g_free[g_free_i];
+        from_free = 1;
+    }
     if (fakeip_table_add(&g_fakeip, domain, addr) != 0) return -1;
+    if (owner && kc_add(&g_own, owner) == 0) g_fakeip.entries[g_fakeip.n - 1].owner = owner;
+    if (from_free) g_free_i++;
     if (g_fakeip_state_path) fakeip_state_append(g_fakeip_state_path, domain, addr);
     *out_addr = addr;
     return 0;
@@ -331,16 +604,20 @@ uint32_t fakeip_entry_known_real(const char *domain) {
     return e->real_host ? e->real_host : e->real_saved;
 }
 
-/* Подмена встала (ack ядра): и «в ядре», и «знаем». Файл перезаписывается, только когда меняется
- * то, что в нём лежит (fakeip_state_rewrite пишет «знаем»): подтверждение сохранённого адреса
- * после отказа ядра — не новость для файла. */
-void fakeip_entry_set_real(const char *domain, uint32_t real_host) {
+/* Подмена встала (ack ядра): и «в ядре», и «знаем». Время наблюдения обновляется только при смене
+ * backend: ACK повторно установленного адреса мог последовать за выбором grace-held значения и не
+ * означает нового ответа upstream с этим адресом. Файл перезаписывается лишь при смене значения. */
+void fakeip_entry_set_real(const char *domain, uint32_t real_host, time_t now) {
     long at = fakeip_find(domain);
     if (at < 0) return;
     struct fakeip_entry *e = &g_fakeip.entries[at];
     uint32_t was = e->real_host ? e->real_host : e->real_saved;
     e->real_host = e->real_saved = real_host;
-    if (was != real_host) g_fakeip_dirty = 1;
+    if (was != real_host) {
+        e->real_seen = now;
+        e->real_seen_valid = 1;
+        g_fakeip_dirty = 1;
+    }
 }
 
 /* Половина IPv6: то же для карты fakeip6 — только после ack ядра (как real_host). */
@@ -356,14 +633,109 @@ const uint8_t *fakeip_entry_known_real6(const char *domain) {
     return e->has_real6 || e->has_real6_saved ? e->real6 : NULL;
 }
 
-void fakeip_entry_set_real6(const char *domain, const uint8_t real6[16]) {
+void fakeip_entry_set_real6(const char *domain, const uint8_t real6[16], time_t now) {
     long at = fakeip_find(domain);
     if (at < 0) return;
     struct fakeip_entry *e = &g_fakeip.entries[at];
     int same = (e->has_real6 || e->has_real6_saved) && !memcmp(e->real6, real6, 16);
     memcpy(e->real6, real6, 16);
     e->has_real6 = e->has_real6_saved = 1;
-    if (!same) g_fakeip_dirty = 1;
+    if (!same) {
+        e->real6_seen = now;
+        e->real6_seen_valid = 1;
+        g_fakeip_dirty = 1;
+    }
+}
+
+/* ---- привязка поддельного адреса к настоящему ---------------------------------------------------
+ *
+ * ЧТО БЫЛО. Настоящий адрес под поддельным менялся с первым же ответом, в котором прежнего нет.
+ * У больших сетей доставки ответы ротируются: снято с роутера — instagram.com за десять минут
+ * 157.240.0.174 → 57.144.244.34 → обратно, x.com 162.159.140.229 → 172.66.0.227; прежний адрес при
+ * этом рабочий. Соединению TCP замена не вредит: его подмену держит запись conntrack (на OpenWrt
+ * 7440 с). Сеансу QUIC вредит: запись conntrack о потоке UDP живёт 180 с (60 с без ответа), сеанс —
+ * дольше; после паузы пакет сеанса заводит новую запись, подмена берётся из карты заново — и
+ * сеанс продолжается на ДРУГОЙ сервер, который о нём не знает. Браузер ждёт свой срок и
+ * переподключается: «сайт после простоя открывается с задержкой».
+ *
+ * ПРАВИЛО. Пока именем пользуются, привязка не меняется: прежний адрес остаётся под поддельным,
+ * даже если в свежем ответе его нет. Меняется она в двух случаях:
+ *   - имя спросили после простоя дольше g_fakeip_real_idle (десять минут): живых сеансов к нему
+ *     не осталось — срок втрое длиннее записи conntrack о потоке UDP, то есть с запасом на сеанс,
+ *     который молчит дольше неё; беречь нечего, а адрес берётся свежий;
+ *   - прежнего адреса нет в ответах дольше g_fakeip_real_absent (полчаса): он ушёл из DNS
+ *     насовсем, а не в очередной круг ротации (круг, снятый с роутера, — минуты; полчаса — и срок,
+ *     после которого имя считается брошенным при возврате адресов пула, FAKEIP_IDLE_DEFAULT).
+ *     Это и цена правила: имя, чей адрес действительно умер, а им всё время пользуются, ходит
+ *     на прежний адрес до получаса.
+ * От conntrack правило не зависит нарочно: запись о потоке UDP истекает раньше сеанса QUIC — как
+ * раз в том случае, ради которого оно написано.
+ *
+ * «Пользуются» — значит спрашивают: клиент держит поддельный ответ FAKEIP_ANSWER_TTL секунд и за
+ * новым соединением приходит с вопросом. Время вопроса отмечает и быстрый путь (fakeip_touch).
+ * STEER_DNSD_REAL_IDLE_S и STEER_DNSD_REAL_ABSENT_S — те же сроки в секундах, только для стендов. */
+int g_fakeip_real_idle = FAKEIP_REAL_IDLE_DEFAULT, g_fakeip_real_absent = FAKEIP_REAL_ABSENT_DEFAULT;
+
+static void real_env(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *i = getenv("STEER_DNSD_REAL_IDLE_S"), *a = getenv("STEER_DNSD_REAL_ABSENT_S");
+    if (i && *i) g_fakeip_real_idle = atoi(i);
+    if (a && *a) g_fakeip_real_absent = atoi(a);
+}
+
+void fakeip_touch(struct fakeip_entry *e, time_t now) {
+    real_env();
+    if (now - e->last_used > g_fakeip_real_idle) e->idle4 = e->idle6 = 1;
+    e->last_used = now;
+}
+
+/* Прежний адрес остаётся: его нет в ответе, но именем пользуются и пропал он недавно. */
+static int real_hold(int after_idle, time_t seen, int seen_valid, time_t now) {
+    real_env();
+    /* A timestamp of zero is a real instant too; only the explicit validity bit means «unknown».
+     * Clock rollback invalidates the old horizon instead of making it fresh for an extra interval. */
+    return seen_valid && !after_idle && now >= seen && now - seen < g_fakeip_real_absent;
+}
+
+uint32_t fakeip_real_pick(const char *domain, const struct answer_ip *ips, int nips, time_t now) {
+    uint32_t first = ntohl(ips[0].addr);
+    long at = fakeip_find(domain);
+    if (at < 0) return first;
+    struct fakeip_entry *e = &g_fakeip.entries[at];
+    int after_idle = e->idle4;
+    e->idle4 = 0;
+    uint32_t known = e->real_host ? e->real_host : e->real_saved;
+    if (!known) return first;
+    /* Порядок записей в ответе — не сигнал: сети доставки тасуют их в каждом ответе. Прежний адрес
+     * среди ответов — он и остаётся. */
+    for (int k = 0; k < nips; k++)
+        if (ntohl(ips[k].addr) == known) {
+            e->real_seen = now;
+            e->real_seen_valid = 1;
+            return known;
+        }
+    return real_hold(after_idle, e->real_seen, e->real_seen_valid, now) ? known : first;
+}
+
+void fakeip_real_pick6(const char *domain, const struct answer_ip6 *ips, int nips, time_t now,
+                       uint8_t out[16]) {
+    memcpy(out, ips[0].addr, 16);
+    long at = fakeip_find(domain);
+    if (at < 0) return;
+    struct fakeip_entry *e = &g_fakeip.entries[at];
+    int after_idle = e->idle6;
+    e->idle6 = 0;
+    if (!e->has_real6 && !e->has_real6_saved) return;
+    for (int k = 0; k < nips; k++)
+        if (!memcmp(ips[k].addr, e->real6, 16)) {
+            e->real6_seen = now;
+            e->real6_seen_valid = 1;
+            memcpy(out, e->real6, 16);
+            return;
+        }
+    if (real_hold(after_idle, e->real6_seen, e->real6_seen_valid, now)) memcpy(out, e->real6, 16);
 }
 
 /* Ensures DOMAIN's fake IP is a PERMANENT member of channel NEW_SET_IDX's nft set
@@ -395,37 +767,48 @@ const char *g_fakeip_map = "fakeip";
  * . протокол . порты: имя попадает туда с сужением тех правил канала, с которыми совпало, а
  * если совпало с несколькими — их объединением, разложенным на непересекающиеся ящики (ядро не
  * принимает в составной набор пересекающиеся элементы). */
-static size_t dch_boxes(size_t i, const char *domain, struct nftlk_box *out) {
+static struct nftlk_box *dch_boxes(size_t i, const char *domain, size_t *n) {
     static const struct l4match none;
     const struct dchan *d = &g_dch[i];
-    const struct l4match *ms[64];
+    /* Частей у канала сколько есть — совпавших не больше, чем частей, плюс «без сужения». */
+    const struct l4match **ms = malloc((d->parts_n + 1) * sizeof(*ms));
+    *n = 0;
+    if (!ms) return NULL;
     size_t k = 0;
     if (ruleset_match(&d->rules, domain)) ms[k++] = &none;
-    for (size_t p = 0; p < d->parts_n && k < 64; p++)
+    for (size_t p = 0; p < d->parts_n; p++)
         if (ruleset_match(&d->parts[p].rules, domain) &&
             !(d->parts[p].has_excl && ruleset_match(&d->parts[p].excl, domain)))
             ms[k++] = &d->parts[p].l4;
     /* Правила сменились с тех пор, как адрес туда лёг (удаление после перечитывания): прежнего
      * сужения уже не узнать — берётся полный ящик, лучшее, что можно сделать. */
     if (!k) ms[k++] = &none;
-    struct l4box b[L4BOX_MAX];
-    size_t n = l4_union_boxes(ms, k, b);
-    for (size_t j = 0; j < n; j++) {
+    size_t nb;
+    struct l4box *b = l4_union_alloc(ms, k, &nb);
+    free(ms);
+    if (!b) return NULL;
+    struct nftlk_box *out = malloc((nb ? nb : 1) * sizeof(*out));
+    if (!out) { free(b); return NULL; }
+    for (size_t j = 0; j < nb; j++) {
         out[j].plo = b[j].plo;
         out[j].phi = b[j].phi;
         out[j].lo = b[j].lo;
         out[j].hi = b[j].hi;
     }
-    return n;
+    free(b);
+    *n = nb;
+    return out;
 }
 
 int dch_add(size_t i, const char *domain, uint32_t addr_host, uint32_t ttl) {
     if (!g_dch[i].composite) return nft_add_element(g_dch[i].set, addr_host, ttl);
-    struct nftlk_box b[L4BOX_MAX];
-    size_t n = dch_boxes(i, domain, b);
+    size_t n;
+    struct nftlk_box *b = dch_boxes(i, domain, &n);
+    if (!b) return -1;
     int rc = 0;
     for (size_t j = 0; j < n; j++)
         if (nft_concat_element(1, g_dch[i].set, addr_host, &b[j], ttl) != 0) rc = -1;
+    free(b);
     return rc;
 }
 
@@ -454,8 +837,8 @@ void dch_del(size_t i, const char *domain, uint32_t addr_host) {
     if (!g_dch[i].composite) {
         uint32_t k_net = htonl(addr_host);
         int drc = nftlk_elem_msg(NFT_MSG_DELSETELEM, g_nft_table, g_dch[i].set,
-                                 &k_net, g_nft_sets_interval, NULL, 0);
-        if (drc == -ENOENT && g_nft_sets_interval) {
+                                 &k_net, 1, NULL, 0);
+        if (drc == -ENOENT) {
             uint8_t lo[4], hi[4];
             pool_bounds4(lo, hi);
             drc = nft_elem_carve(g_dch[i].set, (const uint8_t *)&k_net, 4, lo, hi);
@@ -464,9 +847,10 @@ void dch_del(size_t i, const char *domain, uint32_t addr_host) {
             fprintf(stderr, "nftlk: channel-move delete from %s rc=%d\n", g_dch[i].set, drc);
         return;
     }
-    struct nftlk_box b[L4BOX_MAX];
-    size_t n = dch_boxes(i, domain, b);
+    size_t n;
+    struct nftlk_box *b = dch_boxes(i, domain, &n);
     for (size_t j = 0; j < n; j++) nft_concat_element(0, g_dch[i].set, addr_host, &b[j], 0);
+    free(b);
 }
 
 /* Адрес IPv6 — в парный набор «<set>6» (компилятор заводит его доменной группе с dom6, тем же
@@ -479,11 +863,13 @@ int dch_add6(size_t i, const char *domain, const uint8_t addr[16], uint32_t ttl)
     char s6[80];
     dch_set6_name(i, s6, sizeof(s6));
     if (!g_dch[i].composite) return nft_add_element6(s6, addr, ttl);
-    struct nftlk_box b[L4BOX_MAX];
-    size_t n = dch_boxes(i, domain, b);
+    size_t n;
+    struct nftlk_box *b = dch_boxes(i, domain, &n);
+    if (!b) return -1;
     int rc = 0;
     for (size_t j = 0; j < n; j++)
         if (nft_concat_element6(1, s6, addr, &b[j], ttl) != 0) rc = -1;
+    free(b);
     return rc;
 }
 
@@ -491,9 +877,8 @@ void dch_del6(size_t i, const char *domain, const uint8_t addr[16]) {
     char s6[80];
     dch_set6_name(i, s6, sizeof(s6));
     if (!g_dch[i].composite) {
-        int drc = nftlk_elem_msg6(NFT_MSG_DELSETELEM, g_nft_table, s6, addr,
-                                  g_nft_sets_interval, NULL, 0);
-        if (drc == -ENOENT && g_nft_sets_interval) {
+        int drc = nftlk_elem_msg6(NFT_MSG_DELSETELEM, g_nft_table, s6, addr, 1, NULL, 0);
+        if (drc == -ENOENT) {
             uint8_t lo[16], hi[16];
             pool_bounds6(lo, hi);
             drc = nft_elem_carve(s6, addr, 16, lo, hi);
@@ -502,9 +887,248 @@ void dch_del6(size_t i, const char *domain, const uint8_t addr[16]) {
             fprintf(stderr, "nftlk: channel-move delete from %s rc=%d\n", s6, drc);
         return;
     }
-    struct nftlk_box b[L4BOX_MAX];
-    size_t n = dch_boxes(i, domain, b);
+    size_t n;
+    struct nftlk_box *b = dch_boxes(i, domain, &n);
     for (size_t j = 0; j < n; j++) nft_concat_element6(0, s6, addr, &b[j], 0);
+    free(b);
+}
+
+/* ---- возврат адресов пула ----------------------------------------------------------------------
+ *
+ * ЗАЧЕМ. Пул — 131070 адресов, и раньше они только выдавались: имя получало адрес навсегда, и на
+ * устройстве, которое живёт месяцами и ходит на десятки тысяч разных имён (сервер, компьютер),
+ * пул кончался, а новые имена шли мимо каналов до перезапуска. Теперь у записи есть время
+ * последнего вопроса (last_used), и когда выдача доходит до края пула, имена, которых не
+ * спрашивали дольше g_fakeip_idle секунд, отдают адрес.
+ *
+ * КОГДА ЗАПИСЬ ВОЗВРАЩАЕТ АДРЕС. Только если её не спрашивали g_fakeip_idle секунд (клиент с
+ * кэшем DNS приходит за адресом заново раньше: поддельный ответ живёт FAKEIP_ANSWER_TTL) И к
+ * адресу нет живых соединений в conntrack: сеанс, открытый часы назад, держит адрес, пока идёт
+ * (пересдать его другому имени значило бы увести сеанс на чужой сайт). Не удалось спросить
+ * conntrack — решает один срок простоя, а не «никогда»: иначе пул без conntrack кончался бы
+ * по-прежнему.
+ *
+ * ЧТО СНИМАЕТСЯ. Адрес — из наборов каналов (v4 и v6), элементы карт fakeip и fakeip6, запись —
+ * из таблицы, индекса и файла состояния (перезаписывается сразу: иначе в файле у одного адреса
+ * два имени до следующей перезаписи). Размер пула не из спеки: диапазон 198.18.0.0/15 зашит в
+ * правила (метка, nat), в разбор спеки и в пару fdfe:dcba:9876::/96, и менять его значит менять
+ * все три места; число адресов называет сообщение об исчерпании. */
+int g_fakeip_idle = FAKEIP_IDLE_DEFAULT;
+
+/* Живые адреса по conntrack: записи с исходным назначением в пуле (подмена переписывает только
+ * кортеж ответа, так что поддельный адрес стоит в исходном кортеже — как у ct_origdst и
+ * ctnl_evict_mark_keep). */
+static int fakeip_live_rec(const uint8_t *a, const uint8_t *end, uint8_t family, void *ctx) {
+    uint8_t *bits = ctx;
+    const struct nlattr *orig = ct_attr(a, end, CTA_TUPLE_ORIG);
+    const struct nlattr *tip = ct_attr_in(orig, CTA_TUPLE_IP);
+    int v6 = family == AF_INET6;
+    const struct nlattr *da = ct_attr_in(tip, v6 ? CTA_IP_V6_DST : CTA_IP_V4_DST);
+    size_t alen = v6 ? 16 : 4;
+    if (!da || da->nla_len < NLA_HDRLEN + alen) return 0;
+    uint32_t h;
+    if (v6) {
+        h = fakeip6_to4((const uint8_t *)da + NLA_HDRLEN);
+        if (!h) return 0;
+    } else {
+        uint32_t n;
+        memcpy(&n, (const uint8_t *)da + NLA_HDRLEN, 4);
+        h = ntohl(n);
+    }
+    if (h < FAKEIP_POOL_BASE || h >= FAKEIP_POOL_BASE + FAKEIP_POOL_SIZE) return 0;
+    uint32_t i = h - FAKEIP_POOL_BASE;
+    bits[i >> 3] |= (uint8_t)(1u << (i & 7));
+    return 0;
+}
+
+static int fakeip_live_ct(uint8_t *bits) {
+    int dfd = ctnl_socket();
+    uint8_t *buf = malloc(CTNL_RCVBUF);
+    if (dfd < 0 || !buf) {
+        if (dfd >= 0) close(dfd);
+        free(buf);
+        return -1;
+    }
+    uint32_t seq = (uint32_t)time(NULL);
+    int rc = 0;
+    static const uint8_t fam[] = { AF_INET, AF_INET6 };
+    for (size_t i = 0; i < sizeof(fam) && rc == 0; i++)
+        rc = ctnl_dump(dfd, fam[i], 0, 0, 0, &seq, buf, fakeip_live_rec, bits);
+    close(dfd);
+    free(buf);
+    return rc == 0 ? 0 : -1;
+}
+
+int (*g_fakeip_live)(uint8_t *bits) = fakeip_live_ct;
+
+/* Снять всё, что ядро держит под записью: адрес в наборах каналов и подмену в картах. ENOENT —
+ * желаемое состояние. */
+static void fakeip_entry_unroute(const struct fakeip_entry *e) {
+    for (size_t i = 0; i < g_dch_n; i++)
+        if (chm_has(e->sets, i)) dch_del(i, e->domain, e->addr);
+    uint8_t f6[16];
+    fakeip6_of(e->addr, f6);
+    for (size_t i = 0; i < g_dch_n; i++)
+        if (chm_has(e->sets6, i)) dch_del6(i, e->domain, f6);
+    if (e->real_host || e->real_saved) {
+        uint32_t k = htonl(e->addr);
+        nftlk_elem_msg(NFT_MSG_DELSETELEM, g_nft_table, g_fakeip_map, &k, 0, NULL, 0);
+    }
+    if (e->has_real6 || e->has_real6_saved)
+        nftlk_elem_msg6(NFT_MSG_DELSETELEM, g_nft_table, g_fakeip6_map, f6, 0, NULL, 0);
+}
+
+void fakeip_pool_reset(void) {
+    free(g_free);
+    g_free = NULL;
+    g_free_n = g_free_i = 0;
+}
+
+/* Номера записей сдвинулись — индекс строится заново (один проход по таблице). */
+static void fakeip_reindex(void) {
+    /* После удаления прежней ёмкости заведомо хватает. Не рискуем потерять
+     * индекс оставшихся имён при нехватке памяти на повторное выделение. */
+    if (g_fakeip_idx.cap)
+        memset(g_fakeip_idx.slot, 0, g_fakeip_idx.cap * sizeof(*g_fakeip_idx.slot));
+    g_fakeip_idx.n = 0;
+    for (size_t k = 0; k < g_fakeip.n; k++)
+        if (sindex_put(&g_fakeip_idx, &g_fakeip, fakeip_key, g_fakeip.entries[k].domain,
+                       (uint32_t)k, 0) != 0)
+            fprintf(stderr, "steer dnsd: индекс fake-IP не пересобран (нет памяти)\n");
+}
+
+/* ИМЯ, НА КОТОРОЕ АПСТРИМ ОТВЕЧАЕТ ПУСТЫМ АДРЕСОМ (0.0.0.0, ::) — так блокируют фильтрующие серверы
+ * (AdGuard DNS). Прежде такой ответ шёл как настоящий адрес: имени выдавался поддельный, в карту
+ * ложилось «поддельный : 0.0.0.0», клиент соединялся с поддельным адресом и висел до своего срока
+ * соединения — вместо отказа сразу, какой даёт 0.0.0.0. Теперь клиенту уходит пустой адрес (как у
+ * выхода «Блок», proxy.c), поддельный не выдаётся, а что уже стоит под именем — снимается здесь:
+ * элемент карты, адрес в наборах каналов, настоящий адрес записи. Запись, у которой не осталось ни
+ * одной половины, уходит из таблицы и файла состояния. Так лечатся и записи прежних версий: они
+ * приходят из файла без настоящего адреса (0.0.0.0 — это «не знаем»), и первый же вопрос имени их
+ * снимает. Элемент карты снимается и тогда, когда запись о нём не знает: «поддельный : 0.0.0.0»
+ * прежней версии в памяти выглядит как «подмены нет». ENOENT — желаемое состояние.
+ *
+ * Запись с живой половиной другого семейства остаётся, и повторный пустой ответ в ядро уже не
+ * ходит: снимать под ней нечего (ни наборов, ни настоящего адреса этого семейства). */
+void fakeip_entry_blocked(const char *domain, int v6) {
+    long at = fakeip_find(domain);
+    if (at < 0) return;
+    struct fakeip_entry *e = &g_fakeip.entries[at];
+    uint8_t f6[16];
+    fakeip6_of(e->addr, f6);
+    int other = v6 ? (e->real_host || e->real_saved) : (e->has_real6 || e->has_real6_saved);
+    if (v6) {
+        if (!other || e->sets6 || e->has_real6 || e->has_real6_saved) {
+            for (size_t i = 0; i < g_dch_n; i++)
+                if (chm_has(e->sets6, i)) dch_del6(i, e->domain, f6);
+            nftlk_elem_msg6(NFT_MSG_DELSETELEM, g_nft_table, g_fakeip6_map, f6, 0, NULL, 0);
+            if (e->has_real6 || e->has_real6_saved) g_fakeip_dirty = 1;
+        }
+        e->sets6 = 0;
+        e->has_real6 = e->has_real6_saved = 0;
+        e->real6_seen_valid = 0;
+        e->route6_asserted = e->refreshed6 = 0;
+    } else {
+        if (!other || e->sets || e->real_host || e->real_saved) {
+            for (size_t i = 0; i < g_dch_n; i++)
+                if (chm_has(e->sets, i)) dch_del(i, e->domain, e->addr);
+            uint32_t k = htonl(e->addr);
+            nftlk_elem_msg(NFT_MSG_DELSETELEM, g_nft_table, g_fakeip_map, &k, 0, NULL, 0);
+            if (e->real_host || e->real_saved) g_fakeip_dirty = 1;
+        }
+        e->sets = 0;
+        e->real_host = e->real_saved = 0;
+        e->real_seen_valid = 0;
+        e->route_asserted = e->refreshed = 0;
+    }
+    if (other) return;
+    /* Обе половины пусты. Половина другого семейства подмены не имела, но её набор мог нести адрес
+     * (переутверждение маршрута) — снять и его, прежде чем запись уйдёт. */
+    fakeip_entry_unroute(e);
+    own_release(e);
+    free(e->domain);
+    g_fakeip.n--;
+    if ((size_t)at != g_fakeip.n) g_fakeip.entries[at] = g_fakeip.entries[g_fakeip.n];
+    fakeip_reindex();
+    g_fakeip_dirty = 1;
+}
+
+size_t fakeip_reclaim(time_t now) {
+    size_t bytes = FAKEIP_POOL_SIZE / 8;
+    /* До края пула возврат по квоте снимает старые записи, но НЕ строит
+     * список свободных: линейная выдача сразу сделала бы его устаревшим. */
+    int at_end = g_fakeip_next >= FAKEIP_POOL_SIZE - 1;
+    uint8_t *live = calloc(1, bytes), *used = at_end ? calloc(1, bytes) : NULL;
+    if (!live || (at_end && !used)) {
+        free(live);
+        free(used);
+        return 0;
+    }
+    int known = g_fakeip_live && g_fakeip_live(live) == 0;
+    static time_t said_ct;
+    if (!known && warn_due(&said_ct, now))
+        fprintf(stderr, "steer dnsd: conntrack недоступен — адреса пула fake-IP возвращаются "
+                        "только по сроку простоя (%d с)\n", g_fakeip_idle);
+    size_t w = 0;
+    for (size_t r = 0; r < g_fakeip.n; r++) {
+        struct fakeip_entry *e = &g_fakeip.entries[r];
+        uint32_t i = e->addr - FAKEIP_POOL_BASE;
+        int in_pool = e->addr >= FAKEIP_POOL_BASE && e->addr < FAKEIP_POOL_BASE + FAKEIP_POOL_SIZE;
+        if (in_pool && now - e->last_used >= g_fakeip_idle &&
+            !(known && (live[i >> 3] & (1u << (i & 7))))) {
+            fakeip_entry_unroute(e);
+            own_release(e);
+            free(e->domain);
+            continue;
+        }
+        if (used && in_pool) used[i >> 3] |= (uint8_t)(1u << (i & 7));
+        if (w != r) g_fakeip.entries[w] = *e;
+        w++;
+    }
+    size_t freed = g_fakeip.n - w;
+    if (freed) {
+        g_fakeip.n = w;
+        /* Случай редкий: пул кончается раз в много часов. */
+        fakeip_reindex();
+        fakeip_state_rewrite();
+        g_fakeip_last_rewrite = steer_mono_ms() / 1000;
+    }
+    if (!at_end) {
+        fakeip_pool_reset();
+        free(live);
+        return freed;
+    }
+    /* Свободные адреса — все, что не заняты (и дыры от прежних запусков: файл состояния уплотнял
+     * пул не сам), по кругу от последней выдачи. Первый и последний адрес пула не выдаются. */
+    uint32_t start = g_free_i ? g_free[g_free_i - 1] - FAKEIP_POOL_BASE + 1 : 1;
+    if (start >= FAKEIP_POOL_SIZE - 1) start = 1;
+    size_t cnt = 0;
+    for (uint32_t i = 1; i < FAKEIP_POOL_SIZE - 1; i++)
+        if (!(used[i >> 3] & (1u << (i & 7)))) cnt++;
+    uint32_t *nf = cnt ? malloc(cnt * sizeof(*nf)) : NULL;
+    fakeip_pool_reset();
+    if (nf) {
+        size_t k = 0;
+        for (uint32_t j = 0; j < FAKEIP_POOL_SIZE - 2; j++) {
+            uint32_t i = 1 + (start - 1 + j) % (FAKEIP_POOL_SIZE - 2);
+            if (!(used[i >> 3] & (1u << (i & 7)))) nf[k++] = FAKEIP_POOL_BASE + i;
+        }
+        g_free = nf;
+        g_free_n = k;
+    }
+    free(live);
+    free(used);
+    return freed;
+}
+
+/* С дросселем: пул полон занятыми — каждое новое имя заново обходило бы таблицу и дампило бы
+ * conntrack; раз в 10 с достаточно (срок простоя — минуты). */
+static void fakeip_reclaim_try(time_t now) {
+    static time_t last;
+    if (last && now - last < WARN_EVERY_SEC) return;
+    last = now;
+    fakeip_reclaim(now);
+    if (g_free_i < g_free_n) last = 0;      /* вернулось — следующий край пула без ожидания */
 }
 
 void fakeip_route_set(const char *domain, chm_t want) {

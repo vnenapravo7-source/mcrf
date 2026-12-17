@@ -71,10 +71,12 @@ int main(int argc,char **argv){
     assert(!strcmp(argv[3],"owned.example.test")||!strcmp(argv[3],"wrong.example.test"));
     signal(SIGPIPE,SIG_IGN);plat_select("android");transport_set_socket_prepare(prepare,NULL);
     assert(strlen(argv[7])==32&&strspn(argv[7],"0123456789abcdef")==32);
-    char uri[160];assert(snprintf(uri,sizeof(uri),"socks://owned:%s@127.0.0.1:%d",argv[7],port)>0);
+    char uri[160];assert(snprintf(uri,sizeof(uri),"socks://owned:%s@fixture.example.test:%d",argv[7],port)>0);
     struct px_node node;memset(&node,0,sizeof(node));assert(!px_parse_url(uri,&node,PX_SOCKS));
+    /* Only the fixture connects to a private loopback peer. */
+    snprintf(node.vn.host,sizeof(node.vn.host),"127.0.0.1");
     struct dialer dialer={.ops=px_dialer_for(PX_SOCKS),.ctx=&node,.silence_s=3};
-    struct flow_key target={.sport=40000,.dport=443,.proto=6,.family=family};
+    struct flow_key target={.sport=40000,.dport=443,.proto=6,.v6=family==6};
     if(family==4){assert(inet_pton(AF_INET,"198.18.0.2",&target.dst)==1);target.src=htonl(0x0a590002u);}
     else{assert(inet_pton(AF_INET6,"fd89::2",target.dst6)==1);target.src6[0]=0xfd;target.src6[15]=3;}
     int before=count_fds();long long start=now_ms();

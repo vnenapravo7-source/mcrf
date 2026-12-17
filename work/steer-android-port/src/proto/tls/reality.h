@@ -5,10 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
-#include "fingerprint49.h"
-/* Follow the requested identity's real key-share set. Modern Chrome, Safari
- * and Firefox keep MLKEM; classic Edge/iOS/QQ do not acquire a fake PQ share. */
-static inline int reality_fp_pq(const char *fp){return fp49_hybrid(fp49_kind(fp));}
+#include <strings.h>
 
 #define REALITY_EBADKEY (-2)   /* pbk или sid не разобрались */
 #define REALITY_ECRYPTO (-3)   /* сбой примитива или источника случайности */
@@ -18,24 +15,31 @@ static inline int reality_fp_pq(const char *fp){return fp49_hybrid(fp49_kind(fp)
  * проводе занимает 1184 байта ML-KEM плюс 32 байта X25519. */
 #define REALITY_GROUP_MLKEM 0x11EC
 #define REALITY_MLKEM_SHARE 1216
-/* Keep transport-wide errors distinct from H2's -50..-55 and Go's -100..-109. */
-#define REALITY_EALPN (-94) /* explicit ALPN conflicts with the selected transport */
-#define REALITY_EFINGERPRINT (-95) /* cannot execute the requested identity; never substitute */
+
+/* В ключе памяти короткого Hello должен быть тот же список, что на проводе. */
+enum hello_alpn { HELLO_H2_H1, HELLO_H1_H2, HELLO_H1, HELLO_H2 };
+static inline enum hello_alpn hello_alpn_of(const char *list, int http11) {
+    if (http11 || (list && !strcmp(list, "http/1.1"))) return HELLO_H1;
+    if (list && !strcmp(list, "h2")) return HELLO_H2;
+    if (list && !strcmp(list, "http/1.1,h2")) return HELLO_H1_H2;
+    return HELLO_H2_H1;
+}
+
+/* Полные имена в конфигурациях Xray длиннее поля fp узла. */
+static inline const char *reality_fp_name(const char *fp) {
+    if (!strcasecmp(fp, "hellofirefox_148") || !strcasecmp(fp, "hellofirefox_auto")) return "firefox";
+    if (!strcasecmp(fp, "hellosafari_26_3") || !strcasecmp(fp, "hellosafari_auto")) return "safari";
+    return fp;
+}
 
 struct reality_cfg {
     const char *sni;   /* маскировочный домен: он же SNI, он же соль для authkey */
     const char *pbk;   /* публичный ключ сервера, base64url */
     const char *sid;   /* short id, hex; может быть пустым */
-    const char *fp;    /* exact registered browser identity; unsupported never becomes Chrome */
-    /* Протокол для ALPN, или NULL — тогда расширения нет вовсе.
-     *
-     * NULL по умолчанию не из лени: Hello без ALPN проверен на живых узлах и работает, а
-     * состав Hello — это то, по чему Reality отличает нас от постороннего. Добавлять
-     * расширение туда, где оно не нужно, значит менять проверенное ради ничего. Оно нужно
-     * ровно транспортам grpc и xhttp: они говорят по HTTP/2, и согласовать его можно
-     * только здесь. */
+    const char *fp;    /* профиль ClientHello: chrome, firefox, safari, random */
+    /* Явный список ALPN у обычного TLS: h2 и/или http/1.1 через запятую.
+     * Пусто или незнакомый список — браузерная пара h2, http/1.1. */
     const char *alpn;
-    const char *profile_alpn; /* NULL absent; empty explicit; ordered comma-separated tokens */
 
     /* ОБЫЧНЫЙ TLS, БЕЗ REALITY (security=tls).
      *
@@ -80,9 +84,6 @@ struct reality_state {
      * если cfg.pq. Живёт на стеке соединителя, как и priv, и нужен до конца рукопожатия. */
     unsigned char mlkem_dk[2400];
     int pq;
-    unsigned char p256_priv[32];
-    int p256;
-    unsigned cert_compression; /* algorithms actually advertised in this ClientHello */
 };
 
 int reality_build_hello(const struct reality_cfg *cfg, struct reality_state *st,

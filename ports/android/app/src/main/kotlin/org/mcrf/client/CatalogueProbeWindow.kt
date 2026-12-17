@@ -7,13 +7,18 @@ internal class CatalogueProbeWindow(ids: Set<String>, millis: Int, private val n
     class Expired : CancellationException()
 
     private val ids = ids.toSet()
-    private val expiresAt = now() + millis
+    val expiresAt = now() + millis
+    private val attempted = HashSet<String>()
     private val completed = LinkedHashMap<String, Long>()
     private var closed = false
     @Volatile var primary: String? = null
 
     fun remainingMillis() = (expiresAt - now()).coerceAtLeast(0L)
     fun checkOpen() { if (remainingMillis() == 0L) throw Expired() }
+
+    @Synchronized fun started(id: String) {
+        if (!closed && remainingMillis() > 0 && id in ids) attempted.add(id)
+    }
 
     @Synchronized fun record(id: String, delay: Long) {
         if (!closed && remainingMillis() > 0 && id in ids && delay >= -1)
@@ -22,8 +27,11 @@ internal class CatalogueProbeWindow(ids: Set<String>, millis: Int, private val n
 
     @Synchronized fun finish(): Map<String, Long> {
         closed = true
-        return TimedCatalogueProbeDelays(ids.associateWith { completed[it] ?: PingStatus.SLOW_RESPONSE }, primary)
+        // A completed admission failure can arrive without a network attempt.
+        val measured = ids.filter { it in attempted || it in completed }
+            .associateWith { completed[it] ?: PingStatus.SLOW_RESPONSE }
+        return TimedCatalogueProbeDelays(measured, primary, ids - measured.keys)
     }
 }
 
-internal class TimedCatalogueProbeDelays(values: Map<String, Long>, val primary: String?) : Map<String, Long> by values
+internal class TimedCatalogueProbeDelays(values: Map<String, Long>, val primary: String?, val unstarted: Set<String>) : Map<String, Long> by values

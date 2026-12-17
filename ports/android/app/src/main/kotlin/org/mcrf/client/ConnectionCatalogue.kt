@@ -366,6 +366,9 @@ class ConnectionCatalogue(source: String) {
         val filter=AutoExclusions.parse(autoExclusions());val proof=exitTests()
         return input.filter {AutoExclusions.allowed(it,filter,proof)}
     }
+    internal fun clearProbe(id: String, timedSteer: Boolean) {
+        data.optJSONObject(if (timedSteer) "timedSteerProbes" else "probes")?.remove(id)
+    }
     fun clearProbes(){data.remove("probes");data.remove("timedSteerProbes")}
     internal fun saveTvProfile(profile: TvTransferredProfile): Int {
         val target = profile.parse()

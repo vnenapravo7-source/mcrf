@@ -7,6 +7,17 @@ import org.mcrf.engine.spi.v1.Engine
 
 /** JVM-only admission checks. No fake engine, Binder, TUN, native validation or traffic claims. */
 class ClientPrimaryWorkerPolicyTest {
+    @Test fun steerProbeSlotsArePrivateAndCannotStartOtherRoles() {
+        val workers = ClientPrimaryWorkerWire.steerProbeWorkers
+        assertEquals(ProbeConcurrency.STEER, workers.toSet().size)
+        workers.forEachIndexed { index, type ->
+            assertEquals(":steerProbe$index", ClientPrimaryWorkerWire.processSuffix(type))
+            assertFalse(ClientPrimaryWorkerWire.isRouteWorker(type))
+        }
+        for (command in listOf("INIT","PROBE_STEER","STOP")) assertTrue(ClientPrimaryWorkerWire.steerProbeCommand(command))
+        for (command in listOf(null,"START","VALIDATE","INIT_PACKET","OPEN_ROUTE","HEALTH"))
+            assertFalse(ClientPrimaryWorkerWire.steerProbeCommand(command))
+    }
     @Test fun bootstrapHasItsOwnSlotAndCannotRunPacketOrRouteCommands(){
         assertEquals(":primaryBootstrap",ClientPrimaryWorkerWire.processSuffix(ClientPrimaryBootstrapWorkerService::class.java))
         for(command in listOf("INIT","VALIDATE","START","STOP"))assertTrue(ClientPrimaryWorkerWire.bootstrapCommand(command))

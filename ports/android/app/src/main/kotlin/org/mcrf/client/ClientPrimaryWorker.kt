@@ -291,7 +291,8 @@ class ClientPrimaryWorker private constructor(
         offUi()
         try {
             val result=synchronized(commandLock) {
-                check(choiceId=="steer"&&serviceClass==ClientPrimaryProbeWorkerService::class.java&&hostPlatform!=null&&
+                check(choiceId=="steer" && (serviceClass == ClientPrimaryProbeWorkerService::class.java ||
+                    serviceClass in ClientPrimaryWorkerWire.steerProbeWorkers) && hostPlatform!=null&&
                     !stopping.get()&&started.compareAndSet(false,true)) {"STEER_PROBE_FRESH_WORKER"}
                 require(RouteRules.literal(dial) is java.net.Inet4Address) {"STEER_PROBE_IPV4_DIAL"}
                 val settings=spec.json().toString()
@@ -849,6 +850,11 @@ class ClientPrimaryWorker private constructor(
             check((core == ClientPrimaryCorePolicy.Core.XRAY) == (xrayPin != null)) { "XRAY_PRIMARY_PIN_REQUIRED" }
             require(!bs||!packet&&choiceId==BsNativeContract.CHOICE&&serviceClass in setOf(ClientPrimaryWorkerService::class.java,ClientPrimaryValidationWorkerService::class.java)){"BS_NATIVE_WORKER_ROLE"}
             ClientPrimaryWorkerWire.processSuffix(serviceClass)
+            // Dedicated probe slots are owned exclusively by :probe. The shared
+            // :primaryProbe component still needs its cross-process file lease.
+            require(serviceClass !in ClientPrimaryWorkerWire.steerProbeWorkers ||
+                choiceId == "steer" && platform != null && expectedApkSha256 != null &&
+                android.app.Application.getProcessName() == app.packageName + ":probe") { "STEER_PROBE_WORKER_ROLE" }
             require(!ClientPrimaryWorkerWire.isRouteWorker(serviceClass)||
                 (platform!=null&&expectedApkSha256!=null&&((packet&&choiceId=="wg-awg")||(!packet&&choiceId=="steer")))) {"ROUTE_WORKER_ROLE"}
             val lease = EngineUpdateGate.acquireUsage(app) ?: throw IllegalStateException("PRIMARY_CORE_UPDATE_BUSY")

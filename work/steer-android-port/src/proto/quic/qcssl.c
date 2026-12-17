@@ -1,5 +1,9 @@
 /* TLS 1.3 для QUIC поверх wolfSSL — см. qcssl.h (зачем отдельный файл и почему void *). */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -22,11 +26,23 @@
 static unsigned char *read_file(const char *path, size_t *n) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    unsigned char *buf = malloc(QCSSL_ROOTS_MAX + 1);
+    /* У обычного файла известен размер. Лишний байт обнаружит рост
+     * между fstat и чтением. Для потока действует прежний потолок. */
+    struct stat st;
+    size_t size = QCSSL_ROOTS_MAX;
+    int known = !fstat(fileno(f), &st) && S_ISREG(st.st_mode) && st.st_size > 0;
+    if (known) {
+        if (st.st_size > QCSSL_ROOTS_MAX) { fclose(f); return NULL; }
+        size = (size_t)st.st_size;
+    }
+    unsigned char *buf = malloc(size + 1);
     if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, QCSSL_ROOTS_MAX + 1, f);
-    fclose(f);
-    if (got == 0 || got > QCSSL_ROOTS_MAX) { free(buf); return NULL; }
+    size_t got = fread(buf, 1, size + 1, f);
+    int failed = ferror(f);
+    if (fclose(f) || failed || !got || got > size || (known && got != size)) {
+        free(buf);
+        return NULL;
+    }
     *n = got;
     return buf;
 }
@@ -152,6 +168,24 @@ int qcssl_peer_sha256(void *ssl, uint8_t out[32]) {
     if (der && len > 0 && wc_Sha256Hash(der, (word32)len, out) == 0) rc = 0;
     wolfSSL_X509_free(x);
     return rc;
+}
+
+int qcssl_peer_der(void *ssl, uint8_t *out, size_t cap) {
+    WOLFSSL_X509 *x = wolfSSL_get_peer_certificate(ssl);
+    if (!x) return -1;
+    int len = 0;
+    const unsigned char *der = wolfSSL_X509_get_der(x, &len);
+    int rc = -1;
+    if (der && len > 0 && (size_t)len <= cap) { memcpy(out, der, (size_t)len); rc = len; }
+    wolfSSL_X509_free(x);
+    return rc;
+}
+
+int qcssl_ctx_client_cert(void *ctx, const uint8_t *cert, size_t cert_n, const uint8_t *key, size_t key_n) {
+    if (wolfSSL_CTX_use_certificate_buffer(ctx, cert, (long)cert_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS ||
+        wolfSSL_CTX_use_PrivateKey_buffer(ctx, key, (long)key_n, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
+        return -1;
+    return 0;
 }
 
 void qcssl_free(void *ssl) {

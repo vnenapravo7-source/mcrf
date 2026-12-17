@@ -18,8 +18,7 @@
 struct http_sess {
     uint8_t established;
     uint16_t pend_off, pend_n;   /* байты цели, пришедшие вместе с ответом 200 (pend) */
-    uint32_t dst; uint16_t dport;
-    unsigned char dst6[16];int ipv6;
+    uint8_t dst[16]; uint8_t v6; uint16_t dport;
     struct transport t;
     unsigned char pend[HT_RESP_MAX];
 };
@@ -27,7 +26,7 @@ struct http_sess {
 static const char *ht_peer(const void *ctx) { return ((const struct px_node *)ctx)->vn.host; }
 static void ht_describe(const void *ctx, char *out, size_t n) {
     const struct px_node *nd = ctx;
-    snprintf(out, n, "%s (%s:%u http/%s)", nd->name, nd->vn.host, nd->vn.port, nd->vn.security);
+    snprintf(out, n, "%s (%s:%u http/%s)", nd->name, vless_host_fmt(nd->vn.host).s, nd->vn.port, nd->vn.security);
 }
 
 static void ht_clear(void *sess) {
@@ -47,8 +46,8 @@ static int ht_flow_open(const void *ctx, void *sess, const struct flow_key *k, i
                     ((const struct px_node *)ctx)->name); }
         return -1;
     }
-    s->dst = k->dst;
-    s->ipv6=flow_is6(k);memcpy(s->dst6,k->dst6,16);
+    s->v6 = k->v6;
+    memcpy(s->dst, flow_dst_bytes(k), flow_alen(k));
     s->dport = k->dport;
     return 0;
 }
@@ -71,18 +70,19 @@ static size_t b64enc(const unsigned char *in, size_t n, char *out) {
 
 /* Рукопожатие CONNECT: собрать запрос, прочитать ответ до конца заголовков, проверить «200». */
 static int http_connect(const struct px_node *n, struct http_sess *s, int timeout_s) {
-    char ip[INET6_ADDRSTRLEN+2];
-    struct in_addr a = { .s_addr = s->dst };
-    if(s->ipv6){
-        char numeric[INET6_ADDRSTRLEN];
-        if(!inet_ntop(AF_INET6,s->dst6,numeric,sizeof(numeric)))return PX_EPROTO;
-        snprintf(ip,sizeof(ip),"[%s]",numeric);
-    }else if(!inet_ntop(AF_INET,&a,ip,sizeof(ip)))return PX_EPROTO;
+    char ip[INET6_ADDRSTRLEN + 2];
+    if (s->v6) {                         /* у IPv6 в CONNECT и Host адрес — в скобках (RFC 9110, 7.2) */
+        ip[0] = '[';
+        inet_ntop(AF_INET6, s->dst, ip + 1, sizeof ip - 2);
+        strcat(ip, "]");
+    } else {
+        inet_ntop(AF_INET, s->dst, ip, sizeof ip);
+    }
     /* Буфер — под самые длинные имя и пароль узла: строка CONNECT (до 70 знаков), Basic от
      * «имя:пароль» (до 4/3 от PX_USER_MAX + PX_PASS_MAX) и обрамление. Прежние 512 не вмещали
      * длинный Basic, а длина снова прибавлялась к rl — следующий snprintf писал за буфер. */
     char cred[PX_USER_MAX + PX_PASS_MAX + 2], b64[((PX_USER_MAX + PX_PASS_MAX + 2) * 4) / 3 + 8];
-    char req[256 + sizeof b64];
+    char req[192 + sizeof b64];
     b64[0] = '\0';
     if (n->user[0]) {
         int cl = snprintf(cred, sizeof cred, "%s:%s", n->user, n->pass);
@@ -95,7 +95,7 @@ static int http_connect(const struct px_node *n, struct http_sess *s, int timeou
     if (transport_write(&s->t, (const unsigned char *)req, (size_t)rl)) return TR_EIO;
 
     char resp[HT_RESP_MAX];
-    size_t rn = 0;
+    size_t rn = 0, hl = 0;
     int64_t deadline_ms;
     { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
       deadline_ms = (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000 + (int64_t)(timeout_s > 0 ? timeout_s : 8) * 1000; }
@@ -106,7 +106,25 @@ static int http_connect(const struct px_node *n, struct http_sess *s, int timeou
         if (got) {
             rn += got;
             resp[rn] = '\0';
-            if (strstr(resp, "\r\n\r\n")) break;
+            /* У CONNECT любой 2xx открывает туннель. Промежуточные ответы
+             * вместе с конечным должны поместиться в тот же буфер. */
+            char *end;
+            while ((end = strstr(resp + hl, "\r\n\r\n")) != NULL) {
+                const char *line = resp + hl;
+                if (end - line < 12 || memcmp(line, "HTTP/1.", 7) ||
+                    (line[7] != '0' && line[7] != '1') || line[8] != ' ' ||
+                    line[9] < '1' || line[9] > '5' || line[10] < '0' || line[10] > '9' ||
+                    line[11] < '0' || line[11] > '9' ||
+                    (line[12] != ' ' && !(line[12] == '\r' && line[13] == '\n'))) return PX_EPROTO;
+                hl = (size_t)(end - resp) + 4;
+                if (line[9] == '1' && memcmp(line + 9, "101", 3)) continue;
+                if (line[9] != '2') return PX_EADDR;
+                /* Цель могла заговорить первой, например SSH или SMTP. */
+                s->pend_off = 0;
+                s->pend_n = (uint16_t)(rn - hl);
+                memcpy(s->pend, resp + hl, rn - hl);
+                return 0;
+            }
             if (rn >= sizeof resp - 1) return PX_EPROTO;
             continue;
         }
@@ -115,17 +133,7 @@ static int http_connect(const struct px_node *n, struct http_sess *s, int timeou
         struct pollfd pw = { .fd = transport_fd(&s->t), .events = POLLIN };
         poll(&pw, 1, 200);
     }
-    /* «HTTP/1.1 200 …» */
-    if (strncmp(resp, "HTTP/1.", 7) != 0) return PX_EPROTO;
-    const char *sp = strchr(resp, ' ');
-    if (!sp || sp[1] != '2' || sp[2] != '0' || sp[3] != '0') return PX_EADDR;
-    /* Что пришло за пустой строкой — уже поток цели (сервер, который говорит первым: SSH, SMTP);
-     * его отдаёт первое чтение (ht_read), а не выбрасывает рукопожатие. */
-    size_t hl = (size_t)(strstr(resp, "\r\n\r\n") - resp) + 4;
-    s->pend_off = 0;
-    s->pend_n = (uint16_t)(rn - hl);
-    memcpy(s->pend, resp + hl, rn - hl);
-    return 0;
+
 }
 
 static int ht_connect(const void *ctx, void *sess, int timeout_s) {
@@ -179,9 +187,23 @@ static int ht_deliver(const void *ctx, void *sess, int udp, const unsigned char 
     return got ? emit(arg, rx, got) : 0;
 }
 
-static int ht_proxy_ready(const void *sess){return ((const struct http_sess *)sess)->established!=0;}
+/* Место у узла: у голого транспорта предела нет, пока очередь живой записи не набралась (обратное давление, I-534). */
+static long ht_room(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_room(&((struct http_sess *)sess)->t);
+}
+/* Живая запись (dialer_ops.live, out_pending, out_flush; I-534). */
+static void ht_live(void *sess) { transport_live(&((struct http_sess *)sess)->t); }
+static size_t ht_out_pending(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_out_pending(&((struct http_sess *)sess)->t);
+}
+static int ht_out_flush(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_out_flush(&((struct http_sess *)sess)->t);
+}
+
 const struct dialer_ops proxy_http_dialer = {
-    .proxy_ready=ht_proxy_ready,
     .name = "http",
     .caps = 0,
     .sess_size = sizeof(struct http_sess),
@@ -190,4 +212,5 @@ const struct dialer_ops proxy_http_dialer = {
     .fd = ht_fd, .has_data = ht_has_data,
     .flow_open = ht_flow_open, .send = ht_send, .dgram_frame = ht_dgram_frame,
     .read = ht_read, .deliver = ht_deliver,
+    .room = ht_room, .live = ht_live, .out_pending = ht_out_pending, .out_flush = ht_out_flush,
 };

@@ -20,7 +20,8 @@ internal data class SteerProbeSpec(val url:String,val targetIp:String,val timeou
     }
     fun json()=JSONObject().put("schema",1).put("url",url).put("targetIp",targetIp).put("timeoutMs",timeoutMs)
     companion object {
-        const val CAPABILITY="native_https_204_fresh_worker_v1"
+        const val LEGACY_CAPABILITY="native_https_204_fresh_worker_v1"
+        const val CAPABILITY="native_https_204_parallel_fresh_worker_v1"
         fun requestSha(profile:String,spec:String,dial:String):String {
             val digest=java.security.MessageDigest.getInstance("SHA-256")
             for(value in listOf(profile,spec,dial)) {

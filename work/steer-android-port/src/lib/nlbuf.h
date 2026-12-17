@@ -24,6 +24,30 @@
 #include <string.h>
 #include <arpa/inet.h>
 #include <linux/netlink.h>
+#include <errno.h>
+#include <sys/socket.h>
+
+/* Датаграмма netlink неделима. После сигнала повторяем сам вызов, после усечения
+ * отвергаем всю часть дампа, даже если в неё вошло несколько полных записей. */
+static inline int nl_send_kernel(int fd, const void *buf, size_t len) {
+    struct sockaddr_nl to = { .nl_family = AF_NETLINK };
+    ssize_t n;
+    do {
+        n = sendto(fd, buf, len, 0, (struct sockaddr *)&to, sizeof(to));
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return -1;
+    if ((size_t)n != len) { errno = EMSGSIZE; return -1; }
+    return 0;
+}
+
+static inline ssize_t nl_recv_packet(int fd, void *buf, size_t cap) {
+    ssize_t n;
+    do {
+        n = recv(fd, buf, cap, MSG_TRUNC);
+    } while (n < 0 && errno == EINTR);
+    if (n > 0 && (size_t)n > cap) { errno = EMSGSIZE; return -1; }
+    return n;
+}
 
 /* NLA_F_NESTED, NLA_HDRLEN, NLA_ALIGN come from <linux/netlink.h>. */
 struct nlbuf {
@@ -42,7 +66,7 @@ static inline struct nlattr *nlbuf_reserve(struct nlbuf *b, uint16_t type, size_
     /* Длина атрибута — 16 бит: полезная нагрузка больше 65531 байта не выражается вовсе, и
      * усечение дало бы атрибут, который ядро читает короче, а хвост — как следующие
      * атрибуты. Такой атрибут не пишется, как и не влезший в буфер. */
-    if (NLA_HDRLEN + pay_len > 0xffff || (size_t)(b->end - b->p) < aligned) {
+    if (pay_len > UINT16_MAX - NLA_HDRLEN || (size_t)(b->end - b->p) < aligned) {
         b->overflow = 1;
         return NULL;
     }
@@ -119,6 +143,17 @@ static inline void nlbuf_end_nested(struct nlbuf *b, struct nlattr *outer) {
     size_t len = (size_t)(b->p - (uint8_t *)outer);
     if (len > 0xffff) { b->overflow = 1; return; }
     outer->nla_len = (uint16_t)len;
+}
+
+/* Код конца дампа. NLMSG_DONE несёт int: 0 — дамп пройден, -errno — оборван (ядро не смогло
+ * отдать очередную часть: нехватка памяти, ENOBUFS, отказ обработчика дампа). Читать DONE как
+ * «успех» значило бы принять обрезанный дамп за полный: сверка решила бы, что правила или
+ * маршрута нет, и полезла бы «чинить» то, что стоит. Короткий DONE (без кода) — успех. */
+static inline int nl_done_errno(const struct nlmsghdr *h) {
+    if (h->nlmsg_len < NLMSG_LENGTH(sizeof(int))) return 0;
+    int e;
+    memcpy(&e, NLMSG_DATA(h), sizeof(e));
+    return e < 0 ? -e : 0;
 }
 
 #endif

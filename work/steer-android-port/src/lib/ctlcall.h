@@ -25,6 +25,7 @@ struct ctlcall_str { char *p; size_t n; };
 struct ctlcall_resp {
     int has_code, code;
     struct ctlcall_str out, err, error, message, spec_path, state_dir;
+    struct ctlcall_str ecode, args;    /* слово отказа подкоманды (docs/errors.md) и объект подстановок как текст JSON */
     int truncated, enabled, applied;   /* -1 — поля нет (truncated — 0) */
 };
 
@@ -37,8 +38,12 @@ int ctlcall_open(int timeout_s);
 /* Один запрос — один ответ: строка JSON до '\n' (malloc; без '\n'). NULL — соединения нет или
  * ответ не пришёл за срок. */
 char *ctlcall_roundtrip(const char *line, const char *body, size_t body_n, int timeout_s);
+/* sent становится ненулевым после отправки хотя бы одного байта запроса. */
+char *ctlcall_roundtrip_sent(const char *line, const char *body, size_t body_n,
+                            int timeout_s, int *sent);
 
-/* Разобрать ответ. 0 — разобран. */
+/* Разобрать ответ. 0 — разобран; при ошибке частичные поля уже освобождены.
+ * После любого результата ctlcall_resp_free безопасен. */
 int ctlcall_parse(const char *s, struct ctlcall_resp *r);
 void ctlcall_resp_free(struct ctlcall_resp *r);
 

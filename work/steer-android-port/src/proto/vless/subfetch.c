@@ -28,14 +28,14 @@
  * ссылается. Это учёт настройки управляющего слоя, а не работа с подпиской: движку про uci
  * знать нечего, и он про него ничего и не знает.
  *
- * ПОЧЕМУ БАЙТЫ ВСЁ ЕЩЁ ТАСКАЕТ СИСТЕМНЫЙ КАЧАЛЬЩИК (curl или uclient-fetch), а не движок
- * сам. Подписка живёт на https, а у нас нет клиента https общего назначения: свой стек TLS
- * 1.3 (tls13.c) написан под Reality и узлы VLESS (с security=tls он проверяет цепочку, но HTTP
- * поверх него — только то, что нужно транспортам туннеля), а хранилище корней на роутере
- * ставит отдельный пакет ca-bundle. Качальщик эту работу уже делает и уже делал в оболочке.
- * (Прежний довод «X.509 в mbedtls выключен» устарел: цепочку теперь проверяет wolfSSL за
- * слоем src/lib/scrypto.h.) Поэтому байты по-прежнему таскает он, но ЗАПУСКАЕТ его
- * движок, без оболочки и без подстановки строк: аргументы уезжают массивом в execvp.
+ * БАЙТЫ ТАСКАЕТ HTTP-КЛИЕНТ libsteer (src/proto/tls/httpc.c), а не curl или uclient-fetch. Раньше
+ * подписку качал системный качальщик, который запускал движок (execvp), потому что своего клиента
+ * https общего назначения не было. Теперь он есть: тот же TLS 1.3 с проверкой цепочки до корней
+ * (ca-bundle на роутере, склейка каталога на телефоне), что у узлов и замеров. Цена внешнего
+ * качальщика была платой за три разных поведения: curl умел заголовки запроса и ответа, busybox wget —
+ * только запроса, uclient-fetch — ни того ни другого; поэтому были два прохода (с заголовками
+ * устройства и без) и «качать нечем». Теперь заголовки умеют оба направления всегда, cookie-проверка
+ * панели проходится в любой сборке, а «нет качальщика» перестало быть отказом.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -52,39 +52,19 @@
 #include "subfetch.h"
 #include "hwid.h"
 #include "jsonw.h"
-#include "run.h"
+#include "httpc.h"
+#include "gz.h"
 
 /* Уровень в журнале — как в остальных файлах движка. Метка подсистемы «sub»: всё здесь
  * пишется при работе с подпиской. */
 #define LOG_W "steer[warn] sub: "
-
-/* Швы для стенда. На роутере ветка `:-` не выбирается никогда: движок запускают из procd и
- * из объекта rpcd, а те дают чистое окружение. Тот же приём, что у STEER_TUN_STATS и
- * STEER_EXPLAIN_TRACE. */
-/* env_or переехал в src/tools/hwid.c вместе с идентификатором: там три шва стенда, здесь два, и
- * две копии одной трёхстрочной функции — это два места, где решается, что считать пустым
- * значением переменной окружения. Имя `env_or` оставлено локальным псевдонимом, чтобы не
- * переписывать вызовы, которых к нему больше, чем строк в нём самом. */
-#define env_or steer_env_or
-
-/* ---- идентификатор устройства и описание системы ------------------------------------
- *
- * ПЕРЕЕХАЛИ В src/tools/hwid.c. Здесь они завелись потому, что читатель был один — заголовок
- * `x-hwid` для панели подписки, а панель бывает только в расширенной сборке. Читателей
- * стало двое, и второй (телеметрия) обязан работать на роутере, где расширенной сборки нет.
- * Значение при переезде не изменилось ни на шаг — иначе каждый заведённый в панели роутер
- * стал бы новым устройством; это сторожит стенд hwidmatch, сверяя результат с `sha256sum`.
- *
- * Здесь остались только читатели: hwid() для заголовка и dev_os()/dev_model() для тех
- * заголовков, которыми панель описывает устройство человеку. */
 
 /* ---- разбор ответных заголовков ---------------------------------------------------- */
 
 /* Последнее значение заголовка с этим именем; регистр имени не важен.
  *
  * ПОСЛЕДНЕЕ, а не первое: за перенаправлением приезжает второй блок заголовков, и заголовки
- * подписки лежат именно в нём — в первом стоит только 30x и Location. Прежний код в
- * оболочке брал `tail -1` по той же причине.
+ * подписки лежат именно в нём — в первом стоит только 30x и Location.
  *
  * 0 — заголовка не было; `out` тогда не тронут. */
 static int hdr_get(const char *hdrs, const char *name, char *out, size_t n) {
@@ -133,6 +113,8 @@ static int ui_field(const char *val, const char *field, unsigned long long *out)
             if (acc > (ULLONG_MAX - digit) / 10) return 0;
             acc = acc * 10 + digit;
         }
+        while (d < p && (*d == ' ' || *d == '\t')) d++;
+        if (d != p) return 0;
         *out = acc;
         return 1;
     }
@@ -271,6 +253,29 @@ static int quota_read(const char *path, struct quota *q) {
     return q->have;
 }
 
+/* Имя не зависит от длины последнего компонента. Файл остаётся на
+ * той же файловой системе, создаётся с правами 0600 и принадлежит одному вызову. */
+static FILE *sub_temp(const char *path, char tmp[PATH_MAX]) {
+    const char *slash = strrchr(path, '/');
+    size_t dir = slash ? (size_t)(slash + 1 - path) : 0;
+    static const char name[] = ".steer.XXXXXX";
+    if (dir > PATH_MAX - sizeof name) return NULL;
+    memcpy(tmp, path, dir);
+    memcpy(tmp + dir, name, sizeof name);
+    int fd = mkstemp(tmp);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); }
+    return f;
+}
+
+static int sub_temp_path(const char *path, char tmp[PATH_MAX]) {
+    FILE *f = sub_temp(path, tmp);
+    if (!f) return -1;
+    if (fclose(f)) { unlink(tmp); return -1; }
+    return 0;
+}
+
 /* Число, которого может не быть: пустая строка вместо нуля — см. quota_read. */
 static void put_num(FILE *f, const char *key, int has, unsigned long long v) {
     if (has) fprintf(f, "%s=%llu\n", key, v);
@@ -327,6 +332,10 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
      * Период считается новым, когда сменился срок, или когда расход УМЕНЬШИЛСЯ (панель
      * обнулила счётчик), или когда сменился объём — то есть тариф. */
     long long now = (long long)time(NULL);
+    if (n.up > ULLONG_MAX - n.down) {
+        quota_read(path, out);
+        return 0;
+    }
     unsigned long long used = n.up + n.down;
     struct quota prev;
     long long at0 = now;
@@ -334,16 +343,15 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
     if (quota_read(path, &prev) && prev.has_at0 &&
         prev.n.has_exp == n.has_exp && prev.n.expire == n.expire &&
         prev.n.has_total == n.has_total && prev.n.total == n.total &&
-        used >= prev.n.up + prev.n.down) {
+        prev.n.up <= ULLONG_MAX - prev.n.down && used >= prev.n.up + prev.n.down) {
         at0 = prev.at0;
         used0 = prev.used0;
     }
 
-    char tmp[512];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    char tmp[PATH_MAX];
+    FILE *f = sub_temp(path, tmp);
     if (!f) {
-        fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", tmp);
+        fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", path);
         return 0;
     }
     put_num(f, "upload", n.has_up, n.up);
@@ -355,7 +363,8 @@ static int quota_save(const char *path, const char *hdrs, int keep, struct quota
     fprintf(f, "at=%lld\n", now);
     fprintf(f, "at0=%lld\n", at0);
     fprintf(f, "used0=%llu\n", used0);
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+    int bad = ferror(f);
+    if (fclose(f) != 0 || bad || rename(tmp, path) != 0) {
         unlink(tmp);
         fprintf(stderr, LOG_W "остаток трафика не записался: %s\n", path);
         return 0;
@@ -395,155 +404,158 @@ static void quota_json(const struct quota *q) {
 
 /* ---- скачивание ------------------------------------------------------------------- */
 
-/* Есть ли такая команда. Тем же обходом PATH, что делает `command -v`: различать «качальщика
- * нет» и «качальщик отказал» обязательно — первое означает «нечем послать заголовок», и об
- * этом человеку говорится отдельно. */
-static int have(const char *name) {
-    const char *path = env_or("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
-    for (const char *p = path; *p; ) {
-        const char *e = strchr(p, ':');
-        size_t l = e ? (size_t)(e - p) : strlen(p);
-        if (l) {
-            char full[512];
-            snprintf(full, sizeof full, "%.*s/%s", (int)l, p, name);
-            if (access(full, X_OK) == 0) return 1;
+/* Сроки прежние: подписка — минута на всё (curl --max-time 60), проба заголовков — двадцать секунд. */
+#define FETCH_TIMEOUT_MS 60000
+#define HEAD_TIMEOUT_MS  20000
+
+/* СВОЁ ИМЯ В User-Agent — то, которое ставит клиент (httpc.c: «steer/<версия>»), и это не вежливость.
+ *
+ * Панели и защита перед ними разбирают клиента по этой строке, и клиент по имени `curl` для них — не
+ * клиент. Снято на двух живых подписках: DDoS-Guard перед панелью отвечает `curl/…` и `Wget/…` кодом
+ * 200 с ПУСТЫМ телом (то есть отказ, который не выглядит отказом), а любому другому имени — той же
+ * ссылкой vless://, что и браузеру. Своё имя проходит: проверено `steer/1.5.0` — 282 байта и ссылка,
+ * `curl/8.5.0` — ноль байт.
+ *
+ * ЧУЖИМ КЛИЕНТОМ ПРИ ЭТОМ НЕ ПРЕДСТАВЛЯЕМСЯ (см. «повтор за другим форматом» ниже): назвать себя
+ * v2rayNG значило бы получать конфиг Xray в JSON вместо списка ссылок и вдобавок врать панели,
+ * которая считает устройства. Мы называем себя тем, что мы есть. Заголовок User-Agent отсюда в
+ * запрос не кладётся — иначе имя разошлось бы с клиентом. */
+
+/* GZIP, О КОТОРОМ НЕ ПРОСИЛИ.
+ *
+ * Мы не посылаем Accept-Encoding, и по HTTP это значит «тело как есть». Но панель бывает за
+ * nginx с `gzip_static always` или с прокси, которые сжимают всем подряд: снято на живой
+ * подписке (панель за nginx 1.24) — тело приходит gzip с `Content-Encoding: gzip`
+ * при любом запросе, и curl без --compressed кладёт в файл сжатые байты. Разбор видел в них
+ * ноль узлов, человек — «подписка пустая», хотя Happ и v2rayNG с той же ссылкой работают.
+ *
+ * Распаковываем по сигнатуре в самом файле, а не просим curl (--compressed): uclient-fetch и
+ * busybox wget распаковывать не умеют вовсе, а заголовка ответа у них нет, так что смотреть
+ * больше не на что. Подписка в gzip законной быть не может — base64, ссылки, JSON и YAML
+ * начинаются не с 1f 8b, — поэтому ложного срабатывания на настоящем теле нет.
+ *
+ * Сверяется всё, что даёт обёртка (RFC 1952): метод, длина и CRC-32 распакованного. Битый
+ * gzip — отказ, а не «что распаковалось»: половина подписки означала бы половину узлов. */
+/* Потолок распакованного — тот же VLESS_SUB_FILE_MAX: больше не прочтёт ни один разбор, а gzip-бомба
+ * в мегабайт прежде разворачивалась в гигабайт на флеше роутера, пока не кончится место. Распакованное
+ * сверх потолка — отказ, временный файл удаляется.
+ *
+ * 0 — файл не gzip или распакован на месте; -1 — gzip испорчен или не записался; -2 — распакованное
+ * больше потолка. */
+static int gunzip_inplace(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char sig[3];
+    size_t got = fread(sig, 1, sizeof sig, f);
+    if (got < 3 || sig[0] != 0x1f || sig[1] != 0x8b) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz < 18 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    unsigned char *z = malloc((size_t)sz);
+    if (!z) { fclose(f); return -1; }
+    size_t n = fread(z, 1, (size_t)sz, f);
+    fclose(f);
+    struct gz *g = n == (size_t)sz ? gz_open(z, n) : NULL;
+    unsigned char *buf = g ? malloc(16384) : NULL;
+    char out[PATH_MAX];
+    FILE *o = buf ? sub_temp(path, out) : NULL;
+    int ok = 0, big = 0;
+    if (o) {
+        long k;
+        size_t total = 0;
+        ok = 1;
+        /* gz_read сверяет метод, длину и CRC-32 и на конце отвечает 0, а на любом изъяне — -1. */
+        while ((k = gz_read(g, buf, 16384)) > 0) {
+            total += (size_t)k;
+            if (total > VLESS_SUB_FILE_MAX) { ok = 0; big = 1; break; }
+            if (fwrite(buf, 1, (size_t)k, o) != (size_t)k) { ok = 0; break; }
         }
-        if (!e) break;
-        p = e + 1;
+        if (k < 0) ok = 0;
+        if (fclose(o) != 0) ok = 0;
+        if (ok && rename(out, path) != 0) ok = 0;
+        if (!ok) unlink(out);
+    }
+    free(buf);
+    if (g) gz_close(g);
+    free(z);
+    if (big) {
+        fprintf(stderr, LOG_W "подписка после распаковки больше %zu МиБ: %s\n", VLESS_SUB_FILE_MAX >> 20, path);
+        return -2;
+    }
+    if (!ok) {
+        fprintf(stderr, LOG_W "панель прислала испорченный gzip: %s\n", path);
+        return -1;
     }
     return 0;
 }
 
-#define FETCH_TIMEOUT "60"
-#define HEAD_TIMEOUT  "20"
-
-/* СВОЁ ИМЯ В User-Agent, и это не вежливость.
- *
- * Панели и защита перед ними разбирают клиента по этой строке, и клиент по имени `curl`
- * для них — не клиент. Снято на двух живых подписках: DDoS-Guard перед панелью отвечает
- * `curl/…` и `Wget/…` кодом 200 с ПУСТЫМ телом (то есть отказ, который не выглядит
- * отказом), а любому другому имени — той же ссылкой vless://, что и браузеру. Своё имя
- * проходит: проверено `steer/1.5.0` — 282 байта и ссылка, `curl/8.5.0` — ноль байт.
- *
- * ЧУЖИМ КЛИЕНТОМ ПРИ ЭТОМ НЕ ПРЕДСТАВЛЯЕМСЯ (см. «повтор за другим форматом» ниже): назвать
- * себя v2rayNG значило бы получать конфиг Xray в JSON вместо списка ссылок и вдобавок врать
- * панели, которая считает устройства. Мы называем себя тем, что мы есть.
- *
- * Версия в строке — чтобы у поддержки панели был адрес вопроса, если ответ вдруг зависит от
- * неё. Умолчание нужно только сборке без -DSTEER_VERSION (стенды). */
-#ifndef STEER_VERSION
-#define STEER_VERSION "dev"
-#endif
-#define SUB_UA "steer/" STEER_VERSION
-
 /* Один заход к панели.
  *
- * body — куда тело (NULL при HEAD); hdr_path — куда заголовки ответа (NULL — они не нужны
- * или качальщик их не умеет). *hwid_sent — ушёл ли идентификатор устройства.
+ * body — куда тело (NULL при HEAD); headers — заголовки успешного ответа, освобождает вызывающий. *hwid_sent —
+ * ушёл ли идентификатор устройства.
  *
- * Заголовки умеют посылать curl и busybox wget; uclient-fetch, которым `wget` на OpenWrt
- * бывает по факту, не умеет вовсе. Поэтому попытка с заголовками, а при отказе — попытка
- * без них, и об этом ГОВОРИТСЯ: подписка, скачанная без HWID, может оказаться заглушкой.
+ * Сначала с заголовками устройства, а при отказе — без них, и об этом ГОВОРИТСЯ: подписка, скачанная
+ * без HWID, может оказаться заглушкой. Отказ — сбой клиента или статус >= 400 (как `curl -f`).
+ * Повтор без заголовков остался от времён, когда их умели не все качальщики, но и теперь он нужен: панель
+ * может ответить отказом именно на них (лишний заголовок режет защита), а подписка без них лучше никакой.
  *
- * ЗАГОЛОВКИ ОТВЕТА читает только curl (-D): у busybox wget их дампить нечем. Тогда ни
- * названия подписки, ни остатка трафика мы не узнаём — и это честно отличается от «панель
- * промолчала» (см. quota_save и его `keep`). */
-static int http_get(const char *url, const char *body, const char *hdr_path,
-                    const char *id, int head, int *hwid_sent) {
+ * Заголовки уже разобраны HTTP-клиентом. Передаём его буфер без копии и записи на флеш.
+ *
+ * Заголовки устройства уходят только самой панели (origin_headers): переадресация на другой хост
+ * (CDN, чужой сервер по Location) идентификатор устройства и модель не получает.
+ *
+ * Тело — не больше VLESS_SUB_FILE_MAX и до, и после распаковки (см. gunzip_inplace): больше не
+ * прочтёт ни один разбор подписки. Такой отказ повтором без заголовков не лечится — сразу -2, а в
+ * big (если не NULL) — причина для ответа. 1 — скачано, 0 — нет. */
+static int sub_get(const char *url, const char *body, char **headers,
+                   const char *id, int head, int *hwid_sent, char *big, size_t big_n) {
     char os[80], model[80];
     steer_dev_os(os, sizeof os);
     steer_dev_model(model, sizeof model);
-    char h_id[128], h_os[128], h_ver[128], h_model[128];
-    snprintf(h_id, sizeof h_id, "x-hwid: %s", id ? id : "");
-    snprintf(h_os, sizeof h_os, "x-device-os: %s", os);
-    snprintf(h_ver, sizeof h_ver, "x-ver-os: %s", os);
-    snprintf(h_model, sizeof h_model, "x-device-model: %s", model);
+    char hdrs[512];
+    snprintf(hdrs, sizeof hdrs, "x-hwid: %s\r\nx-device-os: %s\r\nx-ver-os: %s\r\nx-device-model: %s\r\n",
+             id ? id : "", os, os, model);
 
     *hwid_sent = 0;
     /* Два прохода: первый с заголовками устройства, второй без. При пустом id первый
      * пропускается — посылать «x-hwid: » значило бы назвать себя пустым именем. */
     for (int with_id = (id && *id) ? 1 : 0; ; with_id--) {
-        const char *a[32];
-        int i = 0;
-        if (have("curl")) {
-            a[i++] = "curl";
-            a[i++] = head ? "-fsSI" : "-fsSL";
-            a[i++] = "--max-time"; a[i++] = head ? HEAD_TIMEOUT : FETCH_TIMEOUT;
-            a[i++] = "-A"; a[i++] = SUB_UA;
-            /* COOKIE-ДВИЖОК В ПАМЯТИ (`-b ""` включает его, ничего не читая с диска).
-             *
-             * Панель бывает за проверкой, которая отвечает 302 НА ТОТ ЖЕ адрес и ставит
-             * cookie: клиент, который её вернёт, получает подписку, остальные ходят по
-             * кругу. Без движка curl шёл по этому кругу до предела редиректов и падал с
-             * кодом 47 — а человек читал «подписка не скачалась» (снято на живой подписке:
-             * с `-b ""` тот же адрес отдаёт 2400 байт с первого раза).
-             *
-             * В памяти, а не файлом: cookie этой проверки живёт минуты и нужна ровно на
-             * время редиректа. Файл на overlay означал бы запись во флеш на каждое
-             * обновление подписки ради значения, которое к следующему разу протухнет.
-             *
-             * Предел редиректов сбит с 50 (умолчание curl) до 10: круг, из которого cookie
-             * не выводит, должен кончаться отказом за секунды, а не за минуту. */
-            a[i++] = "-b"; a[i++] = "";
-            a[i++] = "--max-redirs"; a[i++] = "10";
-            if (hdr_path) { a[i++] = "-D"; a[i++] = hdr_path; }
-            a[i++] = "-o"; a[i++] = body ? body : "/dev/null";
-            if (with_id) {
-                a[i++] = "-H"; a[i++] = h_id;
-                a[i++] = "-H"; a[i++] = h_os;
-                a[i++] = "-H"; a[i++] = h_ver;
-                a[i++] = "-H"; a[i++] = h_model;
+        struct http_req q = {
+            .url = url,
+            .method = head ? "HEAD" : "GET",
+            .origin_headers = with_id ? hdrs : NULL,
+            .dest_path = head ? NULL : body,
+            .total_ms = head ? HEAD_TIMEOUT_MS : FETCH_TIMEOUT_MS,
+            .max_body = VLESS_SUB_FILE_MAX,
+        };
+        struct http_resp r;
+        char why[200];
+        int rc = http_get(&q, &r, why, sizeof why);
+        int ok = rc == 0 && r.status >= 200 && r.status < 300;
+        if (ok) {
+            int gz = body ? gunzip_inplace(body) : 0;
+            if (!gz) {
+                *headers = r.headers;
+                r.headers = NULL;
             }
-        } else if (!head && have("wget")) {
-            /* busybox wget: заголовки посылать умеет, дампить ответные — нет. HEAD у него
-             * тоже нет, поэтому проба заголовков сюда не приходит вовсе. */
-            a[i++] = "wget";
-            a[i++] = "-q";
-            a[i++] = "-U"; a[i++] = SUB_UA;
-            a[i++] = "-O"; a[i++] = body ? body : "/dev/null";
-            a[i++] = "--timeout=" FETCH_TIMEOUT;
-            if (with_id) {
-                a[i++] = "--header"; a[i++] = h_id;
-                a[i++] = "--header"; a[i++] = h_os;
-                a[i++] = "--header"; a[i++] = h_ver;
-                a[i++] = "--header"; a[i++] = h_model;
+            http_resp_free(&r);
+            if (gz == -2) {
+                if (big && big_n) snprintf(big, big_n, "подписка после распаковки больше %zu МиБ", VLESS_SUB_FILE_MAX >> 20);
+                unlink(body);
+                return -2;
             }
-        } else if (!head && have("uclient-fetch")) {
-            if (with_id) continue;   /* заголовков не умеет — сразу второй проход */
-            a[i++] = "uclient-fetch";
-            a[i++] = "-q";
-            /* `-U` понимают и busybox wget, и uclient-fetch (проверено на роутере). Cookie
-             * не умеет ни тот, ни другой: подписка за cookie-проверкой достанется только
-             * там, где есть curl. */
-            a[i++] = "-U"; a[i++] = SUB_UA;
-            a[i++] = "-T"; a[i++] = FETCH_TIMEOUT;
-            a[i++] = "-O"; a[i++] = body ? body : "/dev/null";
-        } else {
-            return 0;   /* качать нечем */
-        }
-        a[i++] = url;
-        a[i] = NULL;
-        if (run_quiet(a) == 0) {
+            if (gz != 0) return 0;
             *hwid_sent = with_id;
             return 1;
         }
+        if (body) unlink(body);
+        http_resp_free(&r);
+        if (rc == HTTPC_EBIG) {
+            if (big && big_n) snprintf(big, big_n, "подписка больше %zu МиБ", VLESS_SUB_FILE_MAX >> 20);
+            return -2;
+        }
         if (!with_id) return 0;
     }
-}
-
-/* Заголовки ответа в память, без '\r'. Пустая строка, если файла нет: разница между «нет
- * заголовков» и «в заголовках ничего нет» здесь не нужна — оба означают «панель ничего не
- * сказала». */
-static void hdrs_load(const char *path, char *out, size_t n) {
-    out[0] = 0;
-    if (!path) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    size_t got = fread(out, 1, n - 1, f);
-    fclose(f);
-    size_t o = 0;
-    for (size_t i = 0; i < got; i++) if (out[i] != '\r') out[o++] = out[i];
-    out[o] = 0;
 }
 
 /* ---- сколько в файле ПРИГОДНЫХ узлов ----------------------------------------------
@@ -589,6 +601,19 @@ static void info_for(const char *out_path, char *buf, size_t n) {
 
 /* ---- sub-fetch -------------------------------------------------------------------- */
 
+/* rename и unlink действуют на имя в каталоге. Сравнение самих файлов
+ * не годится при первой загрузке, когда обоих ещё нет. */
+static int same_entry(const char *a, const char *b) {
+    const char *x = strrchr(a, '/'), *y = strrchr(b, '/');
+    if (strcmp(x ? x + 1 : a, y ? y + 1 : b)) return 0;
+    char dir[PATH_MAX];
+    struct stat one, two;
+    if (x) { size_t n = (size_t)(x + 1 - a); memcpy(dir, a, n); dir[n] = 0; }
+    if (stat(x ? dir : ".", &one)) return 0;
+    if (y) { size_t n = (size_t)(y + 1 - b); memcpy(dir, b, n); dir[n] = 0; }
+    return !stat(y ? dir : ".", &two) && one.st_dev == two.st_dev && one.st_ino == two.st_ino;
+}
+
 int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) {
     if (!url_ok(url)) {
         fprintf(stderr, "steer: нужна ссылка на подписку (http:// или https://)\n");
@@ -598,22 +623,30 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
         fprintf(stderr, "steer: не сказано, куда положить подписку (--out)\n");
         return 2;
     }
-    char info[512];
+    char info[PATH_MAX];
+    if (strlen(out_path) > sizeof info - sizeof ".userinfo" ||
+        (info_path && (strlen(info_path) >= sizeof info || same_entry(info_path, out_path)))) {
+        printf("{\"ok\":false,\"error\":\"неверный путь подписки или остатка трафика\"}\n");
+        return 1;
+    }
     if (info_path && *info_path) snprintf(info, sizeof info, "%s", info_path);
     else info_for(out_path, info, sizeof info);
 
     char id[64] = "";
     int have_id = steer_hwid(id, sizeof id);
-
-    char tmp[512], hdrp[512];
-    snprintf(tmp, sizeof tmp, "%s.tmp", out_path);
-    snprintf(hdrp, sizeof hdrp, "%s.hdr", out_path);
-    unlink(tmp); unlink(hdrp);
-
+    char tmp[PATH_MAX];
+    char *hdrs = NULL, *jurl = NULL;
     int sent = 0;
-    if (!http_get(url, tmp, hdrp, have_id ? id : NULL, 0, &sent)) {
-        unlink(tmp); unlink(hdrp);
-        printf("{\"ok\":false,\"error\":\"подписка не скачалась\",\"url\":");
+    char big[120] = "";
+    if (sub_temp_path(out_path, tmp)) {
+        printf("{\"ok\":false,\"error\":\"подписка не записалась — кончилось место?\"}\n");
+        return 1;
+    }
+    if (sub_get(url, tmp, &hdrs, have_id ? id : NULL, 0, &sent, big, sizeof big) != 1) {
+        unlink(tmp);
+        printf("{\"ok\":false,\"error\":");
+        jsonw_str(stdout, big[0] ? big : "подписка не скачалась");
+        printf(",\"url\":");
         jsonw_str(stdout, url);
         printf(",\"hwid\":");
         jsonw_str(stdout, have_id ? id : "");
@@ -621,15 +654,12 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
         return 1;
     }
     if (file_bytes(tmp) <= 0) {
-        unlink(tmp); unlink(hdrp);
+        unlink(tmp); free(hdrs); free(jurl);
         printf("{\"ok\":false,\"error\":\"панель отдала пустой ответ\",\"url\":");
         jsonw_str(stdout, url);
         printf("}\n");
         return 1;
     }
-
-    static char hdrs[16384];
-    hdrs_load(hdrp, hdrs, sizeof hdrs);
 
     struct vless_sub_stats st;
     size_t usable = usable_nodes(tmp, &st);
@@ -653,35 +683,60 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * протоколы»: подписка, в которой рядом с vless лежат hy2 и ss, законна и трогать её
      * незачем. */
     const char *eff = url;
-    char jurl[1024];
-    if (!usable) {
-        size_t l = strlen(url);
-        int already = (l >= 5 && !strcmp(url + l - 5, "/json")) ||
-                      (l >= 6 && !strcmp(url + l - 6, "/json/"));
-        if (!already) {
-            snprintf(jurl, sizeof jurl, "%.*s/json",
-                     (int)(l && url[l - 1] == '/' ? l - 1 : l), url);
-            char tmp2[512], hdr2[512];
-            snprintf(tmp2, sizeof tmp2, "%s.json.tmp", out_path);
-            snprintf(hdr2, sizeof hdr2, "%s.json.hdr", out_path);
+    if (!usable && !st.hy2) {
+        size_t l = strcspn(url, "?#");
+        size_t end = l && url[l - 1] == '/' ? l - 1 : l;
+        char *candidate;
+        if (!(end >= 5 && !memcmp(url + end - 5, "/json", 5)) && end <= INT_MAX &&
+            asprintf(&candidate, "%.*s/json%s", (int)end, url, url + l) >= 0) {
+            jurl = candidate;
+            char tmp2[PATH_MAX], *hdr2 = NULL;
             int sent2 = 0;
-            if (http_get(jurl, tmp2, hdr2, have_id ? id : NULL, 0, &sent2)) {
-                struct vless_sub_stats st2;
-                size_t u2 = usable_nodes(tmp2, &st2);
-                if (u2 > 0) {
-                    /* Помогло — дальше работаем с этим ответом целиком: и файл, и его
-                     * заголовки, и ссылка, по которой обновлять в следующий раз. */
-                    rename(tmp2, tmp);
-                    rename(hdr2, hdrp);
-                    hdrs_load(hdrp, hdrs, sizeof hdrs);
-                    usable = u2;
-                    st = st2;
-                    sent = sent2;
-                    eff = jurl;
+            if (!sub_temp_path(out_path, tmp2)) {
+                if (sub_get(jurl, tmp2, &hdr2, have_id ? id : NULL, 0, &sent2, NULL, 0) == 1) {
+                    struct vless_sub_stats st2;
+                    size_t u2 = usable_nodes(tmp2, &st2);
+                    if (u2 || st2.hy2) {
+                        /* Публикуем ровно проверенный файл, с его заголовками. */
+                        unlink(tmp);
+                        strcpy(tmp, tmp2);
+                        free(hdrs);
+                        hdrs = hdr2;
+                        usable = u2;
+                        st = st2;
+                        sent = sent2;
+                        eff = jurl;
+                    }
                 }
+                if (eff != jurl) { unlink(tmp2); free(hdr2); }
             }
-            unlink(tmp2); unlink(hdr2);
         }
+    }
+
+    /* ОТВЕТ БЕЗ УЗЛОВ НЕ ЗАМЕНЯЕТ ПОДПИСКУ. Ответ 200 с заглушкой, страницей HTML, обрезанным телом
+     * или пустым JSON — и после повтора за /json ни одного пригодного узла VLESS и ни одной ссылки
+     * других протоколов (их считает foreign: hysteria2, trojan, ss… читают свои модули, и годность
+     * их здесь не решается). Прежде такой ответ ложился поверх рабочего файла, и туннель при
+     * следующем подъёме оставался без узлов. Теперь прежний файл не трогается, ответ — отказ с
+     * причиной. */
+    if (!usable && !st.foreign) {
+        unlink(tmp); free(hdrs); free(jurl);
+        char why[512];
+        if (st.skipped) {
+            /* Файл не попадёт в vless-nodes. Приведём один пример прямо в ответе,
+             * кроме оборванных ссылок, где пример может содержать часть ключа. */
+            const struct vless_skip *s = &st.reasons[0];
+            const char *name = strstr(s->example, "://") ? "" : s->example;
+            snprintf(why, sizeof why, "в ответе панели нет пригодных узлов (непригодных: %zu) — "
+                     "прежняя подписка оставлена. %s%s%s", st.skipped, name, *name ? " — " : "", s->reason);
+        } else
+            snprintf(why, sizeof why, "в ответе панели нет ни одного узла — прежняя подписка оставлена");
+        printf("{\"ok\":false,\"error\":");
+        jsonw_str(stdout, why);
+        printf(",\"url\":");
+        jsonw_str(stdout, url);
+        printf(",\"skipped\":%zu}\n", st.skipped);
+        return 1;
     }
 
     /* Перенос через rename, а не запись поверх: оборванная запись поверх рабочей подписки
@@ -689,7 +744,7 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
      * /tmp: между файловыми системами busybox копирует, и обрыв оставил бы ровно тот
      * обрубок, от которого rename и должен спасти. */
     if (rename(tmp, out_path) != 0) {
-        unlink(tmp); unlink(hdrp);
+        unlink(tmp); free(hdrs); free(jurl);
         printf("{\"ok\":false,\"error\":\"подписка не записалась — кончилось место?\"}\n");
         return 1;
     }
@@ -718,7 +773,8 @@ int cmd_sub_fetch(const char *url, const char *out_path, const char *info_path) 
     if (warn) { printf(",\"warn\":"); jsonw_str(stdout, warn); }
     quota_json(&q);
     printf("}\n");
-    unlink(hdrp);
+    free(hdrs);
+    free(jurl);
     return 0;
 }
 
@@ -733,51 +789,45 @@ int cmd_sub_quota(const char *url, const char *info_path) {
         fprintf(stderr, "steer: не сказано, где лежит остаток трафика (--info)\n");
         return 2;
     }
+    if (strlen(info_path) >= PATH_MAX) {
+        printf("{\"ok\":false,\"error\":\"слишком длинный путь остатка трафика\"}\n");
+        return 1;
+    }
     char id[64] = "";
     int have_id = steer_hwid(id, sizeof id);
 
-    static char hdrs[16384];
+    char *hdrs = NULL;
     struct quota q;
     memset(&q, 0, sizeof q);
     int asked = 0;
 
-    /* HEAD там, где есть curl: тело нам не нужно, а подписка на десятки узлов — это десятки
-     * килобайт на каждое открытие обзора, и качать их ради двух чисел незачем. Часть панелей
-     * на HEAD отвечает отказом (405) — тогда обычная загрузка, но в ВЫБРОСНЫЙ файл: сама
-     * подписка не меняется, поэтому и перечитывать клиента незачем. */
-    if (have("curl")) {
-        char hdrp[512];
-        snprintf(hdrp, sizeof hdrp, "%s.head", info_path);
-        unlink(hdrp);
-        int sent = 0;
-        if (http_get(url, NULL, hdrp, have_id ? id : NULL, 1, &sent)) {
-            hdrs_load(hdrp, hdrs, sizeof hdrs);
-            unlink(hdrp);
-            asked = 1;
-            /* keep: если чисел в ответе нет, ниже будет обычная загрузка, и она же решит,
-             * снимать ли прежние. Проба такого права не имеет — см. quota_save. */
-            if (quota_save(info_path, hdrs, 1, &q)) {
-                printf("{\"ok\":true,\"asked\":true");
-                quota_json(&q);
-                printf("}\n");
-                return 0;
-            }
+    /* Сначала HEAD: тело нам не нужно, а подписка на десятки узлов — это десятки килобайт на
+     * каждое открытие обзора, и качать их ради двух чисел незачем. Часть панелей на HEAD
+     * отвечает отказом (405) — тогда обычная загрузка, но в ВЫБРОСНЫЙ файл: сама подписка не
+     * меняется, поэтому и перечитывать клиента незачем. */
+    int sent = 0;
+    if (sub_get(url, NULL, &hdrs, have_id ? id : NULL, 1, &sent, NULL, 0) == 1) {
+        asked = 1;
+        int saved = quota_save(info_path, hdrs, 1, &q);
+        free(hdrs);
+        hdrs = NULL;
+        if (saved) {
+            printf("{\"ok\":true,\"asked\":true");
+            quota_json(&q);
+            printf("}\n");
+            return 0;
         }
-        unlink(hdrp);
     }
 
-    char probe[512];
-    snprintf(probe, sizeof probe, "%s.probe", info_path);
-    char hdrp[512];
-    snprintf(hdrp, sizeof hdrp, "%s.probe.hdr", info_path);
-    unlink(probe); unlink(hdrp);
-    int sent = 0;
-    if (http_get(url, probe, hdrp, have_id ? id : NULL, 0, &sent)) {
-        asked = 1;
-        hdrs_load(hdrp, hdrs, sizeof hdrs);
-        quota_save(info_path, hdrs, 0, &q);
+    char probe[PATH_MAX];
+    if (!sub_temp_path(info_path, probe)) {
+        if (sub_get(url, probe, &hdrs, have_id ? id : NULL, 0, &sent, NULL, 0) == 1) {
+            asked = 1;
+            quota_save(info_path, hdrs, 0, &q);
+        }
+        free(hdrs);
+        unlink(probe);
     }
-    unlink(probe); unlink(hdrp);
 
     printf("{\"ok\":true,\"asked\":%s", asked ? "true" : "false");
     if (!asked) {
@@ -793,8 +843,3 @@ int cmd_sub_quota(const char *url, const char *info_path) {
     printf("}\n");
     return 0;
 }
-
-/* ---- sub-hwid ---------------------------------------------------------------------
- *
- * Подкоманда переехала в src/tools/hwid.c вместе с самим идентификатором: она обязана отвечать и
- * в базовой сборке, где этого файла нет вовсе. */

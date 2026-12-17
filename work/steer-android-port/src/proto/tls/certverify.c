@@ -30,49 +30,101 @@
 
 /* ---- хранилище корней ---------------------------------------------------------------
  *
- * Разбирается ОДИН РАЗ на процесс. Файл ca-bundle — 182 КБ и полторы сотни сертификатов;
- * разбирать его на каждое соединение значило бы полсекунды и треть мегабайта на КАЖДУЮ
- * попытку узла, а сторож перебирает узлы пачками. Отсюда pthread_once: соединители работают
- * в нескольких потоках (tunnel.c), и два одновременных первых обращения иначе разобрали бы
- * хранилище дважды, причём второе легло бы поверх первого.
+ * Каждый ПУТЬ разбирается один раз на процесс. Файл ca-bundle — 182 КБ и полторы сотни
+ * сертификатов; разбирать его на каждое соединение значило бы полсекунды и треть мегабайта на
+ * КАЖДУЮ попытку узла, а сторож перебирает узлы пачками. Соединители работают в нескольких
+ * потоках (tunnel.c), поэтому поиск и первая загрузка — под замком: два одновременных первых
+ * обращения иначе разобрали бы хранилище дважды.
+ *
+ * ОДНИМ ХРАНИЛИЩЕМ НА ПРОЦЕСС оно было прежде (pthread_once и путь в глобале): путь первого
+ * вызова действовал навсегда, а запись пути в общий указатель была гонкой данных (I-217). Путь —
+ * шов для стенда («нужен свой набор, а на роутере это файл пакета ca-bundle»), и стенд, передавший
+ * своё хранилище после одного соединения с умолчанием, молча проверял бы системными корнями.
+ * Теперь ключ хранилища — сам путь; разные пути живут рядом. Список не ограничен: путей в
+ * процессе столько, сколько их передали (умолчание и, у стенда, пара своих).
  *
  * Освобождения нет намеренно: хранилище живёт столько же, сколько процесс, и «освободить перед
  * выходом» здесь означало бы код, который исполняется ровно в момент, когда его результат уже
- * никому не нужен. */
-static struct sc_roots *g_roots;
-static int g_roots_rc = CERTV_ENOROOTS;
-static pthread_once_t g_roots_once = PTHREAD_ONCE_INIT;
-static const char *g_roots_path;
+ * никому не нужен. Это же делает безопасным отдавать указатель вызывающему без счётчика ссылок:
+ * запись списка не исчезает и не меняется после вставки. */
+struct roots_ent {
+    char *path;
+    struct sc_roots *store;
+    int rc;                    /* 0 — загружено; иначе CERTV_ENOROOTS (и так же навсегда, как раньше) */
+    struct roots_ent *next;
+};
+static struct roots_ent *g_roots_list;
+static pthread_mutex_t g_roots_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void roots_load(void) {
-    const char *path = (g_roots_path && g_roots_path[0]) ? g_roots_path : CERTV_DEFAULT_ROOTS;
+struct cert_trust { struct sc_roots *store; };
+int cert_trust_prepare_pem(const unsigned char *pem, size_t length, struct cert_trust **out) {
+    if (out) *out = NULL;
+    if (!out || !pem || !length || length > CERT_TRUST_PEM_MAX) return CERTV_EPARSE;
+    struct cert_trust *trust = calloc(1, sizeof(*trust));
+    if (!trust) return CERTV_ENOROOTS;
+    if (sc_roots_load(&trust->store, pem, length) || !trust->store) {
+        sc_roots_free(trust->store); free(trust); return CERTV_ENOROOTS;
+    }
+    *out = trust; return 0;
+}
+void cert_trust_destroy(struct cert_trust *trust) {
+    if (!trust) return;
+    sc_roots_free(trust->store); free(trust);
+}
 
+static int roots_read(const char *path, struct sc_roots **out) {
     FILE *f = fopen(path, "rb");
-    if (!f) return;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);
     /* Верхняя граница — не паранойя: путь приходит из настройки, и указать им, скажем,
      * /dev/zero не должно означать «съесть всю память роутера». Нынешний ca-bundle весит
      * 182 КБ, восьми мегабайт хватит любому разумному хранилищу. */
-    if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); return; }
-    rewind(f);
+    if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); return -1; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
 
     /* +1 байт под ноль: разбору PEM он не нужен, но текст, который где-то дальше прочтут как
      * строку, без терминатора — ловушка, и байт за неё — не цена. */
     unsigned char *buf = malloc((size_t)sz + 1);
-    if (!buf) { fclose(f); return; }
+    if (!buf) { fclose(f); return -1; }
     size_t got = fread(buf, 1, (size_t)sz, f);
     fclose(f);
+    /* Частичный набор после ошибки чтения остался бы в кэше до перезапуска. */
+    if (got != (size_t)sz) { free(buf); return -1; }
     buf[got] = '\0';
 
     /* Записи, которые не разобрались, слой пропускает: в хранилище встречаются корни с
      * алгоритмами, которых нет в нашей сборке wolfSSL (и истёкшие), и требовать идеального
      * разбора значило бы остаться без корней целиком из-за одного экзотического. Отказ здесь —
      * только когда не разобралось НИЧЕГО. */
-    int rc = sc_roots_load(&g_roots, buf, got);
+    int rc = sc_roots_load(out, buf, got);
     free(buf);
-    if (rc != 0) return;
-    g_roots_rc = 0;
+    return rc == 0 ? 0 : -1;
+}
+
+/* Хранилище по пути (NULL/"" — умолчание). 0 — готово, *out указывает на хранилище; иначе
+ * CERTV_ENOROOTS. */
+static int roots_get(const char *roots, struct sc_roots **out) {
+    const char *path = roots && roots[0] ? roots : CERTV_DEFAULT_ROOTS;
+    pthread_mutex_lock(&g_roots_mu);
+    struct roots_ent *e = g_roots_list;
+    while (e && strcmp(e->path, path)) e = e->next;
+    if (!e) {
+        e = calloc(1, sizeof(*e));
+        if (e) e->path = strdup(path);
+        if (!e || !e->path) {                   /* память: запись не заводим, повтор при следующем вызове */
+            free(e);
+            pthread_mutex_unlock(&g_roots_mu);
+            return CERTV_ENOROOTS;
+        }
+        e->rc = roots_read(path, &e->store) == 0 ? 0 : CERTV_ENOROOTS;
+        e->next = g_roots_list;
+        g_roots_list = e;
+    }
+    int rc = e->rc;
+    if (rc == 0) *out = e->store;
+    pthread_mutex_unlock(&g_roots_mu);
+    return rc;
 }
 
 /* ---- разбор сообщения Certificate (RFC 8446 §4.4.2) ---------------------------------
@@ -98,7 +150,7 @@ static int parse_chain(const unsigned char *b, size_t n, const unsigned char **d
     if (p + 3 > n) return CERTV_EPARSE;
     size_t list = ((size_t)b[p] << 16) | ((size_t)b[p + 1] << 8) | b[p + 2];
     p += 3;
-    if (p + list > n) return CERTV_EPARSE;
+    if (p + list != n) return CERTV_EPARSE;
 
     size_t end = p + list;
     while (p + 3 <= end) {
@@ -111,13 +163,13 @@ static int parse_chain(const unsigned char *b, size_t n, const unsigned char **d
             (*count)++;
         }
         p += clen;
-        if (p + 2 > end) break;
+        if (p + 2 > end) return CERTV_EPARSE;
         size_t elen = ((size_t)b[p] << 8) | b[p + 1];
         p += 2;
         if (p + elen > end) return CERTV_EPARSE;
         p += elen;
     }
-    return *count ? 0 : CERTV_EPARSE;
+    return p == end && *count ? 0 : CERTV_EPARSE;
 }
 
 /* ---- подпись CertificateVerify (RFC 8446 §4.4.3) ------------------------------------
@@ -263,11 +315,12 @@ static int chain_by_names(struct sc_roots *roots, const unsigned char *const *de
     return rc;
 }
 
-int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
+static int verify_server(const unsigned char *cert_body, size_t cert_n,
                           const unsigned char *cv_body, size_t cv_n,
                           const unsigned char *transcript, size_t thash_n,
-                          const char *host, const char *roots, const struct cert_policy *pol) {
-    if (!cert_body || !cv_body || !host || !host[0]) return CERTV_EPARSE;
+                          const char *host, const char *roots, const struct cert_policy *pol,
+                          struct sc_roots *prepared, int prepared_only) {
+    if (!cert_body || !cv_body || !transcript || !host || !host[0]) return CERTV_EPARSE;
 
     const unsigned char *der[CHAIN_MAX];
     size_t der_n[CHAIN_MAX], count = 0;
@@ -307,10 +360,10 @@ int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
     if (!leaf_pinned) {
         struct sc_roots *store = pinned_ca;
         if (!store) {
-            g_roots_path = roots;
-            pthread_once(&g_roots_once, roots_load);
-            if (g_roots_rc != 0) return CERTV_ENOROOTS;
-            store = g_roots;
+            if (prepared_only) {
+                store = prepared;
+                if (!store) return CERTV_ENOROOTS;
+            } else if (roots_get(roots, &store) != 0) return CERTV_ENOROOTS;
         }
         /* ИМЯ ПРОВЕРЯЕТСЯ ЗДЕСЬ ЖЕ, вместе с цепочкой: отдельной проверкой оно оказалось бы
          * вторым местом, где живёт разбор SAN, и разошлось бы с библиотечным. */
@@ -319,6 +372,21 @@ int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
         if (rc) return rc;
     }
     return check_signature(der[0], der_n[0], cv_body, cv_n, transcript, thash_n);
+}
+
+int cert_verify_server_ex(const unsigned char *cert_body, size_t cert_n,
+    const unsigned char *cv_body, size_t cv_n, const unsigned char *transcript,
+    size_t thash_n, const char *host, const char *roots, const struct cert_policy *policy) {
+    return verify_server(cert_body, cert_n, cv_body, cv_n, transcript, thash_n,
+                         host, roots, policy, NULL, 0);
+}
+int cert_verify_server_prepared(const unsigned char *cert_body, size_t cert_n,
+    const unsigned char *cv_body, size_t cv_n, const unsigned char *transcript,
+    size_t thash_n, const char *host, const struct cert_trust *trust, const struct cert_policy *policy) {
+    if (!trust || !trust->store) return CERTV_ENOROOTS;
+    if (!transcript || !thash_n || thash_n > 64) return CERTV_EPARSE;
+    return verify_server(cert_body, cert_n, cv_body, cv_n, transcript, thash_n,
+                         host, NULL, policy, trust->store, 1);
 }
 
 /* ---- Reality: сервер доказывает подлинность нам ------------------------------------
@@ -404,15 +472,11 @@ int cert_reality_check(const unsigned char *cert_body, size_t cert_n,
     /* Первый сертификат списка — тот самый. Разбор общий с проверкой цепочки, но здесь
      * нужен не разобранный объект, а СЫРЫЕ БАЙТЫ: и ключ, и подпись читаются из DER. */
     if (cert_n < 1) return CERTV_EPARSE;
-    size_t p = 1 + cert_body[0];
-    if (p + 3 > cert_n) return CERTV_EPARSE;
-    size_t list = ((size_t)cert_body[p] << 16) | ((size_t)cert_body[p + 1] << 8) | cert_body[p + 2];
-    p += 3;
-    if (p + 3 > cert_n || list < 3) return CERTV_EPARSE;
-    size_t clen = ((size_t)cert_body[p] << 16) | ((size_t)cert_body[p + 1] << 8) | cert_body[p + 2];
-    p += 3;
-    if (clen == 0 || p + clen > cert_n) return CERTV_EPARSE;
-    const unsigned char *der = cert_body + p;
+    const unsigned char *chain[CHAIN_MAX];
+    size_t lengths[CHAIN_MAX], count;
+    if (parse_chain(cert_body, cert_n, chain, lengths, &count)) return CERTV_EPARSE;
+    const unsigned char *der = chain[0];
+    size_t clen = lengths[0];
 
     const unsigned char *pub = find_ed25519_pub(der, clen);
     if (!pub) return CERTV_ENOTREALITY;      /* не Ed25519 — значит маскировочный сайт */
@@ -431,6 +495,25 @@ int cert_reality_check(const unsigned char *cert_body, size_t cert_n,
     unsigned char diff = 0;
     for (size_t i = 0; i < sizeof(want); i++) diff |= (unsigned char)(want[i] ^ sig[i]);
     return diff ? CERTV_ENOTREALITY : 0;
+}
+
+int cert_reality_verify(const unsigned char *cert_body, size_t cert_n,
+    const unsigned char *cv_body, size_t cv_n, const unsigned char *transcript, size_t transcript_n) {
+    if (!cert_body || !cv_body || !transcript || (transcript_n != 32 && transcript_n != 48) || cv_n < 4)
+        return CERTV_EPARSE;
+    if (cv_body[0] != 8 || cv_body[1] != 7) return CERTV_EALG;
+    if (cv_n != 68 || cv_body[2] != 0 || cv_body[3] != 64) return CERTV_EPARSE;
+    const unsigned char *der[CHAIN_MAX]; size_t lengths[CHAIN_MAX], count;
+    int rc = parse_chain(cert_body, cert_n, der, lengths, &count);
+    if (rc) return rc;
+    const unsigned char *pub = find_ed25519_pub(der[0], lengths[0]);
+    if (!pub) return CERTV_ENOTREALITY;
+    unsigned char content[176]; size_t n = 64;
+    memset(content, 0x20, n);
+    memcpy(content + n, CV_LABEL, sizeof(CV_LABEL) - 1); n += sizeof(CV_LABEL) - 1;
+    content[n++] = 0;
+    memcpy(content + n, transcript, transcript_n); n += transcript_n;
+    return sc_ed25519_verify(pub, content, n, cv_body + 4) ? CERTV_ESIG : 0;
 }
 
 /* Значение первого расширения X.509 (extnValue, содержимое OCTET STRING) временного сертификата
@@ -470,13 +553,11 @@ int cert_reality_check_pq(const unsigned char *cert_body, size_t cert_n,
                           const unsigned char *ch, size_t ch_n,
                           const unsigned char *sh, size_t sh_n) {
     if (!cert_body || !authkey || !pk || !ch || !sh || cert_n < 1) return CERTV_EPARSE;
-    size_t p = 1 + cert_body[0];
-    if (p + 6 > cert_n) return CERTV_EPARSE;
-    p += 3;
-    size_t clen = ((size_t)cert_body[p] << 16) | ((size_t)cert_body[p + 1] << 8) | cert_body[p + 2];
-    p += 3;
-    if (clen == 0 || p + clen > cert_n) return CERTV_EPARSE;
-    const unsigned char *der = cert_body + p;
+    const unsigned char *chain[CHAIN_MAX];
+    size_t lengths[CHAIN_MAX], count;
+    if (parse_chain(cert_body, cert_n, chain, lengths, &count)) return CERTV_EPARSE;
+    const unsigned char *der = chain[0];
+    size_t clen = lengths[0];
     const unsigned char *epub = find_ed25519_pub(der, clen);
     if (!epub) return CERTV_EPARSE;
 
@@ -486,6 +567,7 @@ int cert_reality_check_pq(const unsigned char *cert_body, size_t cert_n,
 
     /* HMAC над pub ‖ ClientHello ‖ ServerHello — тремя кусками сразу нельзя (sc_hmac2 принимает два),
      * поэтому склейка в куче: 32 + около 1,7 КБ + около 1,2 КБ. */
+    if (ch_n > SIZE_MAX - 32 || sh_n > SIZE_MAX - 32 - ch_n) return CERTV_EPARSE;
     size_t tot = 32 + ch_n + sh_n;
     unsigned char *msg = malloc(tot);
     if (!msg) return CERTV_EPQ;

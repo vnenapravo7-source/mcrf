@@ -1,8 +1,8 @@
 {
-  "port_version": "0.3.3-dev",
+  "port_version": "2.5.1",
   "api_version": 2,
-  "upstream_version": "2.0.4",
-  "upstream_base": "dec8b1c6dd37e31510252490ac6ad98b13cf02f9",
+  "upstream_version": "2.5.1",
+  "upstream_base": "753856f966fe71325fc85a1d2f9c852dbb02b249",
   "abis": [
     "arm64-v8a",
     "x86_64"
@@ -17,7 +17,10 @@
     "shadowsocks",
     "socks5",
     "vmess",
-    "hysteria2"
+    "hysteria2",
+    "http",
+    "https",
+    "socks4"
   ],
   "vless_transports": [
     "tcp",
@@ -31,7 +34,7 @@
     "doh_https_http2_through_selected_proxy",
     "dot_authenticated_tls_through_selected_proxy",
     "local_udp_tcp_53_capture",
-    "fake_ipv4_A_only"
+    "fake_ipv4_A_and_opt_in_ipv6_AAAA"
   ],
   "routing": [
     "ordered_domain_exact_suffix_and_ipv4_rules",
@@ -46,14 +49,12 @@
     "rx_payload",
     "blocked_flow_attempts"
   ],
-  "ipv6": "blocked_for_captured_apps",
+  "ipv6": "capture_v6_native",
   "unsupported": [
-    "per_rule_dns",
     "doq",
     "doh3",
     "multiple_outputs",
     "groups",
-    "mixed_local_proxy",
     "native_restart_in_same_process",
     "wireguard",
     "tuic",
@@ -64,13 +65,25 @@
     "byedpi"
   ],
   "managed_dns_limits": {
-    "fake_pool": "198.19.0.0/16",
+    "fake_pool": "10.90.0.0/16",
     "mapping_capacity": 32768,
     "mapping_reuse": "never_within_process",
-    "ipv6": "NODATA",
+    "ipv6": "owned_AAAA_aliases",
     "other_record_types": "NODATA",
     "udp_payload_max": 4096,
     "app_encrypted_dns": "not_intercepted",
     "host_must_be_inside_vpn": true
-  }
+  },
+  "mcrf_snapshot_model": 2,
+  "ipv4_compatibility": "managed_dns_a_only",
+  "local_proxy": "authenticated_http_socks_vpn",
+  "local_proxy_flow": "observed_control_request",
+  "independent_probe": "native_https_204_parallel_fresh_worker_v1",
+  "route_backend": "native_protocol_internal_socks_1",
+  "per_app_routing": "original_socket_uid",
+  "per_flow_routing": "original_socket_tuple",
+  "per_rule_dns": "owned_udp_doh_dot",
+  "native_address_rules": "owned_pinned_address",
+  "preset_rules": "owned_srs_address",
+  "geo_rules": "owned_pinned_geo"
 }

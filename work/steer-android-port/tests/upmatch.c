@@ -61,13 +61,6 @@ int sc_aesctr_init(struct sc_aesctr *c, const unsigned char key[32], const unsig
 int sc_aesctr_xor(struct sc_aesctr *c, const unsigned char *in, unsigned char *out, size_t n)
                                         { (void)c; memmove(out, in, n); return 0; }
 void sc_aesctr_free(struct sc_aesctr *c) { c->ready = 0; }
-/* Мосту (cmd_tgws) эти две функции нужны на этапе разбора спеки — этот стенд его не зовёт, но
- * символы обязаны разрешиться на линковке: спека — значение, а не глобалы (правило 6,
- * docs/architecture.md, раздел 2), поэтому здесь больше нет и мока g_out/g_out_n — cmd_tgws с
- * этого шага держит свой static struct spec сам. */
-int load_spec(const char *path, struct spec *s, struct err *e) { (void)path; (void)s; (void)e; return 0; }
-int registry_assign(struct spec *s, struct err *e) { (void)s; (void)e; return 0; }
-const struct tgws_cfg *out_tgws(const struct output *o) { (void)o; return NULL; }
 
 static int fails;
 
@@ -91,7 +84,44 @@ static int fd_count(void) {
     return n;
 }
 
+/* Только loopback: доступность IPv6 у внешнего провайдера здесь не нужна. */
+static void test_dial(int family) {
+    struct sockaddr_storage ss = {0};
+    ss.ss_family = family;
+    struct sockaddr_in *v4 = (void *)&ss;
+    struct sockaddr_in6 *v6 = (void *)&ss;
+    if (family == AF_INET) v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    else v6->sin6_addr = in6addr_loopback;
+    socklen_t len = family == AF_INET ? sizeof(*v4) : sizeof(*v6);
+    int srv = socket(family, SOCK_STREAM, 0);
+    if (srv < 0 || bind(srv, (struct sockaddr *)&ss, len) < 0) {
+        if (family == AF_INET6 && (errno == EAFNOSUPPORT || errno == EADDRNOTAVAIL))
+            puts("нет ::1 — IPv6-дозвон пропущен");
+        else { perror("loopback"); fails++; }
+        if (srv >= 0) close(srv);
+        return;
+    }
+    if (listen(srv, 1) || getsockname(srv, (struct sockaddr *)&ss, &len)) { fails++; close(srv); return; }
+    char port[8];
+    snprintf(port, sizeof port, "%u", ntohs(family == AF_INET ? v4->sin_port : v6->sin6_port));
+    const char *host = family == AF_INET ? "127.0.0.1" : "::1";
+    if (family == AF_INET6) {
+        eq("без настройки IPv6 не используется", tcp_connect(host, port, 1), -1);
+        g_upstream_ipv6 = 1;
+    }
+    int fd = tcp_connect(host, port, 1);
+    eq(family == AF_INET ? "дозвон по IPv4" : "дозвон по IPv6", fd >= 0, 1);
+    int ka = 0;
+    len = sizeof(ka);
+    eq("исходящий сокет проверяет живость TCP", fd >= 0 && !getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &ka, &len) && ka, 1);
+    if (fd >= 0) close(fd);
+    close(srv);
+    g_upstream_ipv6 = 0;
+}
+
 int main(void) {
+    test_dial(AF_INET);
+    test_dial(AF_INET6);
     /* ---- 1. обычное соединение ---------------------------------------------------- */
     {
         struct upstream u;

@@ -34,6 +34,8 @@
 #include <pthread.h>
 #include <dirent.h>
 #include <poll.h>
+#include <time.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -69,6 +71,8 @@ int tls13_read(struct tls13 *t, unsigned char *o, size_t cap, size_t *got)
 int tls13_read_ref(struct tls13 *t, const unsigned char **b, size_t *bn)
     { (void)t; *b = NULL; *bn = 0; return -1; }
 void tls13_free(struct tls13 *t) { (void)t; }
+int tls13_flush(struct tls13 *t) { return outq_flush(t->fd, &t->oq); }
+int tls13_shutdown_write(struct tls13 *t) { (void)t; return 2; }
 
 /* ---- стенд ----------------------------------------------------------------------- */
 
@@ -146,13 +150,13 @@ static void test_path(void) {
     static const struct { const char *path; uint32_t ed; } E[] = {
         { "/w?ed=2048", 2048 }, { "/w?x=1&ed=16", 16 }, { "/w?ed=", 0 }, { "/w?ed=abc", 0 },
         { "/w?ed=+5", 0 } /* «+» в запросе — пробел */, { "/w?ed=%2B5", 5 }, { "/w?ed=-1", 4294967295u }, { "/w?ed=4294967296", 0 }, { "/w", 0 },
-        { "/a%zz?ed=9", 0 },
+        { "/a%zz?ed=9", 0 }, { "/w?ed=18446744073709551617", 0 },
     };
     for (size_t i = 0; i < sizeof(E) / sizeof(*E); i++) {
         char out[256], what[96];
         uint32_t ed = 7;
         tr_upgrade_target_ed(E[i].path, 0, out, sizeof(out), NULL, &ed);
-        snprintf(what, sizeof(what), "Ed пути «%s» — %u, как у Xray", E[i].path, E[i].ed);
+        snprintf(what, sizeof(what), "Ed пути «%s» — %u", E[i].path, E[i].ed);
         check(ed == E[i].ed, what);
     }
 }
@@ -445,6 +449,8 @@ static void test_frames_in(void) {
         { "опкод 3", { 0x83, 0x01, 'x' }, 3 },
         { "опкод 11", { 0x8B, 0x00 }, 2 },
         { "старший бит 64-битной длины", { 0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0 }, 10 },
+        { "лишние байты длины 125", { 0x82, 126, 0, 125 }, 4 },
+        { "лишние байты длины 65535", { 0x82, 127, 0, 0, 0, 0, 0, 0, 255, 255 }, 10 },
         { "close из одного байта", { 0x88, 0x01, 0x03 }, 3 },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
@@ -495,6 +501,8 @@ static void test_resp(void) {
           "Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", 1, 0 },
         { "httpupgrade: Connection списком — отказ (Xray сравнивает целиком)",
           "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n", 0, TR_ENOUPGRADE },
+        { "нулевой статус и следом 101", "HTTP/1.1 000 x\r\nHTTP/1.1 101 x\r\nUpgrade: websocket\r\n"
+          "Connection: Upgrade\r\n\r\n", 0, TR_EUPTOOBIG },
         { "не HTTP", "SSH-2.0-OpenSSH\r\n\r\n", 1, TR_EUPTOOBIG },
         { "строки через голый \\n", "HTTP/1.1 101 x\nUpgrade: websocket\nConnection: Upgrade\n\n", 0, 0 },
     };
@@ -511,6 +519,16 @@ static void test_resp(void) {
     memset(&r, 0, sizeof(r));
     tr_h1_resp_feed(&r, 0, NULL, (const unsigned char *)big, strlen(big), &used);
     check(tr_h1_resp_verdict(&r, 0) == 0, "строка в 1000 байт посредине — не помеха");
+    snprintf(big, sizeof big, "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: Upgrade%300sx\r\n\r\n", "");
+    memset(&r, 0, sizeof r);
+    tr_h1_resp_feed(&r, 0, NULL, (const unsigned char *)big, strlen(big), &used);
+    check(tr_h1_resp_verdict(&r, 0) == TR_ENOUPGRADE, "хвост за длинным отступом не теряется");
+    snprintf(big, sizeof big, "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: %0300d,%300sUpgrade\r\n"
+             "Sec-WebSocket-Accept: %s\r\n\r\n", 1, "", acc);
+    memset(&r, 0, sizeof r);
+    for (size_t i = 0; big[i]; i++)
+        tr_h1_resp_feed(&r, 1, acc, (const unsigned char *)big + i, 1, &used);
+    check(tr_h1_resp_verdict(&r, 1) == 0, "слово Upgrade после длинного элемента списка разобрано по байтам");
     memset(big, 'x', sizeof(big));
     memcpy(big, "HTTP/1.1 101 x\r\nX: ", 19);
     memset(&r, 0, sizeof(r));
@@ -742,8 +760,8 @@ static void srv_stop(struct srv *s, pthread_t th) {
     close(s->lfd);
 }
 
-/* Ждать, как цикл туннеля: своё непрочитанное транспорта или готовность сокета. Голый сокет
- * читается блокирующим read, и звать чтение без готовности значило бы ждать срока сокета. */
+/* Ждать, как цикл туннеля: своё непрочитанное транспорта или готовность сокета. Чтение голого сокета
+ * не ждёт (tr_sock_read), но этот стенд ждёт готовности сам — чтобы не крутиться впустую. */
 static int ready(struct transport *t) {
     if (transport_has_data(t)) return 1;
     struct pollfd p = { .fd = transport_fd(t), .events = POLLIN, .revents = 0 };
@@ -759,6 +777,68 @@ static int tread(struct transport *t, unsigned char *b, size_t cap, size_t *got)
         if (rc || *got) return rc;
     }
     return 0;
+}
+
+/* Чтение голого сокета не ждёт: цикл туннеля больше не спрашивает poll перед чтением (drain_conn_reads),
+ * и чтение на пустом сокете, ждавшее срока SO_RCVTIMEO, остановило бы все соединения разом. Срок
+ * сокета здесь — 2 с, как у настоящих связей (trdial.c ставит больше), а ждать позволено не дольше 200 мс. */
+static int64_t ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static _Thread_local int interrupt_recv;
+ssize_t __real_recv(int, void *, size_t, int);
+ssize_t __wrap_recv(int fd, void *p, size_t n, int flags) {
+    if (interrupt_recv) { interrupt_recv = 0; errno = EINTR; return -1; }
+    return __real_recv(fd, p, n, flags);
+}
+
+static void test_pong_error(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { check(0, "пара для pong"); return; }
+    struct transport t = { .fr = &tr_ws, .link = { .fd = sv[0], .plain = 1 } };
+    unsigned char b[64];
+    size_t n = srv_frame(b, 2, 1, "end", 3);
+    n += srv_frame(b + n, 9, 1, "ping", 4);
+    check(write(sv[1], b, n) == (ssize_t)n, "данные и ping вместе");
+    close(sv[1]);
+    size_t got;
+    check(transport_read(&t, b, sizeof b, &got) == 0 && got == 3 && !memcmp(b, "end", 3),
+          "отказ записи pong не теряет последние данные");
+    check(transport_has_data(&t) && transport_read(&t, b, sizeof b, &got) == TR_EIO,
+          "ошибка pong видна без нового события сокета");
+    close(sv[0]);
+}
+
+static void test_nowait(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { check(0, "пара сокетов"); return; }
+    struct timeval tv = { 2, 0 };
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct tr_link l;
+    memset(&l, 0, sizeof(l));
+    l.fd = sv[0];
+    l.plain = 1;
+    unsigned char b[64];
+    size_t got = 99;
+    int64_t t0 = ms_now();
+    int rc = tr_link_read(&l, b, sizeof(b), &got);
+    check(rc == 0 && got == 0 && ms_now() - t0 < 200, "голый сокет: чтение на пустом не ждёт и ничего не отдаёт");
+    check(write(sv[1], "abc", 3) == 3, "голый сокет: запись в пару");
+    interrupt_recv = 1;
+    rc = tr_link_read(&l, b, sizeof(b), &got);
+    check(rc == 0 && got == 3 && !memcmp(b, "abc", 3), "голый сокет: пришедшее читается");
+    l.rx_direct = 1;
+    got = 99;
+    t0 = ms_now();
+    rc = tr_link_read(&l, b, sizeof(b), &got);
+    check(rc == 0 && got == 0 && ms_now() - t0 < 200, "прямое копирование: чтение на пустом не ждёт");
+    close(sv[1]);
+    rc = tr_link_read(&l, b, sizeof(b), &got);
+    check(rc == TR_ECLOSED, "голый сокет: закрытие узлом — конец потока");
+    close(sv[0]);
 }
 
 static void test_socket(void) {
@@ -929,6 +1009,9 @@ int main(void) {
     test_resp();
     printf("wsmatch: на сокете\n");
     test_socket();
+    printf("wsmatch: чтение без ожидания\n");
+    test_nowait();
+    test_pong_error();
     printf("wsmatch: %d проверок, %s\n", g_pass + g_fail, g_fail ? "ЕСТЬ ПРОВАЛЫ" : "все прошли");
     return g_fail ? 1 : 0;
 }

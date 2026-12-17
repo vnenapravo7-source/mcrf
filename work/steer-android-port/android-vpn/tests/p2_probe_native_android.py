@@ -92,15 +92,14 @@ class Drain:
 
 
 class Runner:
-    def __init__(self, args, ready, output, native, native_sha, prep, tls_helper):
+    def __init__(self, args, ready, output, native, native_sha, prep):
         self.args, self.ready, self.output = args, ready, output
         self.native, self.native_sha, self.prep = native, native_sha, prep
-        self.tls_helper = tls_helper
         self.job = 'P2OwnedNative:' + uuid.uuid4().hex
         self.remote = '/data/local/tmp/mcrf-p2-wire-' + uuid.uuid4().hex
         self.made, self.copied, self.mapping, self.pending = False, [], None, None
         self.mapping_confirmed, self.cleanup_blocked = False, False
-        pinned = (ready, native, tls_helper, pathlib.Path(args.adb), pathlib.Path(__file__).absolute(),
+        pinned = (ready, native, pathlib.Path(args.adb), pathlib.Path(__file__).absolute(),
             pathlib.Path(__file__).with_name('p2_probe_peer.py'), pathlib.Path(__file__).with_name('p2_probe_cases.py'),
             pathlib.Path(args.producer_receipt), pathlib.Path(args.common_artifacts), prep / 'preparation-receipt.json')
         self.pins = {path: sha(path) for path in pinned}
@@ -192,7 +191,7 @@ class Runner:
         os.replace(temporary, CURRENT)
 
     def upload(self, source, name, executable=False):
-        if name not in ('host_probe_tls_test', 'libmcrf_utls49.so', 'root-a.pem'):
+        if name not in ('host_probe_tls_test', 'root-a.pem'):
             raise ValueError('Closed owned upload allowlist')
         target = self.remote + '/' + name
         self.copied.append(target) # Own partial push too; only exact files below.
@@ -364,7 +363,6 @@ class Runner:
             if self.adb('shell', 'stat', '-c', '%u:%a:%F', self.remote) != '2000:700:directory':
                 raise RuntimeError('Exact private remote directory ownership required')
             self.upload(self.native, 'host_probe_tls_test', True)
-            self.upload(self.tls_helper, 'libmcrf_utls49.so', True)
             self.upload(child(self.prep, 'pki/root-a.pem'), 'root-a.pem')
             for family in (4, 6):
                 for case in CASES:
@@ -378,7 +376,7 @@ class Runner:
                     raise RuntimeError('Native process retirement pending; retain remote evidence')
                 self.drop_mapping()
                 for path in self.copied:
-                    if path not in (self.remote + '/host_probe_tls_test', self.remote + '/libmcrf_utls49.so', self.remote + '/root-a.pem'):
+                    if path not in (self.remote + '/host_probe_tls_test', self.remote + '/root-a.pem'):
                         raise ValueError('Exact own remote cleanup allowlist required')
                     self.adb('shell', 'rm', '-f', path, cleanup=True)
                 if self.made:
@@ -438,15 +436,6 @@ def main():
     native = child(stage / 'steer', fixtures[0]['file'])
     if sha(native) != fixtures[0]['sha256'] or native.stat().st_size != fixtures[0]['bytes']:
         raise ValueError('Native executable changed')
-    dependencies=fixtures[0].get('dependencies',[])
-    if len(dependencies)!=1 or dependencies[0].get('file')!='fixture-native/arm64-v8a/libmcrf_utls49.so':
-        raise ValueError('Exact production TLS fixture dependency required')
-    dependency=dependencies[0];tls_helper=child(stage/'steer',dependency['file'])
-    tls_descriptor=origin['modules']['steer'].get('tls49',{})
-    if (sha(tls_helper)!=dependency['sha256'] or tls_helper.stat().st_size!=dependency['bytes'] or
-        tls_descriptor.get('library')!='libmcrf_utls49.so' or
-        tls_descriptor.get('abiSha256',{}).get('arm64-v8a')!=dependency['sha256']):
-        raise ValueError('Fixture TLS helper must equal the production packaged helper')
     common_file = ordinary(args.common_artifacts, 1048576)
     common = read_json(common_file)
     built = read_json(common_file.with_name('build-result.json'))
@@ -477,7 +466,7 @@ def main():
     output = pathlib.Path(args.output_directory).absolute()
     if output.parent != BUILDS or not re.fullmatch(r'p2-native-wire-[0-9a-f]{32}', output.name) or output.exists():
         raise ValueError('New explicit owned build-output directory required')
-    runner = Runner(args, ready, output, native, fixtures[0]['sha256'], prep, tls_helper)
+    runner = Runner(args, ready, output, native, fixtures[0]['sha256'], prep)
     runner.authority() # Fresh P2 authority BEFORE output or ANY adb; never sets it.
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     from ctypes import wintypes

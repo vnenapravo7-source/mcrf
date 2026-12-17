@@ -77,6 +77,17 @@ struct group {
      * вызывающий задаёт до build_groups. Набору тогда нужен флаг timeout (адреса real-ip — со
      * сроком ответа). */
     int dom6;
+    /* Политика семейства IP (R-154; struct spec_rule). famreq/famblk — как записаны у правил группы
+     * (входят в ключ слияния и в хвост имени набора: правила с разной политикой — разные наборы).
+     * fam — какие половины остаются по итогу (rule_fam_eff: биты 1 — IPv4, 2 — IPv6; считает
+     * build_groups по выходу и клиентам группы), blocked — IPv6 нужен, а его нет, и запаса нет:
+     * правило не ведёт ничего. У группы без политики fam — 3, и всё, как до неё. */
+    int famreq, famblk;
+    int fam, blocked;
+    /* Номер части (rule_segs в model/parse.c): правила одной группы с правилом другого действия
+     * между ними — разные части и разные наборы, чтобы первое совпавшее правило спеки решало и при
+     * пересечении списков. Входит в ключ слияния и в имя набора (хвост «_s<номер>» после первой). */
+    int seg;
     /* Which channels fed it — reported so a counter still has names behind it. */
     const char **members;       /* куча, растёт по числу каналов группы (member_add) */
     size_t members_n, members_cap;
@@ -121,11 +132,13 @@ static inline int group_has_set(const struct group *g) {
  * Набора без элементов не заводится: пустой поиск на каждом пакете IPv6 ничего бы не дал. У
  * доменной группы с dom6 набор есть всегда — его наполняет резолвер (fake-IP v6, real-ip v6). */
 static inline int group_has_set6(const struct group *g) {
-    return !g->extra && (g->addrs6 || g->srs_addrs6 || g->dom6);
+    return !g->extra && (g->fam & 2) && (g->addrs6 || g->srs_addrs6 || g->dom6);
 }
 
 /* Имя парного набора IPv6: имя группы и «6». Имена групп рассчитаны на 31 символ старых ядер
- * (group_set_name), и одна цифра в них укладывается: самое длинное имя с ней — 28 символов. */
+ * (group_set_name), и одна цифра в них укладывается: самое длинное имя с ней — 28 символов.
+ * С именем набора IPv4 двойник совпасть не должен («_c1»+«6» и «_c16»): group_set_name сама
+ * разводит такое имя хвостом «x» у старшего набора (twin_clash, src/model/parse.c). */
 static inline void group_set6_name(const struct group *g, char *dst, size_t n) {
     snprintf(dst, n, "%.62s6", g->name);
 }
@@ -157,8 +170,6 @@ void groups_free(struct groups *gr);
 /* Отдать и сами массивы групп и раскладок (groups_free оставляет их на повторный разбор). */
 void groups_release(struct groups *gr);
 int has_domains(const struct groups *gr);
-/* Есть ли в спеке выход zapret/tgws — вопросы к видам (kind.h: zapret_present, tgws_present),
- * не к группам; здесь не живут (общий код кроме src/kinds вид не сравнивает). */
 int has_fakeip(const struct groups *gr);
 /* Есть ли группа fake-IP с половиной IPv6 — тогда нужны карта fakeip6 и её dnat. */
 int has_fakeip6(const struct groups *gr);

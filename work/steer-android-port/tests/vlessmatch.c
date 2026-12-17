@@ -93,9 +93,7 @@
 #include "client.h"
 
 #include "scrypto.h"
-#ifdef MCRF_CERT_COMPRESSION49
-#include <zlib.h>
-#endif
+#include "reality.h"   /* xc_random, xc_x25519_keypair — ключи серверной половины стенда */
 #if defined(STEER_HAVE_X509WRITE)
 # include "certgen.h"
 #endif
@@ -162,6 +160,7 @@ static int fd_count(void) {
 
 struct plan {
     const char *name;
+    size_t split_hello;
     int no_keyshare;      /* ServerHello без key_share — отказ ДО вывода ключей */
     int bad_finished;     /* испортить серверный Finished */
     int cert;             /* 0 — не присылать, 1 — мусорный Certificate, 2 — сжатый (0x19) */
@@ -170,11 +169,11 @@ struct plan {
     /* Ниже — путь security=tls: настоящая цепочка, выпущенная стендом (R-118). Поле cert у
      * этих случаев не читается: чем именно отвечать, решает leaf. */
     int chain;            /* 0 — не путь tls; иначе номер листа из g_leaf[] */
+    int phase_fault;       /* authenticated malformed handshake sequence/EE */
     int no_cv;            /* прислать Certificate и НЕ прислать CertificateVerify */
     int cv_bad_sig;       /* испортить байт подписи */
     int cv_bad_alg;       /* подписать кодом, которого мы не предлагали (rsa_pkcs1_sha256) */
-    int compressed_zlib49; /* new scoped fixture: real RFC8879 Certificate body */
-    int compressed_bad_length49;
+    int cv_wrong_key, cv_bad_transcript; /* REALITY proof negative cases */
     /* Шаг 5 выпуска 1.10: ws и httpupgrade поверх tls и reality — на настоящей библиотеке.
      * reality_ok — временный сертификат Reality с настоящей подписью HMAC-SHA512 на authkey
      * (единственный путь к УДАВШЕМУСЯ Reality в этом стенде); upg — после рукопожатия сервер
@@ -304,9 +303,8 @@ static struct leaf g_leaf[4];        /* [0] не используется: но�
 static char g_roots_file[64];
 static int g_chain_ready;
 
-/* Корень, три листа и файл хранилища. Один раз на процесс: certverify.c разбирает корни
- * под pthread_once, и второе хранилище в том же процессе не подействовало бы (I-217) —
- * значит все случаи обязаны проверяться ОДНИМ набором корней. Сроки — от текущего времени
+/* Корень, три листа и файл хранилища. Один раз на процесс — достаточно: хранилище certverify.c
+ * живёт по пути (I-217), и наборы корней с разных путей в процессе не мешают друг другу. Сроки — от текущего времени
  * (tests/certgen.c), имя — в CN: SAN стенд не выпускает, и проверка имени обязана найти его
  * там, как находила прежде. */
 static int chain_build(void) {
@@ -339,13 +337,7 @@ static int chain_build(void) {
     }
     tcg_key_free(root_key);
 
-    const char *owned_dir49=getenv("MCRF_P049_FIXTURE_DIR");
-    if(owned_dir49){
-        const char *prefix="/data/local/tmp/m49-";size_t prefix_n=strlen(prefix);
-        if(strncmp(owned_dir49,prefix,prefix_n)||!owned_dir49[prefix_n]||strchr(owned_dir49+prefix_n,'/'))return -1;
-        int length=snprintf(g_roots_file,sizeof(g_roots_file),"%s/roots-XXXXXX",owned_dir49);
-        if(length<0||(size_t)length>=sizeof(g_roots_file))return -1;
-    }else snprintf(g_roots_file, sizeof(g_roots_file), "%s", "/tmp/vlessmatch-roots-XXXXXX");
+    snprintf(g_roots_file, sizeof(g_roots_file), "%s", "/tmp/vlessmatch-roots-XXXXXX");
     int fd = mkstemp(g_roots_file);
     if (fd < 0) return -1;
     size_t pn = strlen(pem);
@@ -636,6 +628,29 @@ static int app_phase(struct srv *s) {
     return rc;
 }
 
+static int send_reality_cv(struct srv *s, const struct plan *pl) {
+    unsigned char message[72] = {15,0,0,68,8,7,0,64};
+#if defined(STEER_HAVE_X509WRITE)
+    unsigned char content[160], hash[HLEN], seed[32] = {42};
+    static const char label[] = "TLS 1.3, server CertificateVerify";
+    tr_snapshot(&s->tr, hash);
+    memset(content, 32, 64); memcpy(content + 64, label, sizeof(label));
+    memcpy(content + 64 + sizeof(label), hash, HLEN);
+    size_t length = 64 + sizeof(label) + HLEN;
+    if (pl->cv_bad_transcript) content[length - 1] ^= 1;
+    if (pl->cv_wrong_key) seed[0]++;
+    if (tcg_ed25519_sign(seed, content, length, message + 8)) return -1;
+#else
+    /* Only the deliberately malformed-cert negative case may use this branch.
+     * Successful REALITY fixtures are explicitly skipped without the signer. */
+    if (pl->reality_ok) return -1;
+#endif
+    if (pl->cv_bad_sig) message[71] ^= 1;
+    if (pl->cv_bad_alg) message[5] = 4;
+    if (send_enc(s, message, sizeof(message))) return -1;
+    sc_hash_update(&s->tr, message, sizeof(message));
+    return 0;
+}
 static void *server_half(void *arg) {
     struct srv *s = arg;
     const struct plan *pl = s->plan;
@@ -667,14 +682,15 @@ static void *server_half(void *arg) {
     m += 32;
     sh[m++] = (unsigned char)sid_n;
     memcpy(sh + m, sid, sid_n); m += sid_n;
-    sh[m++] = SUITE_HI; sh[m++] = SUITE_LO;
+    if (pl->phase_fault == 14 && sid_n) sh[39] ^= 1;
+    sh[m++] = SUITE_HI; sh[m++] = pl->phase_fault == 15 ? 4 : SUITE_LO;
     sh[m++] = 0x00;                                  /* compression */
     size_t exts_at = m; m += 2;
     sh[m++] = 0x00; sh[m++] = 0x2b; sh[m++] = 0x00; sh[m++] = 0x02;
     sh[m++] = 0x03; sh[m++] = 0x04;                  /* supported_versions: TLS 1.3 */
     if (!pl->no_keyshare) {
         sh[m++] = 0x00; sh[m++] = 0x33; sh[m++] = 0x00; sh[m++] = 0x24;
-        sh[m++] = 0x00; sh[m++] = 0x1d; sh[m++] = 0x00; sh[m++] = 0x20;
+        sh[m++] = 0x00; sh[m++] = pl->phase_fault == 16 ? 23 : 0x1d; sh[m++] = 0x00; sh[m++] = 0x20;
         memcpy(sh + m, spub, 32); m += 32;
     }
     sh[exts_at]     = (unsigned char)((m - exts_at - 2) >> 8);
@@ -685,9 +701,14 @@ static void *server_half(void *arg) {
 
     unsigned char rec[5 + 256];
     rec[0] = 0x16; rec[1] = 0x03; rec[2] = 0x03;
-    rec[3] = (unsigned char)(m >> 8); rec[4] = (unsigned char)m;
-    memcpy(rec + 5, sh, m);
-    if (wr_all(s->fd, rec, 5 + m)) return NULL;
+    for (size_t off = 0; off < m; ) {
+        size_t part = !off && pl->split_hello ? pl->split_hello : m - off;
+        if (part > m - off) return NULL;
+        rec[3] = (unsigned char)(part >> 8); rec[4] = (unsigned char)part;
+        memcpy(rec + 5, sh + off, part);
+        if (wr_all(s->fd, rec, 5 + part)) return NULL;
+        off += part;
+    }
 
     if (sc_hash_init(&s->tr, SC_SHA256) != 0) return NULL;
     sc_hash_update(&s->tr, ch, ch_n);
@@ -726,8 +747,26 @@ static void *server_half(void *arg) {
     ee[elist_at]     = (unsigned char)((en - elist_at - 2) >> 8);
     ee[elist_at + 1] = (unsigned char)(en - elist_at - 2);
     ee[1] = 0; ee[2] = (unsigned char)((en - 4) >> 8); ee[3] = (unsigned char)(en - 4);
+    if (pl->phase_fault == 12) ee[elist_at + 11] = 0; /* h2\0junk, length retained */
+    if (pl->phase_fault == 8) ee[elist_at + 1]++;
+    if (pl->phase_fault == 9) { ee[en++] = 0; ee[elist_at + 1]++; ee[3]++; }
+    if (pl->phase_fault == 10 && pl->alpn) ee[elist_at + 6]++;
+    if (pl->phase_fault == 11 && pl->alpn) {
+        size_t ext_n = en - elist_at - 2;
+        memcpy(ee + en, ee + elist_at + 2, ext_n); en += ext_n;
+        ee[elist_at + 1] = (unsigned char)(en - elist_at - 2); ee[3] = (unsigned char)(en - 4);
+    }
     if (send_enc(s, ee, en)) return NULL;
     sc_hash_update(&s->tr, ee, en);
+    if (pl->phase_fault == 1) {
+        if (send_enc(s, ee, en)) return NULL;
+        sc_hash_update(&s->tr, ee, en);
+    }
+    if (pl->phase_fault == 5) {
+        const unsigned char unknown[4] = { 99, 0, 0, 0 };
+        if (send_enc(s, unknown, sizeof(unknown))) return NULL;
+        sc_hash_update(&s->tr, unknown, sizeof(unknown));
+    }
 
 #if defined(STEER_HAVE_X509WRITE)
     /* ---- Certificate и CertificateVerify настоящей цепочкой (путь security=tls) ---- */
@@ -736,21 +775,20 @@ static void *server_half(void *arg) {
         unsigned char msg[3072];
         size_t mn = cert_msg(l, msg, sizeof(msg));
         if (!mn) return NULL;
-#ifdef MCRF_CERT_COMPRESSION49
-        if(pl->compressed_zlib49){
-            unsigned char encoded[4096];uLongf encoded_n=sizeof encoded;size_t decoded_n=mn-4;
-            if(compress2(encoded,&encoded_n,msg+4,(uLong)decoded_n,Z_BEST_SPEED)!=Z_OK||encoded_n+12>sizeof msg)return NULL;
-            size_t declared=decoded_n+(pl->compressed_bad_length49?1:0);mn=12+encoded_n;
-            msg[0]=0x19;msg[1]=(unsigned char)((mn-4)>>16);msg[2]=(unsigned char)((mn-4)>>8);msg[3]=(unsigned char)(mn-4);
-            msg[4]=0;msg[5]=1;msg[6]=(unsigned char)(declared>>16);msg[7]=(unsigned char)(declared>>8);msg[8]=(unsigned char)declared;
-            msg[9]=(unsigned char)(encoded_n>>16);msg[10]=(unsigned char)(encoded_n>>8);msg[11]=(unsigned char)encoded_n;
-            memcpy(msg+12,encoded,encoded_n);
+        if (pl->phase_fault == 4) {
+            unsigned char before[HLEN], early_cv[1024]; tr_snapshot(&s->tr, before);
+            size_t early_n = cv_msg(l, before, pl, early_cv, sizeof(early_cv));
+            if (!early_n || send_enc(s, early_cv, early_n)) return NULL;
+            sc_hash_update(&s->tr, early_cv, early_n);
         }
-#endif
         if (send_enc(s, msg, mn)) return NULL;
         sc_hash_update(&s->tr, msg, mn);
+        if (pl->phase_fault == 2) {
+            if (send_enc(s, msg, mn)) return NULL;
+            sc_hash_update(&s->tr, msg, mn);
+        }
 
-        if (!pl->no_cv) {
+        if (!pl->no_cv && pl->phase_fault != 4) {
             /* Хеш снимается ПОСЛЕ Certificate и ДО CertificateVerify — ровно то, что
              * подписывает сервер по RFC 8446 §4.4.3, и ровно то место, где клиент снимает
              * свой (tls13.c, разбор сообщения 0x0F). Ошибка на один шаг здесь дала бы
@@ -761,6 +799,10 @@ static void *server_half(void *arg) {
             if (!cn) return NULL;
             if (send_enc(s, msg, cn)) return NULL;
             sc_hash_update(&s->tr, msg, cn);
+            if (pl->phase_fault == 3) {
+                if (send_enc(s, msg, cn)) return NULL;
+                sc_hash_update(&s->tr, msg, cn);
+            }
         }
         goto finished;
     }
@@ -776,15 +818,20 @@ static void *server_half(void *arg) {
         return NULL;
     }
     if (pl->reality_ok) {
-        /* Временный сертификат Reality: ключ Ed25519 (любые 32 байта — его никто не проверяет
-         * как ключ) и поле подписи = HMAC-SHA512(authkey, ключ), где authkey — HKDF-SHA256 от
+        /* Временный сертификат Reality: настоящий ключ Ed25519 фикстуры и
+         * поле подписи = HMAC-SHA512(authkey, ключ), где authkey — HKDF-SHA256 от
          * ECDH(постоянный ключ сервера, эфемерный клиента) с солью Random[0..20) и info
          * «REALITY» (reality.go у Xray; клиентская половина — reality.c). DER — ровно столько,
          * сколько читает cert_reality_check: SEQUENCE { tbs с SPKI Ed25519, algid, BIT STRING }. */
         unsigned char shared[32], authkey[32], epub[32], sig[64];
         if (x25519_shared_ext(g_rs_priv, cpub, shared) != 0) return NULL;
         if (sc_hkdf(SC_SHA256, ch + 6, 20, shared, 32, "REALITY", 7, authkey, 32) != 0) return NULL;
-        for (int i = 0; i < 32; i++) epub[i] = (unsigned char)(0x40 + i);
+#if defined(STEER_HAVE_X509WRITE)
+        const unsigned char ed_seed[32] = {42};
+        if (tcg_ed25519_public(ed_seed, epub)) return NULL;
+#else
+        return NULL;
+#endif
         if (sc_hmac(SC_SHA512, authkey, 32, epub, 32, sig) != 0) return NULL;
         static const unsigned char spki[] = { 0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
                                               0x03, 0x21, 0x00 };
@@ -821,6 +868,8 @@ static void *server_half(void *arg) {
         sc_hash_update(&s->tr, cr, 36);
     }
 
+    if ((pl->reality_ok || pl->cert == 1) && !pl->no_cv && send_reality_cv(s, pl)) return NULL;
+
     /* ---- Finished ---- */
 #if defined(STEER_HAVE_X509WRITE)
 finished:;
@@ -833,7 +882,11 @@ finished:;
     unsigned char fin[4 + HLEN];
     fin[0] = 0x14; fin[1] = 0; fin[2] = 0; fin[3] = (unsigned char)HLEN;
     memcpy(fin + 4, vd, HLEN);
-    if (send_enc(s, fin, sizeof(fin))) return NULL;
+    if (pl->phase_fault == 6 || pl->phase_fault == 7) {
+        unsigned char tail[sizeof(fin) + 4]; memcpy(tail, fin, sizeof(fin));
+        memset(tail + sizeof(fin), 0, 4); tail[sizeof(fin)] = 4;
+        if (send_enc(s, tail, sizeof(fin) + (pl->phase_fault == 6 ? 4 : 1))) return NULL;
+    } else if (send_enc(s, fin, sizeof(fin))) return NULL;
     sc_hash_update(&s->tr, fin, sizeof(fin));
 
     if (pl->upg) { s->rc = app_phase(s); return NULL; }
@@ -1020,6 +1073,47 @@ static void heap_check_selftest(void) {
 #endif
 }
 
+/* В момент отказа шифрования ни один кусок рукопожатия не должен уйти узлу. Отказ подставляется
+ * через -Wl,--wrap=sc_aead_seal (VLESS_SEAL_FAULT); без него проверяются только ошибки набивки. */
+#ifdef VLESS_SEAL_FAULT
+static _Thread_local int fail_seal;
+int __real_sc_aead_seal(struct sc_aead *, const unsigned char[12], const void *, size_t,
+                        unsigned char *, size_t, unsigned char[16]);
+int __wrap_sc_aead_seal(struct sc_aead *k, const unsigned char nonce[12], const void *aad,
+                        size_t aad_n, unsigned char *buf, size_t n, unsigned char tag[16]) {
+    if (fail_seal && !--fail_seal) return -1;
+    return __real_sc_aead_seal(k, nonce, aad, aad_n, buf, n, tag);
+}
+#endif
+static int hello_writes;
+static int hello_write(struct transport *t, const unsigned char *data, size_t n) {
+    (void)t; (void)data; (void)n;
+    hello_writes++;
+    return TR_EIO;
+}
+static void venc_failure(void) {
+    static const struct transport_ops sink = { .write = hello_write };
+    struct transport t = { .fr = &sink };
+#define ENC(pad) "mlkem768x25519plus.native.1rtt." pad ".xNlHRs0RY8mJhMhOVWRxg8ykpZmqHrjKQqm3-1lQF3E"
+    struct tr_node node = { .encryption = ENC("100-64-64") };
+#ifdef VLESS_SEAL_FAULT
+    for (int i = 1; i <= 4; i++) {
+        hello_writes = 0;
+        fail_seal = i;
+        check("рукопожатие: ошибка шифрования", TR_EIO, tr_venc_open(&t, &node, 1));
+        check("шифрование вызвано", 0, fail_seal);
+        check("после ошибки шифрования ничего не записано", 0, hello_writes);
+    }
+#endif
+    hello_writes = 0;
+    node.encryption = ENC("100-40000-40000.100-0-0.100-40000-40000");
+    check("длина набивки больше двух байт", TR_EVENC, tr_venc_open(&t, &node, 1));
+    node.encryption = ENC("100-64-64x");
+    check("мусор после числа в набивке", TR_EVENC, tr_venc_open(&t, &node, 1));
+    check("при неверной набивке ничего не записано", 0, hello_writes);
+#undef ENC
+}
+
 int main(void) {
     /* Серверная половина пишет в сокет, который клиент уже закрыл, — на отказе проверки он
      * закрывается, не дочитав. Без этого стенд умирал бы от SIGPIPE вместо того, чтобы
@@ -1027,6 +1121,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
     heap_check_selftest();
+    venc_failure();
 
     struct vless_node node;
     node_reality(&node, "tcp");
@@ -1112,6 +1207,7 @@ int main(void) {
      * http/1.1» — Hello у tcp шагом не тронут). У ws и httpupgrade — всё до данных: ALPN один
      * http/1.1, запрос Upgrade с путём без ed, ответ 101 и первые данные ОДНОЙ записью TLS (остаток
      * не теряется), ответ клиента дошёл — у ws кадром с маской. */
+#if defined(STEER_HAVE_X509WRITE)
     if (xc_x25519_keypair(g_rs_priv, g_rs_pub) != 0) {
         printf("%-64s %s\n", "пара сервера Reality", "ПРОВАЛ");
         fails++;
@@ -1156,15 +1252,28 @@ int main(void) {
             snprintf(what, sizeof(what), "reality + %s: в куче ничего не осталось", rtype[u]);
             check(what, 0, LEAK_CHECK());
         }
+        static const char *bad_cv[] = {"tampered signature","wrong signing key","wrong transcript","missing CV"};
+        for (unsigned k = 0; k < 4; k++) {
+            struct plan bad = {.name="REALITY CV rejection",.reality_ok=1,
+                .cv_bad_sig=k==0,.cv_wrong_key=k==1,.cv_bad_transcript=k==2,.no_cv=k==3};
+            struct vless_node rn;node_reality(&rn,"tcp");b64url(g_rs_pub,32,rn.pbk);
+            char what[160];int fd0=fd_count();
+            int rc=run_case(&bad,&rn,NULL,0,NULL);
+            snprintf(what,sizeof(what),"REALITY CV %s rejected",bad_cv[k]);check(what,TLS13_ECERT,rc);
+            check("REALITY CV rejection: descriptors drained",fd0,fd_count());
+            check("REALITY CV rejection: no leaked allocations",0,LEAK_CHECK());
+        }
     }
+
+#else
+    printf("REALITY success/CV fixtures skipped: build with STEER_HAVE_X509WRITE and fixture signing profile\n");
+#endif
 
     /* ---- security=tls со своими корнями (R-118) ---------------------------------
      *
      * Здесь и только здесь проверка сервера может ПРОЙТИ, а значит только здесь достижимы
      * успешное установление целиком и ветвь ENOH2 — та, ради которой в клиенте появился
-     * vless_close вместо close(fd). Корни отдаются движку швом g_cert_roots; хранилище
-     * одно на весь процесс, потому что certverify.c разбирает его под pthread_once
-     * (I-217), и второе тут не подействовало бы. */
+     * vless_close вместо close(fd). Корни отдаются движку швом g_cert_roots. */
 #if defined(STEER_HAVE_X509WRITE)
     if (chain_build() != 0) {
         printf("%-64s %s\n", "выпуск своей цепочки X.509", "ПРОВАЛ");
@@ -1173,7 +1282,7 @@ int main(void) {
         g_cert_roots = g_roots_file;
 
         /* Прогрев второй половины: первое рукопожатие с проверкой цепочки тянет за собой
-         * разбор хранилища корней под pthread_once — 
+         * разбор хранилища корней —
          * он остаётся в куче навсегда по замыслу (см. roots_load), и без прогрева первая
          * же проверка кучи показала бы его утечкой. */
         {
@@ -1182,6 +1291,31 @@ int main(void) {
             node_tls(&w, "tcp");
             int rc = run_case(&warm, &w, NULL, 0, NULL);
             check("прогрев tls: цепочка сошлась, соединение установлено", 0, rc);
+        }
+
+        /* Valid record keys and signed transcript: failures must be parser decisions. */
+        for (size_t cut = 2; cut <= 90; cut += 44) {
+            struct plan split = {.chain = LEAF_OK, .split_hello = cut};
+            struct vless_node w;
+            node_tls(&w, "tcp");
+            check("TLS: ServerHello в двух записях, подпись и Finished сошлись", 0,
+                  run_case(&split, &w, NULL, 0, NULL));
+        }
+        for (int fault = 1; fault <= 16; fault++) {
+            struct plan malformed = {.name="strict TLS phase/EE", .chain=LEAF_OK,
+                .phase_fault=fault, .alpn=fault == 12 ? "h2xjunk" : fault == 13 ? "ftp" : "h2"};
+            struct vless_node node; node_tls(&node, "grpc");
+            char name[96]; snprintf(name, sizeof(name), "strict TLS phase/EE case %d", fault);
+            check(name, TLS13_EBADREC, run_case(&malformed, &node, NULL, 0, NULL));
+        }
+
+        {
+            /* Identical mandatory REALITY0807 proof has no generic TLS exception. */
+            struct plan ed = {.name="unoffered0807 outside REALITY", .reality_ok=1};
+            struct vless_node node; node_tls(&node,"tcp"); char reason[256]={0};
+            check("standard TLS rejects unoffered0807", TLS13_ECERT,
+                  run_case(&ed,&node,reason,sizeof(reason),NULL));
+            check_str("standard TLS unoffered0807 diagnostic", "которого мы не предлага", reason);
         }
 
         static const struct plan tls_plans[] = {
@@ -1337,7 +1471,7 @@ int main(void) {
             struct vless_node tn;
             node_tls(&tn, "ws");
             int rc = run_case(&up, &tn, NULL, 0, NULL);
-            check("tls + ws: сервер выбрал h2 — отказ TR_ENOH1", TR_ENOH1, rc);
+            check("tls + ws: unoffered h2 rejected in TLS negotiation", TLS13_EBADREC, rc);
         }
         g_cert_roots = NULL;
         chain_free();
@@ -1364,12 +1498,17 @@ int main(void) {
         g_give_fd = sv[0];
         g_tcp_dial = fake_dial;
         struct transport c;
+        /* Повторно используемый слот: неиспользуемые части должны остаться нетронутыми,
+         * и открытие/закрытие не должно читать оттуда старые указатели. */
+        memset(&c, 0xa5, sizeof(c));
         int rc = vless_connect(&plain, &c, 3);
         g_tcp_dial = NULL;
         check("security=none поверх tcp: соединение установлено", 0, rc);
         check("security=none: TLS не разворачивался", 1, c.link.plain);
         if (rc == 0) transport_close(&c);
         check("security=none: дескриптор закрыт vless_close", -1, c.link.fd);
+        check("security=none: буфер TLS не тронут", 0xa5, c.link.tls.rbuf[0]);
+        check("security=none: буфер второй связи не тронут", 0xa5, c.xh.up.link.tls.rbuf[0]);
         close(sv[1]);
         check("security=none: в куче ничего не осталось", 0, LEAK_CHECK());
     }

@@ -1,16 +1,13 @@
 /* Дайлер VLESS: как стек туннеля (stack.c) везёт потоки клиента к узлу VLESS.
  *
- * Всё, что здесь, жило прямо в цикле туннеля (tunnel.c) — в upstream_send, downstream_pump,
- * udp_downstream и в заводе соединения на SYN, — пока цикл был сварен с VLESS. При выделении
- * стека (шаг 2 выпуска 1.10) оно переехало сюда без изменений в поведении: те же байты на
- * проводе, те же строки журнала, тот же порядок. Стек видит только таблицу vless_dialer.
+ * Стек видит только таблицу vless_dialer.
  *
  * Сессия — struct vl_sess (vldial.h): состояние потока (заголовок, Vision, сборка датаграммы) и
  * связь с узлом (struct transport). Связь можно установить заранее — адрес назначения в VLESS
  * едет в заголовке запроса вместе с первыми данными, а до того связь ничья (DC_PRECONNECT), —
  * поэтому у стека есть пул запасных связей, и take переселяет из запасной только связь.
  *
- * При выпуске 1.10 (шаг 4) этот файл уходит в бинарник модуля steer-vless.
+ * Файл входит в бинарник модуля steer-vless.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -19,10 +16,6 @@
 #include <time.h>
 #include <pthread.h>
 #include <sys/random.h>
-#ifdef __ANDROID__
-#include <android/log.h>
-#include <stdatomic.h>
-#endif
 
 #include "vless.h"
 #include "vless_proto.h"
@@ -42,22 +35,6 @@ _Static_assert(TUNNEL_BUF >= VLESS_MIN_RECV_CAP + 2048,
 static int g_trace;
 #define TR(...) do { if (g_trace) fprintf(stderr, "tun: " __VA_ARGS__); } while (0)
 
-void vl_set_trace(int on) { g_trace = on; }
-
-/* Fixed stage/code diagnostics only. Never emit a node, URL, UUID, key, SNI or
- * packet. Bounded once per stage/code per disposable worker generation. */
-static void p049_stage(unsigned stage,int code) {
-#ifdef __ANDROID__
-    static atomic_uint reported[4];
-    unsigned slot=(unsigned)(code<0?-code:code)%32;
-    unsigned bit=1u<<slot;
-    if(stage<4&&!(atomic_fetch_or(&reported[stage],bit)&bit))
-        __android_log_print(ANDROID_LOG_INFO,"McrfSteerP049","stage=%u code=%d",stage,code);
-#else
-    (void)stage;(void)code;
-#endif
-}
-
 /* ---- узел ------------------------------------------------------------------------------ */
 
 static const char *vl_peer(const void *ctx) {
@@ -67,7 +44,7 @@ static const char *vl_peer(const void *ctx) {
 
 static void vl_describe(const void *ctx, char *out, size_t n) {
     const struct vless_node *node = ctx;
-    snprintf(out, n, "%s (%s:%u %s%s)", node->name, node->host, node->port, node->type,
+    snprintf(out, n, "%s (%s:%u %s%s)", node->name, vless_host_fmt(node->host).s, node->port, node->type,
              node->flow[0] ? " +vision" : "");
 }
 
@@ -77,9 +54,7 @@ static void vl_describe(const void *ctx, char *out, size_t n) {
  * из активных узлов шло соединение. */
 static int vl_connect(const void *ctx, void *sess, int timeout_s) {
     struct vl_sess *s = sess;
-    int rc=vless_connect(ctx, &s->t, timeout_s);
-    p049_stage(0,rc);
-    return rc;
+    return vless_connect(ctx, &s->t, timeout_s);
 }
 
 /* Связь из запасной сессии — в сессию соединения. Копируется только struct transport: UUID и
@@ -91,6 +66,14 @@ static int vl_connect(const void *ctx, void *sess, int timeout_s) {
 static void vl_take(void *dst, void *src) {
     struct vl_sess *d = dst;
     struct vl_sess *s = src;
+    if (s->t.link.plain && !s->t.enc && s->t.fr && !strcmp(s->t.fr->name, "tcp")) {
+        /* Как в transport_open для plain TCP: не материализуем страницы буферов,
+         * которые не используются этой связью. У TCP нет самоуказателей. */
+        memcpy(&d->t.link, &s->t.link, offsetof(struct tr_link, tls));
+        d->t.fr = s->t.fr;
+        d->t.enc = NULL;
+        return;
+    }
     memcpy(&d->t, &s->t, sizeof(d->t));
     transport_moved(&d->t);
 }
@@ -111,14 +94,19 @@ static void vl_clear(void *sess) {
     struct vl_sess *s = sess;
     s->header_sent = 0;
     s->established = 0;
-    memset(&s->response,0,sizeof(s->response));
+    s->tail_error = 0;
+    memset(&s->response, 0, sizeof(s->response));
     s->t.link.fd = -1;
     memset(&s->vis, 0, sizeof(s->vis));
     s->dg_want = s->dg_have = 0;
     s->dg_skip = 0;
     s->lenb_n = 0;
+    s->xudp = 0;
     s->xs = 0;
     s->xdiscard = 0;
+    free(s->utail);
+    s->utail = NULL;
+    s->utail_n = s->utail_off = 0;
     free(s->dgbig);
     s->dgbig = NULL;
 }
@@ -130,7 +118,7 @@ static int vl_fd(const void *sess) {
 
 static int vl_has_data(const void *sess) {
     const struct vl_sess *s = sess;
-    return transport_has_data(&s->t);
+    return s->tail_error || transport_has_data(&s->t);
 }
 
 static int vl_aux_fd(const void *sess) {
@@ -138,9 +126,9 @@ static int vl_aux_fd(const void *sess) {
     return transport_aux_fd(&s->t);
 }
 
-static int vl_aux_drain(void *sess) {
-    struct vl_sess *s = sess;
-    return transport_aux_drain(&s->t);
+static size_t vl_aux_pending(const void *sess) {
+    const struct vl_sess *s = sess;
+    return transport_aux_pending(&s->t);
 }
 
 /* ---- поток ----------------------------------------------------------------------------- */
@@ -161,31 +149,32 @@ static void node_id_refused(const struct vless_node *node, const char *what) {
 }
 
 static int vl_flow_open(const void *ctx, void *sess, const struct flow_key *k, int udp) {
-    (void)k;
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
     s->header_sent = 0;
     s->established = 0;
-    memset(&s->response,0,sizeof(s->response));
+    s->tail_error = 0;
+    memset(&s->response, 0, sizeof(s->response));
     if (vless_uuid_parse(node->uuid, s->uuid) != 0) {
         node_id_refused(node, udp ? "соединение UDP" : "соединение TCP");
         return -1;
     }
-    /* У UDP Vision заводим только для узла с flow: там UDP идёт командой Mux с рамками XUDP поверх
-     * потока Vision (vl_send). Без flow в запросе UDP flow не объявлен, кадров не будет ни в ту, ни
-     * в другую сторону. */
-    if (!udp || node->flow[0]) vision_init(&s->vis, s->uuid);
+    /* Xray, proxy/vless/outbound, singleXUDP. Порт назначения виден здесь,
+     * а при разборе ответа его уже нет. Явная кодировка важнее автовыбора. */
+    s->xudp = udp && (node->xudp == VLESS_UDP_XUDP ||
+              (node->xudp == VLESS_UDP_AUTO && (node->flow[0] || (k->dport != 53 && k->dport != 443))));
+    if (node->flow[0] && (!udp || s->xudp)) vision_init(&s->vis, s->uuid);
     return 0;
 }
 
 /* ---- XUDP: UDP по vision-записи (Mux.Cool, как клиент Xray) ---------------------------------------
  *
- * Сервер не принимает UDP-запрос (команда 2) к учётной записи с flow=xtls-rprx-vision: Xray-core
+ * Сервер не принимает UDP-запрос (команда 2) с дополнением flow=xtls-rprx-vision: Xray-core
  * отвечает «doesn't support UDP», sing-box сверяет flow с записью для любой команды и отвергает и
  * пустой, и vision. Собственный клиент Xray ходит иначе (proxy/vless/outbound/outbound.go: при
  * vision команда UDP заменяется на Mux со службой v1.mux.cool:666): поток Mux.Cool с рамками XUDP
  * (common/xudp), а весь поток обёрнут Vision, как у TCP. Так и здесь, для узлов с flow.
- * Узлы без flow остаются на команде 2: она проще, короче на проводе и принимается всеми серверами.
+ * У XUDP без flow рамки те же, без обёртки Vision. Команда 2 всегда идёт без flow и без рамок.
  *
  * Рамка (общий вид у Mux.Cool, common/mux/frame.go):
  *   [длина метаданных u16][идентификатор сессии u16 = 0][статус u8][опции u8][...]  [длина данных u16][данные]
@@ -217,11 +206,13 @@ static void xudp_gid(const struct flow_key *k, unsigned char gid[8]) {
     pthread_once(&g_xudp_once, xudp_key_init);
     uint64_t h = 1469598103934665603ULL;               /* FNV-1a, 64 бита */
     unsigned char in[16 + 16 + 2];
+    size_t il = 16;
     memcpy(in, g_xudp_key, 16);
-    size_t ip_n=flow_is6(k)?16u:4u;
-    memcpy(in+16,flow_is6(k)?k->src6:(const unsigned char *)&k->src,ip_n);
-    in[16+ip_n]=(unsigned char)(k->sport>>8);in[17+ip_n]=(unsigned char)k->sport;
-    for (size_t i = 0; i < 18+ip_n; i++) { h ^= in[i]; h *= 1099511628211ULL; }
+    memcpy(in + il, flow_src_bytes(k), flow_alen(k));
+    il += flow_alen(k);
+    in[il++] = (unsigned char)(k->sport >> 8);
+    in[il++] = (unsigned char)k->sport;
+    for (size_t i = 0; i < il; i++) { h ^= in[i]; h *= 1099511628211ULL; }
     h ^= h >> 32;
     for (int i = 0; i < 8; i++) gid[i] = (unsigned char)(h >> (56 - 8 * i));
 }
@@ -237,7 +228,7 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
         in += 2;
         n -= 2;
         if (dl > n) return 0;
-        unsigned char meta[40];
+        unsigned char meta[52];
         size_t m = 0;
         meta[m++] = 0; meta[m++] = 0;                  /* идентификатор сессии: одна, нулевая */
         if (first) {
@@ -246,10 +237,9 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
             meta[m++] = 2;                             /* сеть: UDP */
             meta[m++] = (unsigned char)(k->dport >> 8);
             meta[m++] = (unsigned char)k->dport;       /* порт, затем тип адреса и адрес */
-            size_t ip_n=flow_is6(k)?16u:4u;
-            meta[m++]=flow_is6(k)?VLESS_ADDR_IPV6:VLESS_ADDR_IPV4;
-            memcpy(meta+m,flow_is6(k)?k->dst6:(const unsigned char *)&k->dst,ip_n);
-            m+=ip_n;
+            meta[m++] = k->v6 ? VLESS_ADDR_IPV6 : VLESS_ADDR_IPV4;
+            memcpy(meta + m, flow_dst_bytes(k), flow_alen(k));
+            m += flow_alen(k);
             xudp_gid(k, meta + m);
             m += 8;
             first = 0;
@@ -272,13 +262,78 @@ static size_t xudp_frames(const struct flow_key *k, int first, const unsigned ch
     return o;
 }
 
-/* Самая большая датаграмма клиента, которую мы несём узлу. Отправка склеивает заголовок запроса,
- * кадр Vision или рамку XUDP и саму датаграмму в ОДИН буфер записи TUNNEL_BUF — одним куском
- * обязательно, окно h2 принимает либо всё, либо ничего, — и обёртки не должны его переполнить:
- * иначе датаграмма крупнее ломала бы поток (SEND_FATAL), а не терялась. Запас тот же, что у
- * TCP (TUNNEL_BUF - 2048 в стеке: заголовок и обёртка Vision), и ещё 512 под рамку XUDP и длину.
- * В обратную сторону предел шире — UDP_DGRAM_ABS: приём собирает датаграмму в куче по её длине. */
-#define VL_DGRAM_UP (TUNNEL_BUF - 2048 - 512)
+/* Самая большая датаграмма клиента, которую мы несём узлу: всё, что бывает в UDP по IPv4.
+ *
+ * Формат провода предела не ставит: и команда 2, и рамка XUDP несут длину двумя байтами (до 65535),
+ * как у Xray (proxy/vless/encoding: PacketWriter, common/xudp). Предел старого кода был не в формате,
+ * а в буфере записи TUNNEL_BUF — «одним куском обязательно, окно h2 принимает либо всё, либо ничего» —
+ * и датаграмма крупнее ~14,8 КБ давала SEND_FATAL и рвала сессию. Теперь буферы сборки рассчитаны на
+ * датаграмму целиком (VL_WBUF), а запись крупнее VL_PIECE уходит кусками (vl_write): окно h2
+ * закрылось посреди неё — остаток держит сессия (utail) и дошлёт при следующей отправке или чтении,
+ * потому что окно сервера может быть меньше датаграммы вовсе (у Go-серверов 64 КБ) и «всё или
+ * ничего» не прошло бы никогда. Кусок записи — не больше записи TLS и сообщения gRPC. */
+#define VL_DGRAM_UP UDP_DGRAM_ABS
+#define VL_WBUF (UDP_DGRAM_ABS + 1024)  /* датаграмма, заголовок запроса, рамка XUDP, кадр Vision */
+#define VL_PIECE 16384
+
+/* Остаток записи, не вошедший в окно. 0 — ушёл или нечего слать; H2_EWINDOW — окно всё ещё закрыто;
+ * иначе — ошибка транспорта. */
+static int vl_tail_flush(struct vl_sess *s) {
+    if (s->tail_error) return s->tail_error;
+    while (s->utail_off < s->utail_n) {
+        size_t m = s->utail_n - s->utail_off;
+        if (m > VL_PIECE) m = VL_PIECE;
+        int rc = transport_write(&s->t, s->utail + s->utail_off, m);
+        if (rc) return rc;
+        s->utail_off += m;
+    }
+    free(s->utail);
+    s->utail = NULL;
+    s->utail_n = s->utail_off = 0;
+    return 0;
+}
+
+/* WINDOW_UPDATE мог быть единственным событием. Досылаем остаток сразу
+ * после чтения с основной связи или со связи выгрузки XHTTP. */
+static int vl_resume_tail(struct vl_sess *s) {
+    if (!s->utail) return 0;
+    int rc = vl_tail_flush(s);
+    if (rc == H2_EWINDOW) return 0;
+    if (rc) {
+        s->tail_error = (int16_t)rc;
+        s->established |= 4u;
+    }
+    return rc;
+}
+
+static int vl_aux_drain(void *sess) {
+    struct vl_sess *s = sess;
+    int rc = transport_aux_drain(&s->t);
+    return rc ? rc : vl_resume_tail(s);
+}
+
+/* Запись узлу. Датаграмма крупнее VL_PIECE уходит кусками; первый кусок — всё или ничего (H2_EWINDOW —
+ * ушло НИЧЕГО, вызывающий откатывает Vision и возвращает SEND_AGAIN), а остаток при закрытом окне
+ * принимает сессия: датаграмма уже пошла, её середина не может потеряться. */
+static int vl_write(struct vl_sess *s, const unsigned char *b, size_t n, int udp) {
+    if (!udp || n <= VL_PIECE) return transport_write(&s->t, b, n);
+    size_t off = 0;
+    while (off < n) {
+        size_t m = n - off < VL_PIECE ? n - off : VL_PIECE;
+        int rc = transport_write(&s->t, b + off, m);
+        if (rc == H2_EWINDOW && off) {
+            s->utail = malloc(n - off);
+            if (!s->utail) return TR_EIO;
+            memcpy(s->utail, b + off, n - off);
+            s->utail_n = n - off;
+            s->utail_off = 0;
+            return 0;
+        }
+        if (rc) return rc;
+        off += m;
+    }
+    return 0;
+}
 
 /* Куда собирать датаграмму длиной want: в dg, а крупнее — в кучу. NULL — памяти нет; вызывающий
  * тогда выбрасывает датаграмму по длине, как слишком крупную (поток остаётся). Размер кучи —
@@ -376,19 +431,23 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
                    const unsigned char *data, size_t n) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
+    if(s->header_sent & 2u)return SEND_FATAL;
     /* Буфер нужен ТОЛЬКО чтобы приклеить заголовок или кадр Vision к данным одной записью.
      * Когда клеить нечего — а это обычный случай, потому что заголовок уходит один раз на
      * соединение, а Vision заканчивает набивку первым же кадром, — данные отдаются прямо из
      * пакета, без копии вовсе. */
-    static __thread unsigned char out[TUNNEL_BUF];
+    static __thread unsigned char out[VL_WBUF];
     const unsigned char *body = data;
     size_t len = 0;
 
-    /* UDP к узлу с flow: рамки XUDP вместо датаграмм с длиной, см. блок XUDP выше. Данные, которые
-     * пришли обрамлёнными dgram_frame, переупаковываются в xb; дальше путь общий с TCP — Vision, запись. */
-    const int xudp = udp && node->flow[0];
-    if (xudp) {
-        static __thread unsigned char xb[TUNNEL_BUF];
+    if (udp && s->utail) {
+        /* Хвост прошлой датаграммы обязан уйти первым: новая внутри него разрезала бы кадр. */
+        int tr = vl_tail_flush(s);
+        if (tr == H2_EWINDOW) return SEND_AGAIN;
+        if (tr) return SEND_FATAL;
+    }
+    if (s->xudp) {
+        static __thread unsigned char xb[VL_WBUF];
         size_t xn = xudp_frames(k, !s->header_sent, data, n, xb, sizeof xb);
         if (!xn) return SEND_FATAL;
         data = xb;
@@ -404,20 +463,10 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     } else if (!s->header_sent) {
         /* Адрес назначения берём из пакета: имени у нас нет, клиент уже разрешил его сам
          * (или через наш резолвер, который вернул fake-IP и подменит адрес в DNAT). */
-        unsigned char ip4[4];
-        memcpy(ip4, &k->dst, 4);
-        /* Поток UDP объявляется командой 2 и БЕЗ flow.
-         *
-         * Vision (xtls-rprx-vision) — это про TCP: он подменяет копирование потока после
-         * рукопожатия, а у датаграмм такого потока нет. Xray это и требует: аккаунту с
-         * flow=xtls-rprx-vision он запрещает vision на TCP-запросе без flow, но UDP-запрос
-         * с пустым flow принимает — именно так ходит UDP у самого Xray. Прислать здесь flow
-         * значило бы получить закрытый поток без внятной причины.
-         *
-         * dport уже в хостовом порядке — см. комментарий в tun.h. */
-        len = vless_build_request_ip(s->uuid, udp ? VLESS_CMD_UDP : VLESS_CMD_TCP,
-                                  NULL, flow_is6(k)?k->dst6:ip4, flow_is6(k)?6:4, k->dport,
-                                  udp ? NULL : node->flow, out, sizeof(out));
+        /* Для обычного UDP — команда 2 без flow. Порт в порядке хоста (tun.h). */
+        len = vless_build_request_a(s->uuid, udp ? VLESS_CMD_UDP : VLESS_CMD_TCP,
+                                    NULL, flow_dst_bytes(k), flow_alen(k), k->dport,
+                                    udp ? NULL : node->flow, out, sizeof(out));
         if (!len) return SEND_FATAL;
     }
 
@@ -441,15 +490,23 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
      *
      * Шестьдесят четыре байта копии против невоспроизводимой поломки протокола. */
     struct vision vis_before = s->vis;
-    if (node->flow[0] && !s->vis.sent_end && n) {
-        size_t fn = vision_wrap(&s->vis, data, n, out + len, sizeof(out) - len);
+    if (node->flow[0] && (!udp || s->xudp) && !s->vis.sent_end && n) {
+        /* Длина кадра Vision — два байта: что не влезло (рамка XUDP крупной датаграммы), идёт следом
+         * без обёртки, потому что после первого кадра end поток чистый. */
+        size_t wn = n > 0xFFFF ? 0xFFFF : n;
+        size_t fn = vision_wrap(&s->vis, data, wn, out + len, sizeof(out) - len);
         if (!fn) return SEND_FATAL;
         len += fn;
+        if (wn < n) {
+            if (len + n - wn > sizeof(out)) return SEND_FATAL;
+            memcpy(out + len, data + wn, n - wn);
+            len += n - wn;
+        }
         body = out;
     } else if (len) {
         /* Заголовок уже лежит в out — данные приклеиваем к нему. */
         if (len + n > sizeof(out)) return SEND_FATAL;
-        memcpy(out + len, data, n);
+        if (n) memcpy(out + len, data, n);
         len += n;
         body = out;
     } else {
@@ -457,7 +514,7 @@ static int vl_send(const void *ctx, void *sess, const struct flow_key *k, int ud
     }
 
     /* Через транспорт: упаковку (tcp, grpc, xhttp) знает он, а не дайлер. */
-    int rc = transport_write(&s->t, body, len);
+    int rc = vl_write(s, body, len, udp);
     if (rc == H2_EWINDOW) {
         /* Окно HTTP/2 закрыто: сервер не успевает принимать. Это НЕ отказ — это то, для
          * чего управление потоком и существует. Ничего не ушло (h2_write либо отправляет
@@ -511,8 +568,17 @@ static size_t vl_dgram_frame(const unsigned char *p, size_t n, unsigned char *ou
 static int vl_read(void *sess, unsigned char *buf, size_t cap, const unsigned char **data,
                    size_t *got) {
     struct vl_sess *s = sess;
-    int rc=transport_read_zc(&s->t, buf, cap, data, got);
-    if(rc)p049_stage(1,rc);
+    if (s->tail_error) { *got = 0; return s->tail_error; }
+    int rc = transport_read_zc(&s->t, buf, cap, data, got);
+    if (!rc) {
+        /* Стек при отказе чтения пропускает deliver. Сначала отдаём принятый
+         * ответ, затем возвращаем сохранённую ошибку, не повторяя запись. */
+        int tr = vl_resume_tail(s);
+        return *got ? 0 : tr;
+    }
+    int partial_vision=s->vis.rx_data_left||s->vis.rx_pad_left||s->vis.rx_hdr_n||
+        (!s->vis.recv_uuid_seen && !s->vis.recv_done && s->vis.rx_pre_n);
+    s->established |= transport_read_end(&s->t,rc)==1 && (s->established & 1u) && !partial_vision?2u:4u;
     return rc;
 }
 
@@ -587,7 +653,7 @@ static int udp_downstream(struct vl_sess *s, const unsigned char *d, size_t n,
     return 0;
 }
 
-static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char *rx, size_t got,
+static int vl_deliver_in(const void *ctx, void *sess, int udp, const unsigned char *rx, size_t got,
                       dialer_emit_fn emit, void *arg) {
     const struct vless_node *node = ctx;
     struct vl_sess *s = sess;
@@ -603,29 +669,29 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
     const unsigned char *cur = rx;
     size_t left = got;
 
-    if (!s->established) {
+    if (!(s->established & 1u)) {
         size_t skip = 0;
-        int header=vless_response_feed(&s->response,cur,left,&skip);
-        if(header==VLESS_EAGAIN)return 0;
+        int header = vless_response_feed(&s->response, cur, left, &skip);
+        if (header == VLESS_EAGAIN) return 0;
         if (header != 0) {
-            p049_stage(2,header);
             TR("ответ VLESS не разобран (%zu байт)\n", left);
             return -1;
         }
         cur += skip;
         left -= skip;
-        s->established = 1;
-        p049_stage(2,0);
+        s->established |= 1u;
         TR("заголовок ответа снят (%zu байт), осталось %zu\n", skip, left);
     }
 
-    /* UDP к узлу с flow: кадры Vision, а в них рамки XUDP. */
-    if (udp && node->flow[0]) {
+    if (udp && !s->xudp) return udp_downstream(s, cur, left, emit, arg);
+    if (udp && !node->flow[0]) return xudp_downstream(s, cur, left, emit, arg);
+    /* XUDP с flow: кадры Vision, а в них рамки XUDP. */
+    if (udp) {
         while (left) {
             size_t used = 0, pl_n = 0;
             const unsigned char *pl = NULL;
             int ur = vision_unwrap(&s->vis, cur, left, &used, &pl, &pl_n);
-            if (ur == VISION_EPROTO) {p049_stage(3,ur);return -1;}
+            if (ur == VISION_EPROTO) return -1;
             if (ur != 0 || (!used && !pl_n)) break;
             cur += used;
             left -= used;
@@ -633,10 +699,6 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
         }
         return 0;
     }
-    /* Дальше пути расходятся: у TCP это поток в кадрах Vision, у UDP без flow — датаграммы с
-     * двухбайтовой длиной и без всякого Vision (его в запросе UDP мы не объявляли). */
-    if (udp)
-        return left ? udp_downstream(s, cur, left, emit, arg) : 0;
 
     while (left) {
         const unsigned char *p = cur;
@@ -657,7 +719,6 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
              * дорогая работа на этом железе) и выбрасывал целиком, а клиент ждал ответа,
              * которого не будет, пока слот не уберут по простою в 120 секунд. */
             if (ur == VISION_EPROTO) {
-                p049_stage(3,ur);
                 TR("недопустимый кадр Vision: рвём соединение, осталось %zu\n", left);
                 return -1;
             }
@@ -688,17 +749,28 @@ static int vl_deliver(const void *ctx, void *sess, int udp, const unsigned char 
      * знает только этот код. */
     /* Под VLESS encryption прямого копирования не бывает: записи слоя шифрования остаются записями
      * до конца соединения (у Xray там CanSpliceCopy = 3, и сервер команду не шлёт). */
-    if (s->vis.recv_direct && !s->t.link.rx_direct && !s->t.enc) {
+    if (s->vis.recv_direct && s->vis.recv_done && !s->t.link.rx_direct && !s->t.enc) {
         transport_direct(&s->t);
         TR("сервер перешёл на прямое копирование — читаем сокет как есть\n");
     }
     return 0;
 }
 
+static int vl_deliver(const void *ctx,void *sess,int udp,const unsigned char *rx,size_t got,
+                      dialer_emit_fn emit,void *arg) {
+    int rc=vl_deliver_in(ctx,sess,udp,rx,got,emit,arg);
+    if(rc)((struct vl_sess *)sess)->established|=4u;
+    return rc;
+}
+
 /* ---- подъём ---------------------------------------------------------------------------- */
 
-int vless_tunnel_run(struct output *o, const struct pool_cfg *pc,
-                     void (*ready)(void *arg, const char *dev), void *arg) {
+/* При старой net1 даже eager loader должен дойти до конструктора s2pcheck,
+ * а не упасть раньше с undefined symbol. Никакого отката на старый сторож. */
+extern __typeof__(pool_run_with_extensions) pool_run_with_extensions __attribute__((weak));
+
+int vless_tunnel_run(const struct tun_out *o, const struct pool_cfg *pc,
+                     const struct pool_watch_extensions *watch, void (*ready)(void *arg, const char *dev), void *arg) {
     /* Идентификатор узла — ДО устройства и потоков, пока узел ещё можно назвать. Дальше он
      * разбирается заново на каждое соединение (vl_flow_open), и отказ там означал бы туннель,
      * который поднят, но закрывает всё подряд (I-097). */
@@ -712,7 +784,15 @@ int vless_tunnel_run(struct output *o, const struct pool_cfg *pc,
     g_trace = getenv("STEER_TUN_TRACE") != NULL;
     /* Узлы соединений выбирает пул (src/tunnel/pool.c): активных может быть несколько, у каждого
      * соединения свой, и замена умершего — без перезапуска процесса. */
-    return pool_run(o, pc, ready, arg);
+    const char *halfclose = getenv("STEER_TUN_TCP_HALFCLOSE");
+    const struct stack_flow_extensions *extensions =
+        halfclose && !strcmp(halfclose, "1") ? vless_flow_extensions() : NULL;
+    if (!watch) return pool_run_ex(o, pc, extensions, ready, arg);
+    if (!pool_run_with_extensions) {
+        fprintf(stderr, "steer: net1 не предоставляет расширение сторожа пула (ABI 1.6) — обновите net1\n");
+        return 2;
+    }
+    return pool_run_with_extensions(o, pc, extensions, watch, ready, arg);
 }
 
 /* Что примет vl_send сейчас (dialer_ops.room): место у транспорта без того, что vl_send ставит
@@ -728,9 +808,31 @@ static long vl_room(const void *ctx, void *sess) {
     return r > 0 ? r : 0;
 }
 
-static int vl_proxy_ready(const void *sess){return ((const struct vl_sess *)sess)->header_sent!=0;}
+/* Сколько байт клиента собирать в одну отправку (dialer_ops.up_max). Больше обычного — у plain TCP и
+ * xhttp packet-up (transport_big_write), и только когда vl_send
+ * ничего не клеит к данным: заголовок запроса уже ушёл (иначе он и данные копируются в out, а это
+ * TUNNEL_BUF) и у узла нет flow. Vision кладёт перед данными кадр с набивкой и держит их в одной
+ * записи — у него потолок прежний; узел xhttp с flow отсеивается ещё при разборе ссылки, а это
+ * условие — вторая, независимая защита. */
+static size_t vl_up_max(const void *ctx, void *sess) {
+    const struct vless_node *node = ctx;
+    struct vl_sess *s = sess;
+    if (node->flow[0] || !s->header_sent) return 0;
+    return transport_big_write(&s->t) ? TUNNEL_GATHER_MAX : 0;
+}
+
+/* Живая запись (dialer_ops.live, out_pending, out_flush; I-534). */
+static void vl_live(void *sess) { transport_live(&((struct vl_sess *)sess)->t); }
+static size_t vl_out_pending(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_out_pending(&((struct vl_sess *)sess)->t);
+}
+static int vl_out_flush(const void *ctx, void *sess) {
+    (void)ctx;
+    return transport_out_flush(&((struct vl_sess *)sess)->t);
+}
+
 const struct dialer_ops vless_dialer = {
-    .proxy_ready=vl_proxy_ready,
     .name = "vless",
     .caps = DC_PRECONNECT,
     .sess_size = sizeof(struct vl_sess),
@@ -745,11 +847,42 @@ const struct dialer_ops vless_dialer = {
     .has_data = vl_has_data,
     .aux_fd = vl_aux_fd,
     .aux_drain = vl_aux_drain,
+    .aux_pending = vl_aux_pending,
     .flow_open = vl_flow_open,
     .send = vl_send,
     .room = vl_room,
+    .live = vl_live,
+    .out_pending = vl_out_pending,
+    .out_flush = vl_out_flush,
+    .up_max = vl_up_max,
     .dgram_frame = vl_dgram_frame,
     .dgram_max = VL_DGRAM_UP,
     .read = vl_read,
     .deliver = vl_deliver,
 };
+
+static int vl_can_halfclose(void *context,const void *dialer_ctx,const void *session) {
+    (void)context;const struct vless_node *node=dialer_ctx;
+    const struct vl_sess *s=session;
+    return !node->flow[0] && transport_can_halfclose(&s->t);
+}
+static int vl_shutdown_write(void *context,const void *dialer_ctx,void *session) {
+    (void)context;(void)dialer_ctx;struct vl_sess *s=session;
+    if(s->header_sent & 2u)return SEND_OK;
+    if(!(s->header_sent & 1u))return SEND_AGAIN;
+    if(s->utail)return SEND_AGAIN;
+    int rc=transport_shutdown_write(&s->t);
+    if(!rc)s->header_sent|=2u;
+    return rc;
+}
+static int vl_read_end(void *context,const void *session) {
+    (void)context;const struct vl_sess *s=session;
+    return s->established & 4u?STACK_FLOW_END_ERROR:s->established & 2u?STACK_FLOW_END_EOF:STACK_FLOW_END_UNKNOWN;
+}
+const struct stack_flow_extensions *vless_flow_extensions(void) {
+    static const struct stack_flow_extensions extensions={
+        .size=sizeof(struct stack_flow_extensions),.version=STACK_FLOW_EXT_VERSION,
+        .shutdown_write=vl_shutdown_write,.read_end=vl_read_end,.can_halfclose=vl_can_halfclose
+    };
+    return &extensions;
+}

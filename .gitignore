@@ -1,4 +1,10 @@
-/work/
+/work/*
+!/work/steer-android-port/
+/work/steer-android-port/android-vpn/**/build/
+/work/steer-android-port/android-vpn/**/.cxx/
+/work/steer-android-port/android-vpn/.gradle/
+/work/steer-android-port/android-vpn/.kotlin/
+/work/steer-android-port/android-vpn/local.properties
 /outputs/
 /data/
 /backups/
@@ -9,3 +15,7 @@
 *.previous
 **/target/
 **/__pycache__/
+
+!/work/steer-android-port/tests/**
+!/work/steer-android-port/src/**
+!/work/steer-android-port/build/**

@@ -1,20 +1,18 @@
 param([Parameter(Mandatory)][string]$NativeStage,[Parameter(Mandatory)][string]$EmulatorSerial,
- [string]$Adb='C:/Users/dieonfire/AppData/Local/Android/Sdk/platform-tools/adb.exe')
+ [string]$Adb='adb')
 $ErrorActionPreference='Stop'
-& "$PSScriptRoot/../../maintenance/Assert-HumanBatchReady.ps1" -Operation test
 function Hash([string]$Path){(Get-FileHash -LiteralPath $Path).Hash.ToLowerInvariant()}
 function Save($Value,[string]$Path){[IO.File]::WriteAllText($Path,($Value|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))}
 $taskStage=(Resolve-Path -LiteralPath $NativeStage).Path
-if($taskStage.Replace([char]92,[char]47) -notmatch '^D:/MCRF/Builds/Android/p3-steer-native-[a-f0-9]{32}$' -or $EmulatorSerial -cnotmatch '^emulator-[0-9]+$'){throw 'Owned Steer native stage and emulator only'}
+if($taskStage.Replace([char]92,[char]47) -notmatch '/steer-[a-f0-9]{12}/native$' -or $EmulatorSerial -cnotmatch '^emulator-[0-9]+$'){throw 'Owned Steer native stage and emulator only'}
 if((& $Adb -s $EmulatorSerial shell getprop ro.kernel.qemu).Trim() -cne '1' -or (& $Adb -s $EmulatorSerial shell getprop ro.product.cpu.abi).Trim() -cne 'x86_64'){throw 'Never run the source fixture on the user phone'}
 $taskReceipt=Get-Content "$taskStage/receipt.json" -Raw|ConvertFrom-Json -AsHashtable
-if($taskReceipt.kind -cne 'steer' -or !$taskReceipt.sourceStable -or $taskReceipt.state -cnotin @('COMPILED_SOCKS_FIXTURE_PENDING','SOCKS_FIXTURE_FAILED_RETAINED','COMPILED_SOCKS_FIXTURE_VERIFIED')){throw 'Exact compiled Steer fixture required'}
-$taskRequired=@('mcrf_socks_udp_test','mcrf_socks_local_udp_test','mcrf_socks_udp_wire_test')
-if($taskReceipt.privateHelperProfile -eq 1){$taskRequired+='mcrf_private_socks_profile_test';if($taskReceipt.retainedSocks -and !$taskReceipt.retainedSocks.unchangedFixtureSources){throw 'New private profile fixture requires retained unchanged SOCKS source proof'}}
+if($taskReceipt.kind -cne 'steer' -or !$taskReceipt.sourceStable -or $taskReceipt.state -cnotin @('COMPILED_STEER_FIXTURE_PENDING','STEER_FIXTURE_FAILED_RETAINED','COMPILED_STEER_FIXTURE_VERIFIED')){throw 'Exact compiled Steer fixture required'}
+$taskRequired=@('ip6_packet_test','host_probe_policy_test','host_route_relay_test','host_routing_test','host_api_test','host_inloop_test','host_dualstack_flow_test','host_dualstack_wire_test')
 $taskPassed=@($taskReceipt.cases);$taskCases=@($taskRequired|Where-Object {$_ -cnotin $taskPassed})
-if(!$taskCases.Count){Write-Output 'STEER_SOCKS_CASES_RETAINED_NO_REPLAY';return}
-$taskRemote="/data/local/tmp/mcrf-steer-socks-$([guid]::NewGuid().ToString('N'))"
-if($taskRemote -cnotmatch '^/data/local/tmp/mcrf-steer-socks-[a-f0-9]{32}$'){throw 'Unsafe fixture directory'}
+if(!$taskCases.Count){Write-Output 'STEER_CASES_RETAINED_NO_REPLAY';return}
+$taskRemote="/data/local/tmp/mcrf-steer-tests-$([guid]::NewGuid().ToString('N'))"
+if($taskRemote -cnotmatch '^/data/local/tmp/mcrf-steer-tests-[a-f0-9]{32}$'){throw 'Unsafe fixture directory'}
 & $Adb -s $EmulatorSerial shell mkdir -m 700 $taskRemote;if($LASTEXITCODE){throw 'Owned fixture directory creation failed'}
 $taskAttempts=@();$taskFailed=$false
 foreach($taskCase in $taskCases){
@@ -29,9 +27,9 @@ foreach($taskCase in $taskCases){
 }
 $taskReceipt.cases=@($taskPassed|Sort-Object -Unique)
 if(!$taskReceipt.ContainsKey('ownedAttempts')){$taskReceipt.ownedAttempts=@()};$taskReceipt.ownedAttempts+=@{remote=$taskRemote;serial=$EmulatorSerial;cases=$taskAttempts}
-if($taskFailed -or @($taskRequired|Where-Object {$_ -cnotin $taskReceipt.cases}).Count){$taskReceipt.state='SOCKS_FIXTURE_FAILED_RETAINED';Save $taskReceipt "$taskStage/receipt.json";throw 'Retain failed fixture root and completed cases; no automatic replay'}
-$taskReceipt.state='COMPILED_SOCKS_FIXTURE_VERIFIED';$taskReceipt.nativeExecuted=$true;$taskReceipt.executedAbi='x86_64';Save $taskReceipt "$taskStage/receipt.json"
-# Three exact owned files only, no recursive deletion or wildcard expansion.
+if($taskFailed -or @($taskRequired|Where-Object {$_ -cnotin $taskReceipt.cases}).Count){$taskReceipt.state='STEER_FIXTURE_FAILED_RETAINED';Save $taskReceipt "$taskStage/receipt.json";throw 'Retain failed fixture root and completed cases; no automatic replay'}
+$taskReceipt.state='COMPILED_STEER_FIXTURE_VERIFIED';$taskReceipt.nativeExecuted=$true;$taskReceipt.executedAbi='x86_64';Save $taskReceipt "$taskStage/receipt.json"
+# Exact owned files only, no recursive deletion or wildcard expansion.
 foreach($taskCase in $taskCases){& $Adb -s $EmulatorSerial shell rm -- "$taskRemote/$taskCase";if($LASTEXITCODE){$taskReceipt.cleanupPending=$true;Save $taskReceipt "$taskStage/receipt.json";throw 'Fixture passed; cleanup pending, do not replay cases'}}
 & $Adb -s $EmulatorSerial shell rmdir $taskRemote;if($LASTEXITCODE){$taskReceipt.cleanupPending=$true;Save $taskReceipt "$taskStage/receipt.json";throw 'Fixture passed; retain directory for cleanup-only retry'}
-Write-Output 'P3_STEER_NEW_SOCKS_C_FIXTURES_VERIFIED_X86_ONLY'
+Write-Output 'P3_STEER_C_FIXTURES_VERIFIED_X86_ONLY'

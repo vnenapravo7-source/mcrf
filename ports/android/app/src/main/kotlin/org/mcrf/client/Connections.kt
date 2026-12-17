@@ -228,14 +228,19 @@ class Connections(context: Context) {
             is SteerCatalogueProbeDelays -> results.independentCarriers
             else -> results
         }
-        val partialSteer=(results as? TimedCatalogueProbeDelays)?.primary=="steer"
+        val timed = results as? TimedCatalogueProbeDelays
+        val partialSteer = timed?.primary == "steer"
         transact { candidate ->
             val now = System.currentTimeMillis()
             val entries = candidate.entries().associateBy { it.id }
+            timed?.unstarted?.forEach { id -> entries[id]?.let { entry ->
+                candidate.clearProbe(id, timedSteer = partialSteer && !ProbePlan.independentCarrier(entry.carrier))
+            } }
             persist.forEach { (id, delay) -> entries[id]?.let { entry ->
                 candidate.recordProbe(id, delay, now, timedSteer=partialSteer&&!ProbePlan.independentCarrier(entry.carrier))
             } }
         }
+        if (timed != null && partialSteer) SteerProbeCache.forget(timed.unstarted)
     }
     @Synchronized fun invalidateProbes()=transact {it.clearProbes()}
     @Synchronized @JvmOverloads fun autoEntries(policy: String = AutoSelection.LATENCY): List<ServerImport.Server> {
