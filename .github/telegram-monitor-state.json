@@ -258,7 +258,7 @@
     },
     "670210520": {
       "category": "engines",
-      "count": 384
+      "count": 386
     },
     "676472314": {
       "category": "android",
@@ -1434,7 +1434,7 @@
     },
     "2026-12-18": {
       "android": 5,
-      "engines": 2,
+      "engines": 4,
       "partial": false,
       "star_delta": 0,
       "stars": 29,
@@ -1443,7 +1443,7 @@
     }
   },
   "last_daily_date": "2026-12-16",
-  "observed_at": "2026-12-18T04:46:18.846133+03:00",
+  "observed_at": "2026-12-18T10:22:58.354086+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
