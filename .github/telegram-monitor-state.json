@@ -14,7 +14,7 @@
     },
     "644272764": {
       "category": "engines",
-      "count": 69
+      "count": 70
     },
     "644272766": {
       "category": "engines",
@@ -26,7 +26,7 @@
     },
     "644273459": {
       "category": "engines",
-      "count": 60
+      "count": 61
     },
     "644273525": {
       "category": "engines",
@@ -258,7 +258,7 @@
     },
     "670210520": {
       "category": "engines",
-      "count": 386
+      "count": 388
     },
     "676472314": {
       "category": "android",
@@ -318,7 +318,7 @@
     },
     "676475041": {
       "category": "engines",
-      "count": 16
+      "count": 19
     },
     "676475192": {
       "category": "engines",
@@ -430,7 +430,7 @@
     },
     "676478802": {
       "category": "engines",
-      "count": 13
+      "count": 14
     },
     "676478917": {
       "category": "engines",
@@ -1010,7 +1010,7 @@
     },
     "839727266": {
       "category": "android",
-      "count": 12
+      "count": 13
     },
     "839727546": {
       "category": "android",
@@ -1066,7 +1066,7 @@
     },
     "852026743": {
       "category": "android",
-      "count": 77
+      "count": 82
     },
     "852027026": {
       "category": "android",
@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 43
+      "count": 45
     },
     "852030188": {
       "category": "android",
@@ -1114,7 +1114,7 @@
     },
     "852032145": {
       "category": "android",
-      "count": 28
+      "count": 31
     },
     "852032333": {
       "category": "android",
@@ -1433,8 +1433,8 @@
       "windows": 0
     },
     "2026-12-18": {
-      "android": 10,
-      "engines": 4,
+      "android": 21,
+      "engines": 12,
       "partial": false,
       "star_delta": 0,
       "stars": 29,
@@ -1443,7 +1443,7 @@
     }
   },
   "last_daily_date": "2026-12-17",
-  "observed_at": "2026-12-18T17:14:13.989937+03:00",
+  "observed_at": "2026-12-18T22:01:32.185439+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
