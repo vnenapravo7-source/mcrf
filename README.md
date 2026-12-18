@@ -6,8 +6,6 @@
 <a href="https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.1/androidApp-x86_64-release.apk"><img width="49%" src="docs/wiki/card3.png" alt="Скачать APK x86_64"></a>
 <a href="https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.1/SHA256SUMS.txt"><img width="49%" src="docs/wiki/card4.png" alt="SHA-256"></a><br>
 <a href="https://vnenapravo7-source.github.io/mcrf-wiki/"><img width="100%" src="docs/wiki/card5.png" alt="MCRF Wiki · Инструкции, видео и демо"></a><br>
-<a href="https://vnenapravo7-source.github.io/mcrf-wiki/#routes"><img width="49%" src="docs/wiki/card6.png" alt="Маршрутизация"></a>
-<a href="https://vnenapravo7-source.github.io/mcrf-wiki/#topic-80"><img width="49%" src="docs/wiki/card7.png" alt="Установка движков"></a><br>
 <a href="docs/ANDROID-MODULES.md"><img width="100%" src="docs/wiki/catalog1.png" alt="Движки VPN — sing-box-lx, Xray, Steer, WireGuard и AmneziaWG. Версии и поддерживаемые протоколы"></a><br>
 <a href="docs/ANDROID-MODULES.md"><img width="100%" src="docs/wiki/catalog2.png" alt="Пакет БС, WDTT, Telegram WS, DNS-туннели, OpenFlux и WarpScout. Назначение и размеры"></a><br>
 <a href="https://github.com/vnenapravo7-source/mcrf-desktop"><img width="49%" src="docs/wiki/card8.png" alt="Windows"></a>
