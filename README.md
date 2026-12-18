@@ -1,9 +1,6 @@
 <div align="center">
 
-# MCRF
-
-**VPN и прокси для Android**  
-Выбирайте, какие приложения и сайты идут через VPN, а какие подключаются напрямую.
+[![MCRF — VPN и прокси для Android](docs/wiki/intro0.png)](https://vnenapravo7-source.github.io/mcrf-wiki/)
 
 [![MCRF Wiki](https://img.shields.io/badge/MCRF_Wiki-CCBCFF?style=for-the-badge&logo=readme&logoColor=171521)](https://vnenapravo7-source.github.io/mcrf-wiki/) [![Android](https://img.shields.io/badge/Android_2.1.1-88E9DB?style=for-the-badge&logo=android&logoColor=171521)](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.1.1)
 
@@ -14,7 +11,7 @@
 
 </div>
 
-## [MCRF Wiki ↗](https://vnenapravo7-source.github.io/mcrf-wiki/)
+## [![MCRF Wiki](docs/wiki/intro1.png)](https://vnenapravo7-source.github.io/mcrf-wiki/)
 
 Откройте инструкцию и попробуйте действия в интерактивном демо. Изменения в демо остаются в браузере.
 
@@ -26,7 +23,7 @@
 | Установка движка не завершается | [Проверка и ручная загрузка](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-80) |
 | Подключиться с компьютера | [Руководство для Windows](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-14) |
 
-## Скачать
+## ![Скачать](docs/wiki/intro2.png)
 
 | Платформа | Версия |
 | --- | --- |
@@ -37,7 +34,7 @@
 Для большинства современных телефонов подходит **ARM64**; **ARMv7** — для 32-битных устройств, **x86_64** — для соответствующих Android-устройств и эмуляторов. В MCRF 2.1.1 доступны три основных движка — sing-box, Steer и Xray. [Описание релиза 2.1.1](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.1.1). Дополнительные движки загружаются по мере необходимости под архитектуру устройства. [Опубликованный каталог движков](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-engines-v2.0.0).
 
 
-### Движки и протоколы
+### ![Движки и протоколы](docs/wiki/intro3.png)
 
 Размеры указаны для APK ARM64 в десятичных МБ. Xray и Steer доступны для ARM64 и x86_64.
 
@@ -58,7 +55,7 @@
 | [WarpScout](https://github.com/vernette/warpscout)<br><sub>Сторонний</sub> | Поиск WARP-подключений | 7,0 |
 
 
-## Возможности
+## ![Возможности](docs/wiki/intro4.png)
 
 - **Протоколы и автономные движки:** VLESS, VMess, Trojan, Shadowsocks, Hysteria 2, WG/AWG, прокси и БС-транспорты — CSQTT, WDTT, QWDTT, OLCRTC, OpenFlux и другие. Каждый движок работает независимо.
 - **Облегчённый пакет БС:** одна установка для CSQTT 2.0 / 2.1.5 / 2.1.9, SWG 2.5.1–2.5.3 и QWDTT с автоопределением поколения. Автоматическое переключение между VPN и БС. Отнесение серверов к БС по протоколу, вручную или по фрагменту названия.
@@ -71,11 +68,11 @@
 - **Android TV:** APK под архитектуру устройства, управление пультом и передача подключений с телефона по коду.
 - **Контроль и диагностика:** статистика серверов, монитор нагрузки, энергосбережение, лимиты трафика, захват IP, диагностика соединения, восстановление зависшего движка и история изменений.
 
-## Версия для ПК
+## ![Версия для ПК](docs/wiki/intro5.png)
 
 [Отдельный репозиторий MCRF для Windows](https://github.com/vnenapravo7-source/mcrf-desktop).
 
-## Документация
+## ![Документация](docs/wiki/intro6.png)
 
 [Android: руководство и скриншоты](docs/ANDROID-GUIDE.md) · [Исходники](docs/DEVELOPMENT.md) · [Сообщить об ошибке](https://github.com/vnenapravo7-source/mcrf/issues)
 
