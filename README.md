@@ -1,5 +1,5 @@
 <p align="left">
-<a href="https://vnenapravo7-source.github.io/mcrf-wiki/"><img width="100%" src="docs/wiki/catalog0.png" alt="MCRF — VPN и прокси для Android. Выбирайте маршрут для сайтов и приложений."></a><br>
+<a href="https://vnenapravo7-source.github.io/mcrf-wiki/"><img width="100%" src="docs/wiki/diamond.png" alt="MCRF — VPN и прокси для Android. Выбирайте маршрут для сайтов и приложений."></a><br>
 <a href="https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.1.1"><img width="100%" src="docs/wiki/card0.png" alt="Android 10+ · 2.1.1"></a><br>
 <a href="https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.1/arm64-v8a-release.apk"><img width="50%" src="docs/wiki/edge1.png" alt="Скачать APK ARM64"></a><a href="https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.1/armeabi-v7a-release.apk"><img width="50%" src="docs/wiki/edge2.png" alt="Скачать APK ARMv7"></a><br>
 <a href="https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.1/androidApp-x86_64-release.apk"><img width="50%" src="docs/wiki/edge3.png" alt="Скачать APK x86_64"></a><a href="https://github.com/vnenapravo7-source/mcrf/releases/download/android-v2.1.1/SHA256SUMS.txt"><img width="50%" src="docs/wiki/edge4.png" alt="SHA-256"></a><br>
