@@ -1,10 +1,30 @@
+<div align="center">
+
 # MCRF
 
-VPN и прокси для Android с гибкой маршрутизацией и настраиваемым интерфейсом. Версия для iOS в разработке.
+**VPN и прокси для Android**  
+Выбирайте, какие приложения и сайты идут через VPN, а какие подключаются напрямую.
+
+[![MCRF Wiki](https://img.shields.io/badge/MCRF_Wiki-CCBCFF?style=for-the-badge&logo=readme&logoColor=171521)](https://vnenapravo7-source.github.io/mcrf-wiki/) [![Android](https://img.shields.io/badge/Android_2.1.1-88E9DB?style=for-the-badge&logo=android&logoColor=171521)](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-v2.1.1)
+
 
 [![Все файлы](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fvnenapravo7-source%2Fmcrf%2Fmain%2F.github%2Fdownload-counts.json&query=%24.total&label=downloads%20total&color=555&style=flat-square)](https://github.com/vnenapravo7-source/mcrf/releases)
-[![Android](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fvnenapravo7-source%2Fmcrf%2Fmain%2F.github%2Fdownload-counts.json&query=%24.android&label=downloads%20Android&color=3ddc84&style=flat-square)](https://github.com/vnenapravo7-source/mcrf/releases)
-[![Движки](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fvnenapravo7-source%2Fmcrf%2Fmain%2F.github%2Fdownload-counts.json&query=%24.engines&label=downloads%20engines&color=8a2be2&style=flat-square)](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-engines-v2.0.0)
+[![Android](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fvnenapravo7-source%2Fmcrf%2Fmain%2F.github%2Fdownload-counts.json&query=%24.android&label=downloads%20Android&color=88E9DB&style=flat-square)](https://github.com/vnenapravo7-source/mcrf/releases)
+[![Движки](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fvnenapravo7-source%2Fmcrf%2Fmain%2F.github%2Fdownload-counts.json&query=%24.engines&label=downloads%20engines&color=CCBCFF&style=flat-square)](https://github.com/vnenapravo7-source/mcrf/releases/tag/android-engines-v2.0.0)
+
+</div>
+
+## [MCRF Wiki ↗](https://vnenapravo7-source.github.io/mcrf-wiki/)
+
+Откройте инструкцию и попробуйте действия в интерактивном демо. Изменения в демо остаются в браузере.
+
+| Задача | Открыть в вики |
+| :--- | :--- |
+| Подключиться впервые | [Первый запуск](https://vnenapravo7-source.github.io/mcrf-wiki/#home) · [Добавить подписку](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-2) |
+| Проверить, куда пойдёт трафик | [Схема маршрутизации](https://vnenapravo7-source.github.io/mcrf-wiki/#routes) · [Правила и расписание](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-7) |
+| Настроить приложение | [DNS](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-8) · [Оформление](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-9) |
+| Установка движка не завершается | [Проверка и ручная загрузка](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-80) |
+| Подключиться с компьютера | [Руководство для Windows](https://vnenapravo7-source.github.io/mcrf-wiki/#topic-14) |
 
 ## Скачать
 
