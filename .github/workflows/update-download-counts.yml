@@ -20,64 +20,34 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Calculate release asset downloads
-        uses: actions/github-script@v8
+      - uses: actions/setup-python@v6
         with:
-          script: |
-            const fs = require('fs');
-            const releases = await github.paginate(
-              github.rest.repos.listReleases,
-              { owner: context.repo.owner, repo: context.repo.repo, per_page: 100 }
-            );
+          python-version: '3.12'
 
-            const counts = {
-              total: 0,
-              windows: 0,
-              android: 0,
-              engines: 0
-            };
+      - name: Check release classification and banner layout
+        run: |
+          python -m pip install --only-binary=:all: 'Pillow>=11.3,<14'
+          python -B -m unittest discover -s maintenance -p 'test_download_counts.py'
 
-            for (const release of releases) {
-              for (const asset of release.assets) {
-                const downloads = asset.download_count || 0;
-                const name = asset.name.toLowerCase();
-
-                counts.total += downloads;
-                if (name === 'mcrf.exe') counts.windows += downloads;
-                if (release.tag_name.startsWith('android-') && name.endsWith('.apk')) {
-                  counts.android += downloads;
-                }
-                if (release.tag_name.startsWith('engines-')) counts.engines += downloads;
-              }
-            }
-
-            const output = '.github/download-counts.json';
-            const previous = fs.existsSync(output)
-              ? JSON.parse(fs.readFileSync(output, 'utf8'))
-              : null;
-            const unchanged = previous && ['total', 'windows', 'android', 'engines']
-              .every(key => previous[key] === counts[key]);
-            if (unchanged) {
-              core.info('Download counters are unchanged.');
-              return;
-            }
-
-            counts.updated_at = new Date().toISOString();
-            fs.mkdirSync('.github', { recursive: true });
-            fs.writeFileSync(
-              output,
-              `${JSON.stringify(counts, null, 2)}\n`
-            );
+      - name: Update download counters
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false) | {tag:.tag_name, assets:[.assets[] | {id,name,download_count}]}' \
+            | python -B maintenance/download_counts.py
 
       - name: Commit updated counters
         shell: bash
         run: |
-          if git diff --quiet -- .github/download-counts.json; then
+          if git diff --quiet -- .github/download-counts.json docs/wiki/night1-counts.png; then
             echo "Download counters are unchanged."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .github/download-counts.json
+          git add .github/download-counts.json docs/wiki/night1-counts.png
           git commit -m "chore: update download counters"
           git push
