@@ -1066,7 +1066,7 @@
     },
     "852026743": {
       "category": "android",
-      "count": 116
+      "count": 119
     },
     "852027026": {
       "category": "android",
@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 58
+      "count": 59
     },
     "852030188": {
       "category": "android",
@@ -1433,7 +1433,7 @@
       "windows": 0
     },
     "2026-12-25": {
-      "android": 5,
+      "android": 9,
       "engines": 1,
       "partial": false,
       "star_delta": 0,
@@ -1443,7 +1443,7 @@
     }
   },
   "last_daily_date": "2026-12-23",
-  "observed_at": "2026-12-25T01:00:10.451225+03:00",
+  "observed_at": "2026-12-25T05:27:15.434733+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
