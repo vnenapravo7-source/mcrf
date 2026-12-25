@@ -1,11 +1,11 @@
 {
-  "total": 3303,
-  "android": 1044,
+  "total": 3312,
+  "android": 1050,
   "windows": 97,
-  "engines": 1447,
+  "engines": 1450,
   "by_type": {
-    "android": 1044,
-    "android_engines": 1321,
+    "android": 1050,
+    "android_engines": 1324,
     "anubis": 35,
     "catalogues": 419,
     "checksums": 40,
@@ -26,14 +26,14 @@
       "protocols": 27,
       "qwdtt": 35,
       "s3bypass": 8,
-      "sing-box": 211,
+      "sing-box": 212,
       "slipstream": 26,
       "sstp": 31,
       "steer": 123,
-      "tgws": 85,
+      "tgws": 86,
       "tls-core": 49,
       "vaydns": 28,
-      "warpscout": 73,
+      "warpscout": 74,
       "wdtt": 68,
       "wg-awg": 28,
       "xray": 78
@@ -45,5 +45,5 @@
       "wdtt": 10
     }
   },
-  "updated_at": "2026-12-24T22:58:57Z"
+  "updated_at": "2026-12-25T06:08:02Z"
 }
