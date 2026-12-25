@@ -14,7 +14,7 @@
     },
     "644272764": {
       "category": "engines",
-      "count": 72
+      "count": 74
     },
     "644272766": {
       "category": "engines",
@@ -26,7 +26,7 @@
     },
     "644273459": {
       "category": "engines",
-      "count": 62
+      "count": 63
     },
     "644273525": {
       "category": "engines",
@@ -546,7 +546,7 @@
     },
     "689482724": {
       "category": "android",
-      "count": 100
+      "count": 101
     },
     "747860791": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 164
+      "count": 165
     },
     "780188213": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 245
+      "count": 246
     },
     "784159022": {
       "category": "android",
@@ -1433,8 +1433,8 @@
       "windows": 0
     },
     "2026-12-25": {
-      "android": 9,
-      "engines": 1,
+      "android": 12,
+      "engines": 4,
       "partial": false,
       "star_delta": 0,
       "stars": 30,
@@ -1442,8 +1442,8 @@
       "windows": 0
     }
   },
-  "last_daily_date": "2026-12-23",
-  "observed_at": "2026-12-25T05:27:15.434733+03:00",
+  "last_daily_date": "2026-12-24",
+  "observed_at": "2026-12-25T12:25:47.530234+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
