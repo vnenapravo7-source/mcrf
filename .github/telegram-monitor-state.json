@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 59
+      "count": 60
     },
     "852030188": {
       "category": "android",
@@ -1433,7 +1433,7 @@
       "windows": 0
     },
     "2026-12-27": {
-      "android": 7,
+      "android": 8,
       "engines": 2,
       "partial": false,
       "star_delta": 0,
@@ -1443,7 +1443,7 @@
     }
   },
   "last_daily_date": "2026-12-25",
-  "observed_at": "2026-12-27T05:13:21.517894+03:00",
+  "observed_at": "2026-12-27T11:59:23.043177+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
