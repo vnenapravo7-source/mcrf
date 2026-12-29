@@ -258,7 +258,7 @@
     },
     "670210520": {
       "category": "engines",
-      "count": 421
+      "count": 422
     },
     "676472314": {
       "category": "android",
@@ -546,7 +546,7 @@
     },
     "689482724": {
       "category": "android",
-      "count": 110
+      "count": 111
     },
     "747860791": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 175
+      "count": 176
     },
     "780188213": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 257
+      "count": 258
     },
     "784159022": {
       "category": "android",
@@ -1010,7 +1010,7 @@
     },
     "839727266": {
       "category": "android",
-      "count": 14
+      "count": 15
     },
     "839727546": {
       "category": "android",
@@ -1066,7 +1066,7 @@
     },
     "852026743": {
       "category": "android",
-      "count": 127
+      "count": 128
     },
     "852027026": {
       "category": "android",
@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 67
+      "count": 68
     },
     "852030188": {
       "category": "android",
@@ -1098,7 +1098,7 @@
     },
     "852031287": {
       "category": "android",
-      "count": 12
+      "count": 13
     },
     "852031495": {
       "category": "android",
@@ -1114,7 +1114,7 @@
     },
     "852032145": {
       "category": "android",
-      "count": 36
+      "count": 38
     },
     "852032333": {
       "category": "android",
@@ -1126,15 +1126,6 @@
     }
   },
   "days": {
-    "2026-11-25": {
-      "android": 83,
-      "engines": 17,
-      "partial": false,
-      "star_delta": 2,
-      "stars": 18,
-      "uncertain": true,
-      "windows": 0
-    },
     "2026-11-26": {
       "android": 51,
       "engines": 7,
@@ -1440,10 +1431,19 @@
       "stars": 30,
       "uncertain": true,
       "windows": 0
+    },
+    "2026-12-30": {
+      "android": 9,
+      "engines": 1,
+      "partial": false,
+      "star_delta": 0,
+      "stars": 30,
+      "uncertain": true,
+      "windows": 0
     }
   },
   "last_daily_date": "2026-12-28",
-  "observed_at": "2026-12-29T19:44:38.890098+03:00",
+  "observed_at": "2026-12-30T01:28:25.349809+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
