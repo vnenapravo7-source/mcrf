@@ -1,13 +1,13 @@
 {
-  "total": 3395,
-  "android": 1096,
+  "total": 3402,
+  "android": 1102,
   "windows": 97,
   "engines": 1477,
   "by_type": {
-    "android": 1096,
+    "android": 1102,
     "android_engines": 1351,
     "anubis": 35,
-    "catalogues": 429,
+    "catalogues": 430,
     "checksums": 40,
     "sources": 112,
     "windows": 97,
@@ -45,5 +45,5 @@
       "wdtt": 10
     }
   },
-  "updated_at": "2026-12-29T20:00:14Z"
+  "updated_at": "2026-12-30T06:35:35Z"
 }
