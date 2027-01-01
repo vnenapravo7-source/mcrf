@@ -14,7 +14,7 @@
     },
     "644272764": {
       "category": "engines",
-      "count": 74
+      "count": 75
     },
     "644272766": {
       "category": "engines",
@@ -258,7 +258,7 @@
     },
     "670210520": {
       "category": "engines",
-      "count": 426
+      "count": 432
     },
     "676472314": {
       "category": "android",
@@ -546,7 +546,7 @@
     },
     "689482724": {
       "category": "android",
-      "count": 116
+      "count": 117
     },
     "747860791": {
       "category": "android",
@@ -938,7 +938,7 @@
     },
     "780075654": {
       "category": "android",
-      "count": 181
+      "count": 182
     },
     "780188213": {
       "category": "android",
@@ -970,7 +970,7 @@
     },
     "784001062": {
       "category": "android",
-      "count": 263
+      "count": 264
     },
     "784159022": {
       "category": "android",
@@ -1066,7 +1066,7 @@
     },
     "852026743": {
       "category": "android",
-      "count": 135
+      "count": 136
     },
     "852027026": {
       "category": "android",
@@ -1074,7 +1074,7 @@
     },
     "852027401": {
       "category": "android",
-      "count": 24
+      "count": 25
     },
     "852028924": {
       "category": "android",
@@ -1086,7 +1086,7 @@
     },
     "852029564": {
       "category": "android",
-      "count": 71
+      "count": 72
     },
     "852030188": {
       "category": "android",
@@ -1098,7 +1098,7 @@
     },
     "852031287": {
       "category": "android",
-      "count": 13
+      "count": 14
     },
     "852031495": {
       "category": "android",
@@ -1114,7 +1114,7 @@
     },
     "852032145": {
       "category": "android",
-      "count": 38
+      "count": 39
     },
     "852032333": {
       "category": "android",
@@ -1433,8 +1433,8 @@
       "windows": 0
     },
     "2027-01-01": {
-      "android": 6,
-      "engines": 2,
+      "android": 14,
+      "engines": 9,
       "partial": false,
       "star_delta": 0,
       "stars": 30,
@@ -1442,8 +1442,8 @@
       "windows": 0
     }
   },
-  "last_daily_date": "2026-12-30",
-  "observed_at": "2027-01-01T10:56:23.570509+03:00",
+  "last_daily_date": "2026-12-31",
+  "observed_at": "2027-01-01T19:32:23.819198+03:00",
   "repository": "vnenapravo7-source/mcrf",
   "source_stats": {
     "coverage_start": "2026-11-01",
